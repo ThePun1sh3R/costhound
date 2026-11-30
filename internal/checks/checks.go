@@ -288,7 +288,7 @@ var All = []Check{
 	{"commitment-underused", "Savings Plans and Reserved Instances paid for but not used", nil, license.PlanPro},
 	{"commitments", "Savings Plans and Reserved Instances to buy", nil, license.PlanTeam},
 	{"commitments-expiring", "Reserved Instances and Savings Plans about to end", nil, license.PlanTeam},
-	{"off-hours", "Databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week", nil, license.PlanTeam},
+	{"off-hours", "Databases (incl. Aurora clusters), non-production EC2 instances and Auto Scaling groups idle at the same hours every week", nil, license.PlanTeam},
 }
 
 // BuildHasPro is true in the official release (built with -tags pro), which

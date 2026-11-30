@@ -661,12 +661,15 @@ func PriceNoteFor(sources map[string]string) string {
 // Both at once save the type change on every hour and the schedule only the
 // cheaper hour on the stopped ones, so the off-hours saving drops by the
 // largest such saving x saved hours / 168 (the stopped share of the month).
+// An RDS instance or Aurora cluster member a schedule stops may also get a
+// cheaper class (rds-oversized, rds-graviton, rds-old-class): the same trim.
 func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.Finding {
 	if !checks.BuildHasPro {
 		return findings
 	}
 	type instance struct{ account, region, id string }
 	other := map[instance]float64{}
+	dbOther := map[instance]float64{}
 	hidden := underMin(findings, minUSD)
 	for _, f := range findings {
 		if !f.Priced || hidden(f) {
@@ -675,16 +678,23 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 		switch {
 		case f.Check == "ec2-graviton", f.Check == "spot-candidate-nonprod", f.Check == "old-instance-type", f.Check == "ec2-sqlserver-overprovisioned",
 			f.Check == "compute-optimizer" && f.Facts["resource_type"] == "Ec2Instance":
-		default:
-			continue
-		}
-		for id, monthly := range f.EC2MemberSavings {
-			k := instance{f.Account, f.Region, id}
-			other[k] = max(other[k], monthly)
-		}
-		if id, _, _ := strings.Cut(f.Resource, " "); len(f.EC2MemberSavings) == 0 && strings.HasPrefix(id, "i-") {
-			k := instance{f.Account, f.Region, id}
-			other[k] = max(other[k], f.MonthlyUSD)
+			for id, monthly := range f.EC2MemberSavings {
+				k := instance{f.Account, f.Region, id}
+				other[k] = max(other[k], monthly)
+			}
+			if id, _, _ := strings.Cut(f.Resource, " "); len(f.EC2MemberSavings) == 0 && strings.HasPrefix(id, "i-") {
+				k := instance{f.Account, f.Region, id}
+				other[k] = max(other[k], f.MonthlyUSD)
+			}
+		case f.Check == "rds-oversized", f.Check == "rds-graviton", f.Check == "rds-old-class":
+			id := f.Facts["db_instance"]
+			if id == "" {
+				id, _, _ = strings.Cut(f.Resource, " ")
+			}
+			if id != "" {
+				k := instance{f.Account, f.Region, id}
+				dbOther[k] = max(dbOther[k], f.MonthlyUSD)
+			}
 		}
 	}
 	type groupKey struct{ account, region, group string }
@@ -698,7 +708,7 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 			groupOther[k] = max(groupOther[k], f.MonthlyUSD)
 		}
 	}
-	if len(other) == 0 && len(groupOther) == 0 {
+	if len(other) == 0 && len(groupOther) == 0 && len(dbOther) == 0 {
 		return findings
 	}
 	for i := range findings {
@@ -733,6 +743,28 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 			overlap := min(f.MonthlyUSD, o*float64(saved)/168)
 			f.MonthlyUSD -= overlap
 			f.Evidence = append(f.Evidence, fmt.Sprintf("Another finding changes this group's instances or moves them to Spot: this report counts %s/mo for the schedule, after the %s/mo that change already saves in the stopped hours.", Money(f.MonthlyUSD), Money(overlap)))
+		case "rds":
+			o := dbOther[instance{f.Account, f.Region, f.Facts["db_instance"]}]
+			if o <= 0 {
+				o = dbOther[instance{f.Account, f.Region, f.Resource}]
+			}
+			if o <= 0 {
+				continue
+			}
+			overlap := min(f.MonthlyUSD, o*float64(saved)/168)
+			f.MonthlyUSD -= overlap
+			f.Evidence = append(f.Evidence, fmt.Sprintf("Another finding changes this database's class: this report counts %s/mo for the schedule, after the %s/mo that change already saves in the stopped hours.", Money(f.MonthlyUSD), Money(overlap)))
+		case "aurora":
+			var members float64
+			for _, id := range f.Members {
+				members += dbOther[instance{f.Account, f.Region, id}]
+			}
+			if members <= 0 {
+				continue
+			}
+			overlap := min(f.MonthlyUSD, members*float64(saved)/168)
+			f.MonthlyUSD -= overlap
+			f.Evidence = append(f.Evidence, fmt.Sprintf("Another finding changes a member's class: this report counts %s/mo for the schedule, after the %s/mo that change already saves in the stopped hours.", Money(f.MonthlyUSD), Money(overlap)))
 		}
 	}
 	return findings

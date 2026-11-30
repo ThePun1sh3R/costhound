@@ -148,7 +148,7 @@
 | aws | `workspace-billing-mode` | pro | WorkSpaces on the wrong billing mode | live list price | no |
 | aws | `commitments` | team | Savings Plans and Reserved Instances to buy | live list price | no |
 | aws | `commitments-expiring` | team | Reserved Instances and Savings Plans about to end | live list price | no |
-| aws | `off-hours` | team | Databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week | live list price | no |
+| aws | `off-hours` | team | Databases (incl. Aurora clusters), non-production EC2 instances and Auto Scaling groups idle at the same hours every week | live list price | no |
 | azure | `azure-acr-premium-unneeded` | pro (preview) | Premium Container Registry on Standard fit | live list price | no |
 | azure | `azure-advisor` | pro (preview) | Azure Advisor Cost recommendations nothing else covers | provider estimate | no |
 | azure | `azure-aks-autoscaler-min-count` | pro (preview) | AKS nodes the autoscaler marks unneeded held by pool minimums | live list price | no |
