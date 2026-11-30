@@ -85,6 +85,7 @@ from moto.s3.models import s3_backends
 from moto.workspaces.models import WorkSpacesBackend, workspaces_backends
 from moto.glue.models import FakeSession, glue_backends
 from moto.comprehend.models import Endpoint, comprehend_backends
+from moto.shield.models import shield_backends
 from moto.core.utils import utcnow as moto_utcnow
 from werkzeug.wrappers import Request, Response
 
@@ -378,6 +379,15 @@ def pro29s_fixture():
     # The tagged HSM subnet remains after the HSMs and cluster are deleted.
     return any(t.get("e2e-fixture") == "pro29s"
                for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+def pro29t_fixture():
+    # EC2 tagged pro29t, EMR named e2e-pro29t-, or a Shield subscription while
+    # a pro29t CloudFront / SQL fixture tag exists.
+    if any(t.get("e2e-fixture") == "pro29t"
+           for t in ec2_backends[fixture_account][fixture_region].tags.values()):
+        return True
+    return any(str(getattr(c, "name", "")).startswith("e2e-pro29t-")
+               for c in emr_backends[fixture_account][fixture_region].clusters.values())
 
 # pro 11-29s: the pinned JSON 1.1 DX SDK expects a string enum and epoch
 # seconds. Moto 5.2.5 emits a bool and a date string for these fields.
@@ -1474,6 +1484,19 @@ def fixture_dispatch(self, environ, start_response):
                 offers.append(({"regionCode": fixture_region, "instanceType": "m6g.large", "operation": "RunInstances",
                                 "tenancy": "Shared", "capacitystatus": "Used", "operatingSystem": "Linux",
                                 "preInstalledSw": "NA", "usagetype": "BoxUsage:m6g.large"}, "Hrs", "0.077"))
+            if pro29t_fixture():
+                # ec2-sqlserver-overprovisioned: SQL Standard license-included
+                # (RunInstances:0006). Live us-east-1 Price List, checked 2026-11-30:
+                # m5.24xlarge $20.544 and m5.12xlarge $10.272 an hour (Shared, Used).
+                # vcpu must be unique per type (inventory/ec2_sqlserver_pro.go).
+                offers.append(({"regionCode": fixture_region, "instanceType": "m5.24xlarge",
+                                "operation": "RunInstances:0006", "tenancy": "Shared",
+                                "capacitystatus": "Used", "usagetype": "BoxUsage:m5.24xlarge",
+                                "vcpu": "96"}, "Hrs", "20.544"))
+                offers.append(({"regionCode": fixture_region, "instanceType": "m5.12xlarge",
+                                "operation": "RunInstances:0006", "tenancy": "Shared",
+                                "capacitystatus": "Used", "usagetype": "BoxUsage:m5.12xlarge",
+                                "vcpu": "48"}, "Hrs", "10.272"))
             prices = []
             for attrs, unit, rate in offers:
                 if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
@@ -1806,8 +1829,7 @@ def fixture_dispatch(self, environ, start_response):
                 and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)
                 and (params["ServiceCode"] == "CloudHSM"
                      or any(f["Field"] == "operation" and f["Value"] == "IngestionOCU" for f in filters))):
-            # Live us-east-1 list, checked 2026-11-30: CloudHSM $1.60 an HSM-hour, OpenSearch Ingestion $0.24 an OCU-hour
-            # and OpenSearch Ingestion $0.24/OCU-hour (local build-log rates).
+            # Live us-east-1 list, checked 2026-11-30: CloudHSM $1.60 an HSM-hour, OpenSearch Ingestion $0.24 an OCU-hour.
             offers = {
                 "CloudHSM": ({"regionCode": fixture_region, "usagetype": "USE1-CloudHSMv2Usage"}, "Hrs", "1.60"),
                 "AmazonES": ({"regionCode": fixture_region, "operation": "IngestionOCU",
@@ -2175,6 +2197,15 @@ def fixture_dispatch(self, environ, start_response):
                             set_child(item, "platformDetails", "Linux/UNIX")
                             if fixture_tag(item, "pro29p"):
                                 set_child(item, "architecture", "x86_64")
+                        # pro29t: SQL Standard license-included billing code (only e2e-role=sql).
+                        if fixture_tag(item, "pro29t"):
+                            tag_set = item.find(q("tagSet"))
+                            is_sql = tag_set is not None and any(
+                                t.findtext(q("key")) == "e2e-role" and t.findtext(q("value")) == "sql"
+                                for t in tag_set.findall(q("item")))
+                            if is_sql:
+                                set_child(item, "usageOperation", "RunInstances:0006")
+                                set_child(item, "platformDetails", "Windows with SQL Server Standard")
                         continue
                     if action == "DescribeVolumes" and item.find(q("volumeId")) is not None:
                         if fixture_tag(item, "pro29f") or fixture_tag(item, "pro29q"):
@@ -2325,11 +2356,12 @@ def fixture_dispatch(self, environ, start_response):
                 pro29j_pc.pop((fn, qual), None)
                 return Response("", status=204)(environ, start_response)
 
-    # pro 11-29o: EMR Get/PutAutoTerminationPolicy (moto 5.2.5: 500). When the
-    # fixture exists, answer for every cluster in the fixture region so a skip
-    # on the base e2e-emr cluster does not make emr-no-auto-termination unread
-    # for the whole region (Meta Sources include GetAutoTerminationPolicy).
-    if (pro29o_fixture() and f"/{fixture_region}/elasticmapreduce/" in authorization
+    # pro 11-29o / 11-29t: EMR Get/PutAutoTerminationPolicy (moto 5.2.5: 500).
+    # When either fixture exists, answer for every cluster in the fixture region
+    # so a skip on the base e2e-emr cluster does not make emr-no-auto-termination
+    # unread for the whole region (Meta Sources include GetAutoTerminationPolicy).
+    # pro29t also puts a policy so emr-prev-gen is the only EMR finding on its cluster.
+    if ((pro29o_fixture() or pro29t_fixture()) and f"/{fixture_region}/elasticmapreduce/" in authorization
             and request.method == "POST"):
         amz = request.headers.get("X-Amz-Target", "")
         body = request.get_data()
@@ -2358,6 +2390,46 @@ def fixture_dispatch(self, environ, start_response):
     # OpenSearch DescribeReservedInstances (moto has none). Empty list so
     # sizing stays priced and 29x can verify the Savings Plan independently of RIs.
     if (request.method == "GET"
+    # pro 11-29t: Shield UpdateSubscription (moto 5.2.5 has none) and
+    # DescribeSubscription EndTime/StartTime as epoch seconds (moto emits
+    # "dd/mm/YYYY, HH:MM:SS" strings the JSON 1.1 SDK cannot ReadTime).
+    # Gate on a pro29t fixture so other accounts/regions stay on moto's path.
+    if (pro29t_fixture() and request.method == "POST" and "/shield/" in authorization):
+        amz = request.headers.get("X-Amz-Target", "")
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        backend = shield_backends[fixture_account]["aws"]
+        if amz.endswith("UpdateSubscription"):
+            params = json.loads(body or b"{}")
+            if backend.subscription is None:
+                return Response(json.dumps({"__type": "ResourceNotFoundException",
+                                            "message": "The subscription does not exist."}),
+                                status=400, content_type="application/x-amz-json-1.1")(
+                    environ, start_response)
+            renew = params.get("AutoRenew")
+            if renew:
+                backend.subscription.auto_renew = renew
+            return Response("{}", content_type="application/x-amz-json-1.1")(
+                environ, start_response)
+        if amz.endswith("DescribeSubscription") and backend.subscription is not None:
+            sub = backend.subscription
+            # Keep moto's fields; rewrite only the timestamps the Go SDK needs.
+            doc = sub.to_dict()
+            def epoch(v):
+                if isinstance(v, datetime):
+                    if v.tzinfo is None:
+                        v = v.replace(tzinfo=timezone.utc)
+                    return v.timestamp()
+                return v
+            doc["StartTime"] = epoch(sub.start_time)
+            doc["EndTime"] = epoch(sub.end_time)
+            return Response(json.dumps({"Subscription": doc}),
+                            content_type="application/x-amz-json-1.1")(
+                environ, start_response)
+
+    # pro 11-29o: OpenSearch DescribeReservedInstances (moto has none). Empty list
+    # so reserved() is not unread and sizing stays priced.
+    if (pro29o_fixture() and request.method == "GET"
             and request.path.rstrip("/").endswith("/2021-01-01/opensearch/reservedInstances")
             and f"/{fixture_region}/es/" in authorization
             and (pro29o_fixture() or ("Credential=test/" in authorization and pro29x_instance("compute") is not None))):
@@ -3244,4 +3316,5 @@ PY
   . scripts/e2e-pro29u.sh
   . scripts/e2e-pro29v.sh
   . scripts/e2e-pro29x.sh
+  . scripts/e2e-pro29t.sh
 fi
