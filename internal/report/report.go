@@ -539,9 +539,12 @@ func FindingID(account string, f checks.Finding) string {
 		key += "|" + f.Facts["instances"]
 	case eksNodeGroupScaleInCheck:
 		key += "|" + f.Facts["desired_size"]
-	case "azure-oversized-flexible-server", "azure-oversized-redis":
+	case "azure-oversized-flexible-server", "azure-oversized-redis", "azure-oversized-sql-dtu":
 		// A further downsize on the same server is a separate repair.
 		key += "|" + strings.ToLower(f.Facts["sku"])
+	case "azure-oversized-vmss", "azure-amd-sibling-vmss":
+		// Same one-step shape: S3→S2 then S2→S1 must not share an ID.
+		key += "|" + strings.ToLower(f.Facts["size"])
 	}
 	sum := sha256.Sum256([]byte(key))
 	return "ch_" + hex.EncodeToString(sum[:])[:10]
