@@ -615,9 +615,225 @@ def pro29u_describe_log_group(self):
     return result
 LogGroup.to_describe_dict = pro29u_describe_log_group
 
+# Moto 5.2.5 lacks these four backends. Keep CLI writes and scanner reads
+# on the same fixture records. A service stays readable after its last delete.
+pro29v_active = set()
+pro29v_tags = {}
+pro29v_scaling = {}
+pro29v_services = {}
+pro29v_environments = {}
+pro29v_clusters = {}
+pro29v_snapshots = {}
+pro29v_fleets = {}
+pro29v_appstream_model = get_session().get_service_model("appstream")
+pro29v_appstream_path = "/service/PhotonAdminProxyService/operation/"
+
+def pro29v_create(service, name, arn, tags):
+    if not name.startswith("e2e-pro29v-") or tags.get("e2e-fixture") != "pro29v":
+        return False
+    pro29v_active.add(service)
+    pro29v_tags[arn] = tags
+    return True
+
+def pro29v_arn(service, resource):
+    return f"arn:aws:{service}:{fixture_region}:{fixture_account}:{resource}"
+
+def pro29v_json_rpc(service, operation, params):
+    if service == "apprunner":
+        if operation == "CreateAutoScalingConfiguration":
+            name = params["AutoScalingConfigurationName"]
+            arn = pro29v_arn(service, f"autoscalingconfiguration/{name}/1/{uuid4().hex}")
+            tags = {t["Key"]: t["Value"] for t in params.get("Tags", [])}
+            if pro29v_create(service, name, arn, tags):
+                config = {"AutoScalingConfigurationArn": arn, "AutoScalingConfigurationName": name,
+                          "AutoScalingConfigurationRevision": 1, "Status": "ACTIVE", "Latest": True,
+                          "MinSize": params.get("MinSize", 1), "MaxSize": params.get("MaxSize", 25),
+                          "MaxConcurrency": params.get("MaxConcurrency", 100)}
+                pro29v_scaling[arn] = config
+                return {"AutoScalingConfiguration": config}
+        if operation == "CreateService":
+            name, ident = params["ServiceName"], uuid4().hex
+            arn = pro29v_arn(service, f"service/{name}/{ident}")
+            scaling_arn = params.get("AutoScalingConfigurationArn")
+            tags = {t["Key"]: t["Value"] for t in params.get("Tags", [])}
+            if scaling_arn in pro29v_scaling and pro29v_create(service, name, arn, tags):
+                record = {"ServiceName": name, "ServiceId": ident, "ServiceArn": arn, "Status": "RUNNING",
+                          "SourceConfiguration": params["SourceConfiguration"],
+                          "InstanceConfiguration": params["InstanceConfiguration"],
+                          "AutoScalingConfigurationSummary": pro29v_scaling[scaling_arn]}
+                pro29v_services[arn] = record
+                return {"Service": record, "OperationId": uuid4().hex}
+        if operation == "ListServices" and service in pro29v_active:
+            fields = ("ServiceName", "ServiceId", "ServiceArn", "Status")
+            return {"ServiceSummaryList": [{f: r[f] for f in fields} for r in pro29v_services.values()]}
+        config = pro29v_scaling.get(params.get("AutoScalingConfigurationArn"))
+        if operation == "DescribeAutoScalingConfiguration" and config is not None:
+            return {"AutoScalingConfiguration": config}
+        record = pro29v_services.get(params.get("ServiceArn"))
+        if record is not None:
+            if operation == "DescribeService":
+                return {"Service": record}
+            if operation == "PauseService":
+                record["Status"] = "PAUSED"
+                return {"Service": record, "OperationId": uuid4().hex}
+    else:
+        name = params.get("Name")
+        if operation == "CreateFleet":
+            arn = pro29v_arn(service, f"fleet/{name}")
+            if pro29v_create(service, name, arn, params.get("Tags", {})):
+                record = {f: params[f] for f in ("Name", "ImageName", "InstanceType", "FleetType")}
+                # The idle check requires the fleet to predate the metric window.
+                record.update(Arn=arn, State="STOPPED", CreatedTime=datetime.now(timezone.utc) - timedelta(days=30),
+                              ComputeCapacityStatus={"Desired": params["ComputeCapacity"]["DesiredInstances"],
+                                                     "Running": 0, "Available": 0, "InUse": 0})
+                pro29v_fleets[name] = record
+                return {"Fleet": record}
+        if operation == "DescribeFleets" and service in pro29v_active:
+            names = params.get("Names")
+            return {"Fleets": [r for n, r in pro29v_fleets.items() if not names or n in names]}
+        record = pro29v_fleets.get(name)
+        if record is not None and operation in ("StartFleet", "StopFleet"):
+            running = operation == "StartFleet"
+            record["State"] = "RUNNING" if running else "STOPPED"
+            capacity = record["ComputeCapacityStatus"]
+            # On-demand instances remain available while idle, with none running.
+            capacity["Available"] = capacity["Desired"] if running else 0
+            return {}
+
+    arn = params.get("ResourceArn", "")
+    if arn.startswith(f"arn:aws:{service}:") and arn in pro29v_tags:
+        tags = pro29v_tags[arn]
+        if operation == "TagResource":
+            new_tags = params["Tags"]
+            tags.update({t["Key"]: t["Value"] for t in new_tags} if service == "apprunner" else new_tags)
+            return {}
+        if operation == "ListTagsForResource":
+            return {"Tags": [{"Key": k, "Value": v} for k, v in tags.items()] if service == "apprunner" else tags}
+
+def pro29v_rest_json(service, method, path, params):
+    collection, _, ident = path.lstrip("/").partition("/")
+    if collection == "tags" and ident.startswith(f"arn:aws:{service}:") and ident in pro29v_tags:
+        field = "Tags" if service == "airflow" else "tags"
+        if method == "POST":
+            pro29v_tags[ident].update(params[field])
+            return {}
+        if method == "GET":
+            return {field: pro29v_tags[ident]}
+
+    if service == "airflow" and collection == "environments":
+        if method == "PUT":
+            arn = pro29v_arn(service, f"environment/{ident}")
+            if pro29v_create(service, ident, arn, params.get("Tags", {})):
+                fields = ("EnvironmentClass", "Schedulers", "DagS3Path", "SourceBucketArn",
+                          "ExecutionRoleArn", "NetworkConfiguration")
+                record = {f: params[f] for f in fields}
+                # MWAA ignores environments created inside the observation window.
+                record.update(Name=ident, Arn=arn, Status="AVAILABLE",
+                              CreatedAt=int((datetime.now(timezone.utc) - timedelta(days=30)).timestamp()))
+                pro29v_environments[ident] = record
+                return {"Arn": arn}
+        # Answered for every scan (empty until the part creates one): with
+        # AWS_ENDPOINT_URL_MWAA set, every part's scan now reaches this server,
+        # and moto has no MWAA backend to answer it.
+        if method == "GET" and not ident:
+            return {"Environments": list(pro29v_environments)}
+        record = pro29v_environments.get(ident)
+        if record is not None:
+            if method == "GET":
+                return {"Environment": dict(record, Tags=pro29v_tags[record["Arn"]])}
+            if method == "DELETE":
+                del pro29v_tags[record["Arn"]]
+                del pro29v_environments[ident]
+                return {}
+    if service == "docdb-elastic":
+        if method == "GET" and collection == "clusters" and not ident and service in pro29v_active:
+            fields = ("clusterArn", "clusterName", "status")
+            return {"clusters": [{f: r[f] for f in fields} for r in pro29v_clusters.values()]}
+        if collection == "cluster":
+            if method == "POST" and not ident:
+                name = params["clusterName"]
+                arn = pro29v_arn(service, f"cluster/{uuid4()}")
+                if pro29v_create(service, name, arn, params.get("tags", {})):
+                    fields = ("clusterName", "shardCount", "shardCapacity", "shardInstanceCount",
+                              "adminUserName", "authType", "subnetIds", "vpcSecurityGroupIds")
+                    record = {f: params[f] for f in fields}
+                    record.update(clusterArn=arn, status="ACTIVE", clusterEndpoint=f"{name}.example.invalid",
+                                  clusterCreationTime=datetime.now(timezone.utc).isoformat())
+                    pro29v_clusters[arn] = record
+                    return {"cluster": record}
+            record = pro29v_clusters.get(ident)
+            if record is not None:
+                if method == "GET":
+                    return {"cluster": record}
+                if method == "DELETE":
+                    del pro29v_tags[ident]
+                    del pro29v_clusters[ident]
+                    return {"cluster": dict(record, status="DELETING")}
+        if collection == "cluster-snapshot":
+            if method == "POST" and not ident and params.get("clusterArn") in pro29v_clusters:
+                name = params["snapshotName"]
+                arn = pro29v_arn(service, f"cluster-snapshot/{uuid4()}")
+                if pro29v_create(service, name, arn, params.get("tags", {})):
+                    snapshot = {"snapshotArn": arn, "snapshotName": name,
+                                "clusterArn": params["clusterArn"], "status": "ACTIVE",
+                                "snapshotCreationTime": datetime.now(timezone.utc).isoformat()}
+                    pro29v_snapshots[arn] = snapshot
+                    return {"snapshot": snapshot}
+            if method == "GET" and ident in pro29v_snapshots:
+                return {"snapshot": pro29v_snapshots[ident]}
+
+def pro29v_dispatch(request, authorization):
+    method, path = request.method, unquote(request.path)
+    target = request.headers.get("X-Amz-Target", "")
+    content_type = "application/json"
+    cbor = False
+    if method == "POST" and f"/{fixture_region}/apprunner/" in authorization and path == "/" and target.startswith("AppRunner."):
+        service, operation = "apprunner", target.split(".", 1)[1]
+        content_type = "application/x-amz-json-1.0"
+    elif method == "POST" and f"/{fixture_region}/appstream/" in authorization:
+        service = "appstream"
+        cbor = path.startswith(pro29v_appstream_path) and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"
+        if cbor:
+            operation = path.removeprefix(pro29v_appstream_path)
+        elif path == "/" and target.startswith("PhotonAdminProxyService."):
+            operation = target.split(".", 1)[1]
+            content_type = "application/x-amz-json-1.1"
+        else:
+            return None
+    elif f"/{fixture_region}/airflow/" in authorization:
+        service, operation = "airflow", None
+    elif f"/{fixture_region}/docdb-elastic/" in authorization:
+        service, operation = "docdb-elastic", None
+    else:
+        return None
+
+    body = request.get_data()
+    # Restore the stream for calls outside our fixture records.
+    request.environ["wsgi.input"] = BytesIO(body)
+    if not body:
+        params = {}
+    elif cbor:
+        params = cw_parser.parse_data_item(cw_parser.get_peekable_stream_from_bytes(body))
+    else:
+        params = json.loads(body)
+    if operation is None:
+        result = pro29v_rest_json(service, method, path, params)
+    else:
+        result = pro29v_json_rpc(service, operation, params)
+    if result is None:
+        return None
+    if cbor:
+        shape = pro29v_appstream_model.operation_model(operation).output_shape
+        data = cw_serializer._serialize_body_params(result, shape) if shape is not None else b"\xa0"
+        return Response(data, content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})
+    return Response(json.dumps(result, default=lambda value: value.timestamp()), content_type=content_type)
+
 def fixture_dispatch(self, environ, start_response):
     request = Request(environ)
     authorization = request.headers.get("Authorization", "")
+    result = pro29v_dispatch(request, authorization)
+    if result is not None:
+        return result(environ, start_response)
     # CloudHSM V2 moto serves JSON 1.1, while Go DescribeClusters uses CBOR.
     # Read the same paginated cluster store the AWS CLI writes.
     if (request.method == "POST" and f"/{fixture_region}/cloudhsm/" in authorization):
@@ -1055,6 +1271,35 @@ def fixture_dispatch(self, environ, start_response):
     if seeded and request.headers.get("X-Amz-Target") == "AWSPriceListService.GetProducts":
         params = request.get_json(force=True)
         filters = params.get("Filters", [])
+        if pro29v_active and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters):
+            # Live us-east-1 offers, checked 2026-11-30 (units as the Price List spells them).
+            # App Runner and DocDB match internal/pricing/idle_services_pro.go.
+            # MWAA and AppStream rates were recorded in CostHound's build log.
+            offers = {
+                "AWSAppRunner": [
+                    ({"usagetype": "USE1-AppRunner-Provisioned-GB-hours"}, "hours", "0.007"),
+                ],
+                "AmazonMWAA": [
+                    ({"usagetype": "USE1-Airflow-SmallEnvironment"}, "Hrs", "0.49"),
+                ],
+                "AmazonDocDB": [
+                    ({"usagetype": "USE1-ElasticCPUUsage"}, "vCPU-hour", "0.132"),
+                    ({"usagetype": "USE1-ElasticStorageUsage"}, "GB-Mo", "0.300"),
+                ],
+                "AmazonAppStream": [
+                    ({"usagetype": "USE1-StoppedInstance-fl", "instanceFunction": "StoppedFleetInstance"},
+                     "hour", "0.025"),
+                ],
+            }.get(params["ServiceCode"])
+            if offers is not None:
+                prices = []
+                for attrs, unit, usd in offers:
+                    attrs["regionCode"] = fixture_region
+                    if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                        prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                            "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                        }}}))
+                return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
         pro29d = "e2e-pro29d-resize" in rds_backends[fixture_account][fixture_region].databases
         pro29i = pro29i_fixture()
         if (params["ServiceCode"] == "AmazonEC2"
@@ -2190,8 +2435,10 @@ trap 'kill $MOTO 2>/dev/null; wait $MOTO 2>/dev/null || true' EXIT
 for _ in $(seq 1 40); do curl -s -o /dev/null "http://127.0.0.1:$PORT/moto-api/" && break; sleep 0.25; done
 
 unset AWS_PROFILE
+# MWAA calls carry the "api." host prefix (AWS CLI and Go SDK alike), and
+# api.127.0.0.1 does not resolve; api.localhost does (pro 11-29v).
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=$R AWS_REGION=$R \
-  AWS_ENDPOINT_URL=http://127.0.0.1:$PORT AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_PAGER=""
+  AWS_ENDPOINT_URL=http://127.0.0.1:$PORT AWS_ENDPOINT_URL_MWAA=http://localhost:$PORT AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_PAGER=""
 q() { aws "$@" --output text; }
 
 echo "seeding moto with known waste..."
@@ -2857,4 +3104,5 @@ PY
   . scripts/e2e-pro29r.sh
   . scripts/e2e-pro29s.sh
   . scripts/e2e-pro29u.sh
+  . scripts/e2e-pro29v.sh
 fi
