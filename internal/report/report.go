@@ -142,6 +142,9 @@ type Report struct {
 	// warm pool, ...), so a schedule added later still books it.
 	OffHoursASGs        map[string]map[string]OffHoursASGState `json:"off_hours_asgs,omitempty"`
 	PendingOffHoursASGs []checks.Finding                       `json:"pending_off_hours_asgs,omitempty"`
+	// PendingOffHours keeps an off-hours RDS, Aurora, Redshift or EC2 finding
+	// that parked (Parked holds keys only) so a later delete or schedule still books.
+	PendingOffHours []checks.Finding `json:"pending_off_hours,omitempty"`
 	// NATShareAssets holds the current scan's billed assets by region.
 	NATShareAssets   map[string]NATShareAssets `json:"-"`
 	PendingNATShares []checks.Finding          `json:"pending_nat_shares,omitempty"`
