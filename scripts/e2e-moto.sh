@@ -797,6 +797,11 @@ def pro29v_dispatch(request, authorization):
     target = request.headers.get("X-Amz-Target", "")
     content_type = "application/json"
     cbor = False
+    # AWS_ENDPOINT_URL_MWAA sends every region's MWAA list here (the Team part
+    # also scans another region), and moto has no MWAA: none outside the fixture region.
+    if (method == "GET" and path.rstrip("/") == "/environments" and "/airflow/" in authorization
+            and f"/{fixture_region}/airflow/" not in authorization):
+        return Response(json.dumps({"Environments": []}), content_type=content_type)
     if method == "POST" and f"/{fixture_region}/apprunner/" in authorization and path == "/" and target.startswith("AppRunner."):
         service, operation = "apprunner", target.split(".", 1)[1]
         content_type = "application/x-amz-json-1.0"
