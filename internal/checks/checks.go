@@ -131,6 +131,9 @@ const ebsProvisionedPerformance = "ebs-provisioned-performance"
 const efsProvisionedThroughput = "efs-provisioned-throughput"
 
 const spotCandidateNonprod = "spot-candidate-nonprod"
+const spotCandidateNonprodDescription = "Non-production Auto Scaling group, EKS node group, Karpenter NodePool or EMR TASK nodes running only On-Demand"
+const eksNodeGroupUnderused = "eks-nodegroup-underused"
+const s3ColdStandardBucket = "s3-cold-standard-bucket"
 
 // All is every check, in report order. Each plan runs its own checks and
 // those of every cheaper plan.
@@ -180,12 +183,18 @@ var All = []Check{
 	{"cloudtrail-duplicate", "CloudTrail trails delivering a second copy of management events", DuplicateTrails, license.PlanFree},
 
 	{"idle-nat", "NAT gateways with (almost) no traffic", nil, license.PlanPro},
+	{"nat-cross-az", "NAT gateways that subnets in other zones route through", nil, license.PlanPro},
+	{"nlb-cross-zone", "Network Load Balancers sending traffic across zones", nil, license.PlanPro},
+	{"tgw-vpc-peering", "Transit Gateways that only join two VPCs", nil, license.PlanPro},
+	{"endpoint-extra-zones", "Interface endpoints in zones nothing in the VPC runs in", nil, license.PlanPro},
+	{"nat-share-nonprod", "Non-production NAT gateways cheaper to share with another zone", nil, license.PlanPro},
 	{"quiet-load-balancer", "Load balancers with targets but no traffic", nil, license.PlanPro},
 	{"eks-extended-support", "EKS clusters paying for extended support", nil, license.PlanPro},
 	{"rds-extended-support", "RDS and Aurora on engine versions past standard support", nil, license.PlanPro},
 	{"elasticache-extended-support", "ElastiCache Redis OSS paying for extended support", nil, license.PlanPro},
 	{"idle-dynamodb", "DynamoDB tables with provisioned capacity and no traffic", nil, license.PlanPro},
 	{"dynamodb-stale-ondemand", "On-demand DynamoDB tables unused for 90 days", nil, license.PlanPro},
+	{"dynamodb-ondemand-steady", "On-demand DynamoDB tables whose steady traffic costs less on provisioned capacity", nil, license.PlanPro},
 	{"idle-dynamodb-index", "DynamoDB indexes nobody reads", nil, license.PlanPro},
 	{"dynamodb-table-class", "DynamoDB tables on the costlier table class", nil, license.PlanPro},
 	{"dynamodb-autoscaling-floor", "DynamoDB auto scaling with a minimum far above use", nil, license.PlanPro},
@@ -203,6 +212,7 @@ var All = []Check{
 	{"rds-oversized", "RDS databases a class size bigger than their peak load needs", nil, license.PlanPro},
 	{"rds-piops-to-gp3", "RDS io1 storage that costs less as gp3", nil, license.PlanPro},
 	{"custom-metrics", "CloudWatch custom metrics: where the monitoring bill comes from", nil, license.PlanPro},
+	{"s3-cold-standard-bucket", "Large S3 Standard buckets with no object reads for 30 days", nil, license.PlanPro},
 	{"s3-standard-no-tiering", "Large S3 Standard buckets without tiering", nil, license.PlanPro},
 	{"idle-efs", "EFS file systems nobody connects to", nil, license.PlanPro},
 	{efsProvisionedThroughput, "EFS provisioned throughput above measured need", nil, license.PlanPro},
@@ -248,13 +258,15 @@ var All = []Check{
 	{"idle-network-firewall", "Network Firewalls with no traffic", nil, license.PlanPro},
 	{ec2SQLServerOverprovisioned, "EC2 instances overprovisioned for SQL Server", nil, license.PlanPro},
 	{"idle-ec2", "EC2 instances idle every day", nil, license.PlanPro},
-	{spotCandidateNonprod, "Non-production Auto Scaling group or EKS node group running only On-Demand", nil, license.PlanPro},
+	// Price the EMR cluster and its upgrades before considering Spot TASK nodes.
+	{"idle-emr", "EMR clusters that did no work", nil, license.PlanPro},
+	{"emr-prev-gen-instances", "EMR clusters running previous-generation instances", nil, license.PlanPro},
+	{spotCandidateNonprod, spotCandidateNonprodDescription, nil, license.PlanPro},
 	{"quiet-api-cache", "API Gateway caches nothing uses", nil, license.PlanPro},
 	{"idle-attached-ebs", "Disks attached to running instances with no reads or writes", nil, license.PlanPro},
 	{ebsProvisionedPerformance, "EBS volumes with excess provisioned IOPS or throughput", nil, license.PlanPro},
 	{"eks-overrequested", "EKS clusters whose nodes are held by requests pods don't use", nil, license.PlanPro},
-	{"idle-emr", "EMR clusters that did no work", nil, license.PlanPro},
-	{"emr-prev-gen-instances", "EMR clusters running previous-generation instances", nil, license.PlanPro},
+	{eksNodeGroupUnderused, "EKS managed node groups that can run on fewer nodes", nil, license.PlanPro},
 	{emrNoAutoTerm, "EMR clusters with no auto-termination policy", nil, license.PlanPro},
 	{"idle-memorydb", "MemoryDB clusters nobody reads or writes", nil, license.PlanPro},
 	{"idle-rds-proxy", "RDS Proxies with no client connections", nil, license.PlanPro},
@@ -267,6 +279,7 @@ var All = []Check{
 	{"burstable-surplus-credits", "Burstable EC2 instances paying surplus CPU credits", nil, license.PlanPro},
 	{"workspace-billing-mode", "WorkSpaces on the wrong billing mode", nil, license.PlanPro},
 	{"log-ingest", "Log groups that ingest the most", nil, license.PlanPro},
+	{"flow-logs-duplicate", "VPC flow logs delivering the same traffic to CloudWatch Logs twice", nil, license.PlanPro},
 	{"public-ipv4-in-use", "Public IPv4 on resources that may not need it", nil, license.PlanPro},
 	{"idle-endpoint", "Interface and Gateway Load Balancer endpoints with no traffic", nil, license.PlanPro},
 	{"cost-hub", "AWS Cost Optimization Hub: rightsize, idle, Graviton", nil, license.PlanPro},
@@ -274,7 +287,7 @@ var All = []Check{
 	{"commitment-underused", "Savings Plans and Reserved Instances paid for but not used", nil, license.PlanPro},
 	{"commitments", "Savings Plans and Reserved Instances to buy", nil, license.PlanTeam},
 	{"commitments-expiring", "Reserved Instances and Savings Plans about to end", nil, license.PlanTeam},
-	{"off-hours", "Databases idle at the same hours every week", nil, license.PlanTeam},
+	{"off-hours", "Databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week", nil, license.PlanTeam},
 }
 
 // BuildHasPro is true in the official release (built with -tags pro), which
@@ -316,6 +329,12 @@ func Run(r *inventory.Region, o Options) []Finding {
 			for _, f := range c.Run(r, o) {
 				f = adjustEMRAutoTerm(adjustFargateArch(adjustEMRPrice(withDefaults(f), out), out), out)
 				if f.Check == "" {
+					continue
+				}
+				if f.Check == eksNodeGroupUnderused && slices.ContainsFunc(out, func(prior Finding) bool {
+					return (prior.Check == "eks-overrequested" && prior.Resource == f.Facts["cluster"]) ||
+						(prior.Check == spotCandidateNonprod && prior.Facts["arn"] == f.Resource)
+				}) {
 					continue
 				}
 				out = append(out, f)
@@ -369,7 +388,7 @@ var TookOver = map[string]string{"nat-no-routes": "idle-nat"}
 var Families = map[string]string{"gp2-to-gp3": "ebs-volume", "piops-to-gp3": "ebs-volume", "idle-attached-ebs": "ebs-volume", "unattached-ebs": "ebs-volume",
 	ebsProvisionedPerformance: "ebs-volume",
 	"idle-ec2":                "ec2-instance", "ec2-graviton": "ec2-instance", "old-instance-type": "ec2-instance",
-	"idle-dynamodb": "dynamodb-table", "dynamodb-stale-ondemand": "dynamodb-table", "dynamodb-table-class": "dynamodb-table", "dynamodb-autoscaling-floor": "dynamodb-table",
+	"idle-dynamodb": "dynamodb-table", "dynamodb-stale-ondemand": "dynamodb-table", "dynamodb-ondemand-steady": "dynamodb-table", "dynamodb-table-class": "dynamodb-table", "dynamodb-autoscaling-floor": "dynamodb-table",
 	"idle-accelerator": "accelerator", "quiet-accelerator": "accelerator",
 	"idle-db-cluster": "db-cluster", "aurora-serverless-pause": "db-cluster", "aurora-storage-config": "db-cluster"}
 

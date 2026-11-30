@@ -181,6 +181,7 @@ type Bucket struct {
 	RegionUnknown         bool // ListBuckets omitted the region and GetBucketLocation failed
 	LifecycleRead         bool
 	HasTransitionOrExpiry bool // an enabled rule transitions or expires current or noncurrent versions
+	TransitionsToIT       bool // an enabled whole-bucket rule transitions current versions to INTELLIGENT_TIERING
 
 	Versioning        string // "Enabled", "Suspended", "" (never versioned), "?" (unread)
 	MFADelete         bool   // MFA Delete is on: S3 runs no lifecycle rules on the bucket
@@ -391,6 +392,12 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API) 
 					len(rule.Transitions) != 0 || len(rule.NoncurrentVersionTransitions) != 0 {
 					b.HasTransitionOrExpiry = true
 				}
+				whole := lifecycleRuleWholeBucket(rule)
+				for _, tr := range rule.Transitions {
+					if tr.StorageClass == s3types.TransitionStorageClassIntelligentTiering && whole {
+						b.TransitionsToIT = true
+					}
+				}
 			}
 		case errors.As(err, &api) && api.ErrorCode() == "NoSuchLifecycleConfiguration":
 			b.LifecycleRead = true
@@ -401,6 +408,26 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API) 
 		loadVersioning(ctx, b, forRegion(b.Region), &skips)
 	}
 	return out, skips
+}
+
+// lifecycleRuleWholeBucket is true when a lifecycle rule applies to every
+// object: no prefix (the rule's own deprecated Prefix or the filter's), tag
+// or object-size scope.
+func lifecycleRuleWholeBucket(rule s3types.LifecycleRule) bool {
+	if aws.ToString(rule.Prefix) != "" { //nolint:staticcheck // older rules still carry it
+		return false
+	}
+	f := rule.Filter
+	if f == nil {
+		return true
+	}
+	if aws.ToString(f.Prefix) != "" || f.Tag != nil || aws.ToInt64(f.ObjectSizeGreaterThan) > 0 || aws.ToInt64(f.ObjectSizeLessThan) > 0 {
+		return false
+	}
+	if a := f.And; a != nil {
+		return aws.ToString(a.Prefix) == "" && len(a.Tags) == 0 && aws.ToInt64(a.ObjectSizeGreaterThan) == 0 && aws.ToInt64(a.ObjectSizeLessThan) == 0
+	}
+	return true
 }
 
 // loadVersioning reads a bucket's versioning and MFA Delete settings, and,

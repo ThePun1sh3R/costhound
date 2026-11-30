@@ -7,7 +7,7 @@ import astypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 type spotRegion struct{}
 
 func (*Region) recordSpotASG(string, astypes.AutoScalingGroup) {}
-func (*Region) ObserveSpotASGs(map[string]int)                 {}
+func (*Region) ObserveSpotGroups(map[string]int)               {}
 
 // CustomMetricCount: the free plan doesn't count custom metrics.
 func (r *Region) CustomMetricCount() (int, bool) { return 0, false }
@@ -26,6 +26,7 @@ type idleServicesTail struct{}
 type ecsIdleTail struct{}
 
 type ecsCapacityTail struct{}
+type eksNodeGroupTail struct{}
 
 // rightsizeTail has no usage fields in the free build.
 type rightsizeTail struct{}

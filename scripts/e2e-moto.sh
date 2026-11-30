@@ -27,18 +27,39 @@ fi
 # Backdate the running Synthetics fixture and return REST JSON epoch timestamps.
 # Moto does not advance the planted InfluxDB instance beyond CREATING.
 "$VENV/bin/python" - "$PORT" > .e2e/moto.log 2>&1 <<'PYMOTO' &
+import gzip
+import json
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from urllib.parse import parse_qs
 
+from botocore.parsers import RpcV2CBORParser
+from botocore.serialize import RpcV2CBORSerializer
+from botocore.session import get_session
 from moto.acmpca.models import CertificateAuthority, acmpca_backends
+from moto.cloudwatch.models import cloudwatch_backends
 from moto.dms.models import FakeReplicationInstance
+from moto.efs.models import efs_backends
+from moto.awslambda.models import lambda_backends
 from moto.ecs.models import Service
+from moto.ec2.models.nat_gateways import NatGateway
+from moto.core.responses import ActionResult
+from moto.ec2.models import ec2_backends
+from moto.elasticache.models import CacheCluster, elasticache_backends
+from moto.ec2.responses.instances import InstanceResponse
+from moto.ec2.responses.reserved_instances import ReservedInstances
+from moto.ec2.responses.spot_instances import SpotInstances
 from moto.emrserverless.models import Application, EMRServerlessBackend
+from moto.moto_server.werkzeug_app import DomainDispatcherApplication
+from moto.rds.models import rds_backends
 from moto.server import main
 from moto.sagemaker.models import FakeSagemakerNotebookInstance
 from moto.synthetics.models import Canary
 from moto.timestreaminfluxdb.models import InstanceStatus, TimestreamInfluxDBBackend
 from moto.transfer.types import Server, ServerState
+from werkzeug.wrappers import Request, Response
 
 init_server = Server.__post_init__
 def init_fixture_server(self):
@@ -122,6 +143,740 @@ def create_fixture_emr_app(self, *args, **kwargs):
     self.job_runs.setdefault(app.id, [])
     return app
 EMRServerlessBackend.create_application = create_fixture_emr_app
+
+# For the Pro 11-29 fixtures, expose moto's CloudWatch store over CBOR for
+# the Go SDK's reads and AWS CLI versions that use CBOR to plant metrics.
+fixture_region = "us-east-1"
+fixture_account = "123456789012"
+cw_model = get_session().get_service_model("cloudwatch")
+cw_parser = RpcV2CBORParser()
+cw_serializer = RpcV2CBORSerializer()
+cw_path = "/service/GraniteServiceVersion20100801/operation/"
+
+# CBOR timestamps arrive timezone-aware; moto keeps naive UTC and can't
+# compare the two.
+def naive_utc(v):
+    if isinstance(v, datetime) and v.tzinfo is not None:
+        return v.astimezone(timezone.utc).replace(tzinfo=None)
+    return v
+dispatch = DomainDispatcherApplication.__call__
+ddb_table_class = {}  # e2e-pro29e table -> (class, epoch of the change)
+pro29j_pc = {}  # (function, qualifier) -> provisioned concurrency config for pro 11-29j
+efs_fixture_sizes = {  # GiB Standard storage moto never accrues; names from the Name tag
+    "e2e-pro29g-idle": 100,
+    "e2e-pro29g-nomount": 100,
+    "e2e-pro29g-prov": 1024,
+}
+
+
+def pro29f_fixture():
+    # Any EC2 resource tagged e2e-fixture=pro29f (moto's tag store: id -> {key: value}).
+    return any(t.get("e2e-fixture") == "pro29f" for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+def pro29h_fixture():
+    ec = elasticache_backends[fixture_account][fixture_region]
+    if any(cid.startswith("e2e-pro29h-") for cid in ec.cache_clusters):
+        return True
+    return any(rid.startswith("e2e-pro29h-") for rid in ec.replication_groups)
+
+def pro29i_fixture():
+    rds = rds_backends[fixture_account][fixture_region]
+    if any(iid.startswith("e2e-pro29i-") for iid in rds.databases):
+        return True
+    return "e2e-pro29i-cluster" in rds.clusters
+
+def pro29j_fixture():
+    lam = lambda_backends[fixture_account][fixture_region]
+    return any(name.startswith("e2e-pro29j-") for name in lam._lambdas._functions)
+
+def pro29j_pc_arn(fn, q):
+    return f"arn:aws:lambda:{fixture_region}:{fixture_account}:function:{fn}:{q}"
+
+def pro29j_pc_json(fn, q, cfg):
+    return {
+        "FunctionArn": pro29j_pc_arn(fn, q),
+        "RequestedProvisionedConcurrentExecutions": cfg["allocated"],
+        "AvailableProvisionedConcurrentExecutions": cfg["allocated"],
+        "AllocatedProvisionedConcurrentExecutions": cfg["allocated"],
+        "Status": cfg["status"],
+        "LastModified": cfg["modified"],
+    }
+
+def pro29h_modify_clusters(backend, body):
+    # Moto lists a replication group's member clusters but DescribeCacheClusters never returns them, so the part creates them itself; copy the group's changes onto them.
+    params = parse_qs(body.decode())
+    rg_id = params.get("ReplicationGroupId", [""])[0]
+    if not rg_id.startswith("e2e-pro29h-"):
+        return
+    rg = backend.replication_groups.get(rg_id)
+    if not rg:
+        return
+    if params.get("CacheNodeType"):
+        rg.cache_node_type = params["CacheNodeType"][0]
+    if params.get("Engine"):
+        rg.engine = params["Engine"][0]
+    if params.get("EngineVersion"):
+        rg.engine_version = params["EngineVersion"][0]
+    for cid in rg.member_clusters:
+        cl = backend.cache_clusters.get(cid)
+        if not cl:
+            continue
+        if params.get("CacheNodeType"):
+            cl.cache_node_type = params["CacheNodeType"][0]
+        if params.get("Engine"):
+            cl.engine = params["Engine"][0]
+        if params.get("EngineVersion"):
+            cl.engine_version = params["EngineVersion"][0]
+
+def fixture_dispatch(self, environ, start_response):
+    request = Request(environ)
+    authorization = request.headers.get("Authorization", "")
+    operation = request.path.removeprefix(cw_path)
+    if (request.path.startswith(cw_path) and operation in ("PutMetricData", "GetMetricData", "ListMetrics")
+            and f"/{fixture_region}/monitoring/" in authorization
+            and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"):
+        backend = cloudwatch_backends[fixture_account][fixture_region]
+        data = request.get_data()
+        if request.content_encoding == "gzip":
+            data = gzip.decompress(data)
+        params = cw_parser.parse_data_item(cw_parser.get_peekable_stream_from_bytes(data))
+        if operation == "PutMetricData":
+            for m in params["MetricData"]:
+                if "Timestamp" in m:
+                    m["Timestamp"] = naive_utc(m["Timestamp"])
+            backend.put_metric_data(params["Namespace"], params["MetricData"])
+            body = b"\xa0"  # empty CBOR map
+            return Response(body, content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
+        if operation == "GetMetricData":
+            for md in backend.get_all_metrics():
+                md.timestamp = naive_utc(md.timestamp)
+            # Moto computes no percentiles (a pNN value comes back None and breaks the
+            # CBOR reply). The pro 11-29j part plants one point per period for its
+            # functions, so any percentile is that point: ask moto for the Maximum.
+            for q in params["MetricDataQueries"]:
+                ms = q.get("MetricStat") or {}
+                dims = ms.get("Metric", {}).get("Dimensions", [])
+                if (str(ms.get("Stat", "")).startswith("p")
+                        and any(d.get("Name") == "FunctionName" and str(d.get("Value", "")).startswith("e2e-pro29j-") for d in dims)):
+                    ms["Stat"] = "Maximum"
+            rows = backend.get_metric_data(params["MetricDataQueries"], naive_utc(params["StartTime"]), naive_utc(params["EndTime"]),
+                                           params.get("ScanBy", "TimestampDescending"))
+            result = {"MetricDataResults": [{"Id": row["id"], "Label": row["label"], "Values": row["values"],
+                                             "Timestamps": row["timestamps"], "StatusCode": row["status_code"]}
+                                            for row in rows]}
+        else:
+            token, metrics = backend.list_metrics(params.get("NextToken"), params.get("Namespace"),
+                                                   params.get("MetricName"), params.get("Dimensions", []))
+            result = {"NextToken": token, "Metrics": [
+                {"Namespace": m.namespace, "MetricName": m.name,
+                 "Dimensions": [{"Name": d.name, "Value": d.value} for d in m.dimensions]}
+                for m in metrics]}
+        body = cw_serializer._serialize_body_params(result, cw_model.operation_model(operation).output_shape)
+        return Response(body, content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
+
+    # Moto can't answer the Go SDK's CBOR Network Firewall calls (404), and
+    # nat-share-nonprod judges nothing until the firewalls are read. The
+    # fixture account has none: an empty CBOR map.
+    if (request.path == "/service/NetworkFirewall_20201112/operation/ListFirewalls"
+            and f"/{fixture_region}/network-firewall/" in authorization
+            and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"):
+        return Response(b"\xa0", content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
+
+    # Moto has no EKS ListCapabilities (404), and a cluster whose capabilities
+    # can't be read isn't judged. The fixture clusters have none.
+    parts = request.path.split("/")
+    if (request.method == "GET" and len(parts) == 4 and parts[1] == "clusters" and parts[3] == "capabilities"
+            and f"/{fixture_region}/eks/" in authorization):
+        return Response('{"capabilities": []}', content_type="application/json")(environ, start_response)
+
+    # Moto has no Savings Plans service. The fixture account has no plans.
+    seeded = cloudwatch_backends[fixture_account][fixture_region].metric_data
+    if request.path == "/DescribeSavingsPlans" and "/savingsplans/" in authorization and seeded:
+        return Response('{"savingsPlans": []}', content_type="application/json")(environ, start_response)
+
+    if (request.path == "/" and request.method == "POST" and f"/{fixture_region}/rds/" in authorization
+            and request.mimetype == "application/x-www-form-urlencoded"):
+        rds = rds_backends[fixture_account][fixture_region]
+        resize = rds.databases.get("e2e-pro29d-resize")
+        aurora = rds.clusters.get("e2e-pro29d-aurora")
+        pro29i = pro29i_fixture()
+        if resize is not None or aurora is not None or pro29i:
+            body = request.get_data()
+            action = parse_qs(body.decode()).get("Action", [""])[0]
+            # Leave Moto's own Query parser the original request body.
+            environ["wsgi.input"] = BytesIO(body)
+            if action == "DescribeDBInstances" and resize is not None:
+                # Moto gives every DB the same DbiResourceId. The resize
+                # ledger uses it as the key, so this fixture needs its own.
+                resize.dbi_resource_id = "db-e2e-pro29d-resize"
+            if action == "DescribeDBInstances" and pro29i:
+                for iid, db in rds.databases.items():
+                    if iid.startswith("e2e-pro29i-"):
+                        db.instance_create_time = db.created - timedelta(days=7)
+                        # Moto gives every instance the same DbiResourceId; the ledger keys
+                        # on it, so the idle DB and the replica would count as one saving.
+                        db.dbi_resource_id = "db-" + iid.upper()
+            if action == "DescribeDBClusters" and aurora is not None:
+                # The cluster must predate the full UTC day of planted data.
+                aurora.cluster_create_time = aurora.created - timedelta(days=7)
+            idle_cl = rds.clusters.get("e2e-pro29i-cluster")
+            if action == "DescribeDBClusters" and idle_cl is not None:
+                idle_cl.cluster_create_time = idle_cl.created - timedelta(days=7)
+            if action == "DescribeReservedDBInstances" and (resize is not None or pro29i):
+                # Moto lacks this operation. The fixtures have no RI.
+                body = (
+                    '<DescribeReservedDBInstancesResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/">'
+                    "<DescribeReservedDBInstancesResult><ReservedDBInstances/></DescribeReservedDBInstancesResult>"
+                    "</DescribeReservedDBInstancesResponse>")
+                return Response(body, content_type="application/xml")(environ, start_response)
+            # Moto has no DescribeDBMajorEngineVersions; rds-extended-support needs it.
+            if action == "DescribeDBMajorEngineVersions" and pro29i:
+                params = parse_qs(body.decode())
+                engine = params.get("Engine", [""])[0]
+                xml = (
+                    '<DescribeDBMajorEngineVersionsResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/">'
+                    "<DescribeDBMajorEngineVersionsResult><DBMajorEngineVersions>")
+                # The real end dates (describe-db-major-engine-versions, checked 2026-11-29).
+                majors = []
+                if engine == "postgres":
+                    majors = [("12", "2025-02-28T00:00:00Z", "2028-02-29T00:00:00Z"),
+                              ("16", "2029-02-28T00:00:00Z", "2032-02-29T00:00:00Z")]
+                if engine == "mysql":
+                    majors = [("8.0", "2026-07-31T00:00:00Z", "2029-07-31T00:00:00Z"),
+                              ("8.4", "2029-07-31T00:00:00Z", "2032-07-31T00:00:00Z")]
+                for maj, std_end, ext_end in majors:
+                    xml += (
+                        "<DBMajorEngineVersion><MajorEngineVersion>" + maj + "</MajorEngineVersion>"
+                        "<SupportedEngineLifecycles>"
+                        "<SupportedEngineLifecycle><LifecycleSupportName>open-source-rds-standard-support</LifecycleSupportName>"
+                        "<LifecycleSupportEndDate>" + std_end + "</LifecycleSupportEndDate></SupportedEngineLifecycle>"
+                        "<SupportedEngineLifecycle><LifecycleSupportName>open-source-rds-extended-support</LifecycleSupportName>"
+                        "<LifecycleSupportEndDate>" + ext_end + "</LifecycleSupportEndDate></SupportedEngineLifecycle>"
+                        "</SupportedEngineLifecycles></DBMajorEngineVersion>")
+                xml += "</DBMajorEngineVersions></DescribeDBMajorEngineVersionsResult></DescribeDBMajorEngineVersionsResponse>"
+                environ["wsgi.input"] = BytesIO(body)
+                return Response(xml, content_type="application/xml")(environ, start_response)
+
+    # Moto has no Price List service. Serve test offers through
+    # GetProducts with the normal filters and AWS's JSON-in-JSON wire shape.
+    if seeded and request.headers.get("X-Amz-Target") == "AWSPriceListService.GetProducts":
+        params = request.get_json(force=True)
+        filters = params.get("Filters", [])
+        pro29d = "e2e-pro29d-resize" in rds_backends[fixture_account][fixture_region].databases
+        pro29i = pro29i_fixture()
+        if (params["ServiceCode"] == "AmazonEC2"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            # Live Price List us-east-1, checked 2026-11-29 (t4g.medium 0.0336, r6g.large 0.1008).
+            offers = [
+                ({"regionCode": fixture_region, "instanceType": "t4g.medium", "operation": "RunInstances",
+                  "tenancy": "Shared", "capacitystatus": "Used", "operatingSystem": "Linux",
+                  "preInstalledSw": "NA", "usagetype": "BoxUsage:t4g.medium"}, "Hrs", "0.0336"),
+            ]
+            if pro29d:
+                offers.append(({"regionCode": fixture_region, "instanceType": "r6g.large", "operation": "RunInstances",
+                                "tenancy": "Shared", "capacitystatus": "Used", "operatingSystem": "Linux",
+                                "preInstalledSw": "NA", "usagetype": "BoxUsage:r6g.large",
+                                "dedicatedEbsThroughput": "Up to 4500 Mbps"}, "Hrs", "0.1008"))
+            if pro29f_fixture():
+                # Live Price List us-east-1, checked 2026-11-29 (burstable-surplus-credits).
+                offers.append(({"regionCode": fixture_region, "instanceType": "t3.large", "operation": "RunInstances",
+                                "tenancy": "Shared", "capacitystatus": "Used", "operatingSystem": "Linux",
+                                "preInstalledSw": "NA", "usagetype": "BoxUsage:t3.large"}, "Hrs", "0.0832"))
+                offers.append(({"regionCode": fixture_region, "instanceType": "m7i.large", "operation": "RunInstances",
+                                "tenancy": "Shared", "capacitystatus": "Used", "operatingSystem": "Linux",
+                                "preInstalledSw": "NA", "usagetype": "BoxUsage:m7i.large"}, "Hrs", "0.1008"))
+                offers.append(({"regionCode": fixture_region, "productFamily": "CPU Credits",
+                                "usagetype": "CPUCredits:t3", "operation": "T3CPUCredits"}, "vCPU-Hours", "0.05"))
+            prices = []
+            for attrs, unit, rate in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": rate}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # The us-east-1 AmazonS3 rows the S3 Standard and Intelligent-Tiering
+        # readers ask for, at the live list prices (checked 2026-11-29), so the
+        # S3 checks price from the Price List path, not a fallback (pro 11-29c).
+        if (params["ServiceCode"] == "AmazonS3"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            def s3_offer(attrs, unit, *dims):
+                attrs = {"regionCode": fixture_region, **attrs}
+                return attrs, {f"d{i}": {"unit": unit, "beginRange": lo, "endRange": hi, "pricePerUnit": {"USD": usd}}
+                               for i, (lo, hi, usd) in enumerate(dims)}
+            offers = [
+                s3_offer({"productFamily": "Storage", "volumeType": "Standard", "usagetype": "TimedStorage-ByteHrs"}, "GB-Mo",
+                         ("0", "51200", "0.0230000000"), ("51200", "512000", "0.0220000000"), ("512000", "Inf", "0.0210000000")),
+                s3_offer({"productFamily": "Storage", "volumeType": "Intelligent-Tiering Infrequent Access",
+                          "usagetype": "TimedStorage-INT-IA-ByteHrs"}, "GB-Mo", ("0", "Inf", "0.0125000000")),
+                s3_offer({"feeCode": "S3-Monitoring and Automation-ObjectCount", "usagetype": "Monitoring-Automation-INT"},
+                         "Objects", ("0", "Inf", "0.0000025000")),
+                s3_offer({"operation": "S3-INTTransition", "usagetype": "Requests-Tier4"}, "Requests", ("0", "Inf", "0.0000100000")),
+            ]
+            prices = [json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {"fixture": {"priceDimensions": dims}}}})
+                      for attrs, dims in offers
+                      if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters)]
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # Regional On-Demand rows from the AmazonRDS us-east-1 catalog
+        # published 2026-11-27. Enable them once the pro29d fixtures exist.
+        if ((pro29d or pro29i) and params["ServiceCode"] == "AmazonRDS"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = []
+            for engine, deployment, cls, usage, vcpu, memory, usd in (
+                ("PostgreSQL", "Single-AZ", "db.r6g.large", "InstanceUsage:db.r6g.large", "2", "16 GiB", "0.225"),
+                ("PostgreSQL", "Single-AZ", "db.r6g.xlarge", "InstanceUsage:db.r6g.xl", "4", "32 GiB", "0.450"),
+                ("PostgreSQL", "Single-AZ", "db.t4g.medium", "InstanceUsage:db.t4g.medium", "2", "4 GiB", "0.065"),
+                ("PostgreSQL", "Multi-AZ", "db.t4g.medium", "Multi-AZUsage:db.t4g.medium", "2", "4 GiB", "0.129"),
+                ("Aurora PostgreSQL", "Single-AZ", "db.r6g.xlarge", "InstanceUsage:db.r6g.xl", "4", "32 GiB", "0.519"),
+                ("Aurora PostgreSQL", "Single-AZ", "db.r6g.xlarge", "InstanceUsageIOOptimized:db.r6g.xl", "4", "32 GiB", "0.675"),
+            ):
+                attrs = {"regionCode": fixture_region, "productFamily": "Database Instance",
+                         "databaseEngine": engine, "licenseModel": "No license required", "deploymentOption": deployment,
+                         "instanceType": cls, "usagetype": usage, "vcpu": vcpu, "memory": memory, "currentGeneration": "Yes"}
+                offers.append((attrs, "Hrs", usd))
+            if pro29i:
+                # Live AmazonRDS us-east-1 instance rows, checked 2026-11-29, for pro 11-29i.
+                for engine, deployment, cls, usage, vcpu, memory, usd in (
+                    ("PostgreSQL", "Single-AZ", "db.t4g.small", "InstanceUsage:db.t4g.small", "2", "2 GiB", "0.032"),
+                    ("MySQL", "Single-AZ", "db.t4g.small", "InstanceUsage:db.t4g.small", "2", "2 GiB", "0.032"),
+                    ("Aurora PostgreSQL", "Single-AZ", "db.t4g.medium", "InstanceUsage:db.t4g.medium", "2", "4 GiB", "0.073"),
+                ):
+                    attrs = {"regionCode": fixture_region, "productFamily": "Database Instance",
+                             "databaseEngine": engine, "licenseModel": "No license required", "deploymentOption": deployment,
+                             "instanceType": cls, "usagetype": usage, "vcpu": vcpu, "memory": memory, "currentGeneration": "Yes"}
+                    offers.append((attrs, "Hrs", usd))
+            for family, usage, unit, usd in (
+                ("Database Storage", "Aurora:StorageUsage", "GB-Mo", "0.100"),
+                ("Database Storage", "Aurora:IO-OptimizedStorageUsage", "GB-Mo", "0.225"),
+                ("System Operation", "Aurora:StorageIOUsage", "IOs", "0.0000002"),
+                ("Database Storage", "RDS:PIOPS-Storage", "GB-Mo", "0.125"),
+                ("Provisioned IOPS", "RDS:PIOPS", "IOPS-Mo", "0.10"),
+                ("Database Storage", "RDS:GP3-Storage", "GB-Mo", "0.115"),
+                ("Provisioned IOPS", "RDS:GP3-PIOPS", "IOPS-Mo", "0.02"),
+                ("Provisioned Throughput", "RDS:GP3-Throughput", "MBPS-Mo", "0.08"),
+                ("Database Storage", "RDS:Multi-AZ-GP3-Storage", "GB-Mo", "0.230"),
+            ):
+                offers.append(({"regionCode": fixture_region, "productFamily": family, "usagetype": usage}, unit, usd))
+
+            def rds_matches(attrs, f):
+                value = attrs.get(f["Field"], "")
+                return (f["Type"] == "TERM_MATCH" and value == f["Value"]
+                        or f["Type"] == "CONTAINS" and f["Value"] in value)
+
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(rds_matches(attrs, f) for f in filters):
+                    dim = {"unit": unit, "beginRange": "0", "endRange": "Inf", "pricePerUnit": {"USD": usd}}
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": dim}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # us-east-1 DynamoDB rows for pro 11-29e (ddbTestPrices, list checked 2026-11-29).
+        if (params["ServiceCode"] == "AmazonDynamoDB"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            ddb = [
+                ("TimedStorage-ByteHrs", "GB-Mo", "0.2500000000"),
+                ("IA-TimedStorage-ByteHrs", "GB-Mo", "0.1000000000"),
+                ("ReadRequestUnits", "ReadRequestUnits", "0.0000001250"),
+                ("WriteRequestUnits", "WriteRequestUnits", "0.0000006250"),
+                ("IA-ReadRequestUnits", "ReadRequestUnits", "0.0000001550"),
+                ("IA-WriteRequestUnits", "WriteRequestUnits", "0.0000007800"),
+                ("ReadCapacityUnit-Hrs", "ReadCapacityUnit-Hrs", "0.0001300000"),
+                ("WriteCapacityUnit-Hrs", "WriteCapacityUnit-Hrs", "0.0006500000"),
+                ("IA-ReadCapacityUnit-Hrs", "ReadCapacityUnit-Hrs", "0.0001600000"),
+                ("IA-WriteCapacityUnit-Hrs", "WriteCapacityUnit-Hrs", "0.0008100000"),
+            ]
+            prices = []
+            for usagetype, unit, usd in ddb:
+                attrs = {"regionCode": fixture_region, "usagetype": usagetype}
+                offer = json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                    "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                }}})
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(offer)
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # us-east-1 AmazonEFS rows for pro 11-29g (live Price List, checked 2026-11-29).
+        if (params["ServiceCode"] == "AmazonEFS"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            efs_rows = [
+                ({"regionCode": fixture_region, "usagetype": "USE1-ProvisionedTP-MiBpsHrs"}, "MiBps-Mo", "6.0000000000"),
+                ({"regionCode": fixture_region, "usagetype": "USE1-ETDataAccess-Bytes", "operation": "Read"}, "GB", "0.0300000000"),
+                ({"regionCode": fixture_region, "usagetype": "USE1-ETDataAccess-Bytes", "operation": "Write"}, "GB", "0.0600000000"),
+            ]
+            prices = []
+            for attrs, unit, usd in efs_rows:
+                offer = json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                    "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                }}})
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(offer)
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # AmazonElastiCache rows for pro 11-29h (live Price List us-east-1, checked 2026-11-29).
+        if (pro29h_fixture() and params["ServiceCode"] == "AmazonElastiCache"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = []
+            for engine, typ, mem, vcpu, rate in (
+                ("Redis", "cache.t4g.small", "1.37 GiB", "2", "0.0320"),
+                ("Redis", "cache.r7g.xlarge", "26.32 GiB", "4", "0.4370"),
+                ("Redis", "cache.r7g.large", "13.07 GiB", "2", "0.2190"),
+                ("Redis", "cache.m5.large", "6.38 GiB", "2", "0.1560"),
+                ("Valkey", "cache.r7g.large", "13.07 GiB", "2", "0.1752"),
+            ):
+                attrs = {
+                    "regionCode": fixture_region, "productFamily": "Cache Instance", "cacheEngine": engine,
+                    "instanceType": typ, "usagetype": f"NodeUsage:{typ}", "memory": mem, "vcpu": vcpu,
+                }
+                offers.append((attrs, "Hrs", rate))
+            offers.append((
+                {"regionCode": fixture_region, "productFamily": "Cache Instance", "cacheEngine": "Redis",
+                 "instanceType": "cache.m5.large", "usagetype": f"USE1-ExtendedSupportYr1_Yr2-NodeUsage:cache.m5.large",
+                 "memory": "6.38 GiB", "vcpu": "2"},
+                "Hrs", "0.1250",
+            ))
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # AWSLambda us-east-1 rows for pro 11-29j idle-provisioned-concurrency.
+        # Live us-east-1 list prices, checked 2026-11-29 (the same as internal/pricing/longtail_pro.go).
+        if (pro29j_fixture() and params["ServiceCode"] == "AWSLambda"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "usagetype": "Lambda-Provisioned-Concurrency"}, "Lambda-GB-Second", "0.0000041667"),
+                ({"regionCode": fixture_region, "usagetype": "Lambda-Provisioned-Concurrency-ARM"}, "Lambda-GB-Second", "0.0000033334"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # Other services in the fixture region have no test offer: answer "no
+        # offer" (as AWS does for an unknown product) instead of moto's error,
+        # so checks use their built-in list prices and the ledger doesn't take
+        # a failed Price List read for a check that couldn't see (pro 11-29b).
+        if any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters):
+            return Response(json.dumps({"PriceList": []}), content_type="application/x-amz-json-1.1")(environ, start_response)
+
+    # Moto 5.2.5 lacks ListBucketMetricsConfigurations and
+    # ListBucketIntelligentTieringConfigurations; s3-cold-standard-bucket needs
+    # both reads (path-style GET /{bucket}?… against AWS_ENDPOINT_URL).
+    if request.method == "GET":
+        bucket = request.path.lstrip("/").partition("/")[0]
+        if bucket.startswith("e2e-pro29c"):
+            qs = request.query_string.decode()
+            if "metrics" in qs and "ListBucketMetricsConfigurations" in qs:
+                body = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<ListMetricsConfigurationsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    "<MetricsConfiguration><Id>EntireBucket</Id></MetricsConfiguration>"
+                    "<IsTruncated>false</IsTruncated>"
+                    "</ListMetricsConfigurationsResult>")
+                return Response(body, content_type="application/xml")(environ, start_response)
+            if "intelligent-tiering" in qs and "ListBucketIntelligentTieringConfigurations" in qs:
+                body = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<ListBucketIntelligentTieringConfigurationsOutput xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    "<IsTruncated>false</IsTruncated>"
+                    "</ListBucketIntelligentTieringConfigurationsOutput>")
+                return Response(body, content_type="application/xml")(environ, start_response)
+
+    amz = request.headers.get("X-Amz-Target", "")
+    # Moto 5.2.5 accepts UpdateTable's TableClass and drops it; pro 11-29e's
+    # fix needs it kept, so remember it (DescribeTable below reports it).
+    if amz == "DynamoDB_20120810.UpdateTable" and f"/{fixture_region}/dynamodb/" in authorization:
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        params = json.loads(body)
+        if params.get("TableName", "").startswith("e2e-pro29e-") and params.get("TableClass"):
+            ddb_table_class[params["TableName"]] = (params["TableClass"], datetime.now(timezone.utc).timestamp())
+    # Brand-new moto tables fail age and size gates for pro 11-29e; patch DescribeTable only.
+    if (seeded and amz == "DynamoDB_20120810.DescribeTable"
+            and f"/{fixture_region}/dynamodb/" in authorization):
+        body = request.get_data()
+        # Leave moto's own parser the original request body.
+        environ["wsgi.input"] = BytesIO(body)
+        params = json.loads(body)
+        name = params.get("TableName", "")
+        sizes = {"e2e-pro29e-archive": 500 * (1 << 30), "e2e-pro29e-stale": 10 * (1 << 30)}
+        if name.startswith("e2e-pro29e-"):
+            old_created = (datetime.now(timezone.utc) - timedelta(days=400)).timestamp()
+            status_chunks, header_chunks, body_holder = [], [], []
+
+            def capture_sr(status, headers, exc_info=None):
+                status_chunks.append(status)
+                header_chunks.extend(headers)
+
+            app_iter = dispatch(self, environ, capture_sr)
+            if hasattr(app_iter, "__iter__"):
+                body_holder.append(b"".join(app_iter))
+            if status_chunks and body_holder:
+                doc = json.loads(body_holder[0])
+                table = doc.get("Table") or {}
+                table["CreationDateTime"] = old_created
+                if name in sizes:
+                    table["TableSizeBytes"] = sizes[name]
+                if name in ddb_table_class:
+                    cls, at = ddb_table_class[name]
+                    table["TableClassSummary"] = {"TableClass": cls, "LastUpdateDateTime": at}
+                doc["Table"] = table
+                return Response(
+                    json.dumps(doc).encode(),
+                    status=status_chunks[0],
+                    content_type="application/x-amz-json-1.0",
+                )(environ, start_response)
+
+    # Brand-new moto instances and volumes fail age gates for pro 11-29f; patch
+    # Describe* only for resources tagged e2e-fixture=pro29f.
+    if (seeded and request.path == "/" and request.method == "POST"
+            and f"/{fixture_region}/ec2/" in authorization
+            and request.mimetype == "application/x-www-form-urlencoded"):
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        action = parse_qs(body.decode()).get("Action", [""])[0]
+        if action in ("DescribeInstances", "DescribeVolumes"):
+            old_created = (datetime.now(timezone.utc) - timedelta(days=30)).replace(microsecond=0)
+            status_chunks, header_chunks, body_holder = [], [], []
+
+            def capture_sr(status, headers, exc_info=None):
+                status_chunks.append(status)
+                header_chunks.extend(headers)
+
+            app_iter = dispatch(self, environ, capture_sr)
+            if hasattr(app_iter, "__iter__"):
+                body_holder.append(b"".join(app_iter))
+            if status_chunks and body_holder:
+                root = ET.fromstring(body_holder[0])
+                # Moto's EC2 XML has a default namespace: match on local names,
+                # and keep that namespace as the default when writing it back.
+                ns = root.tag[1:].split("}")[0] if root.tag.startswith("{") else ""
+                q = (lambda name: f"{{{ns}}}{name}") if ns else (lambda name: name)
+                if ns:
+                    ET.register_namespace("", ns)
+                stamp = old_created.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+                def is_pro29f(item):
+                    tag_set = item.find(q("tagSet"))
+                    return tag_set is not None and any(
+                        t.findtext(q("key")) == "e2e-fixture" and t.findtext(q("value")) == "pro29f"
+                        for t in tag_set.findall(q("item")))
+
+                def set_child(item, name, text):
+                    el = item.find(q(name))
+                    if el is None:
+                        el = ET.SubElement(item, q(name))
+                    el.text = text
+
+                for item in root.iter(q("item")):
+                    if not is_pro29f(item):
+                        continue
+                    if action == "DescribeInstances" and item.find(q("instanceId")) is not None:
+                        set_child(item, "launchTime", stamp)
+                        # Moto sends no billing code; a Linux On-Demand instance has these.
+                        set_child(item, "usageOperation", "RunInstances")
+                        set_child(item, "platformDetails", "Linux/UNIX")
+                    elif action == "DescribeVolumes" and item.find(q("volumeId")) is not None:
+                        set_child(item, "createTime", stamp)
+                patched = ET.tostring(root, encoding="unicode").encode()
+                return Response(
+                    patched,
+                    status=status_chunks[0],
+                    content_type="text/xml; charset=utf-8",
+                )(environ, start_response)
+
+    # ElastiCache Query API: reserved nodes, member-cluster fields after ModifyReplicationGroup,
+    # and DescribeCacheClusters age for pro 11-29h (rightsizing wants 30 full UTC days).
+    if (seeded and request.path == "/" and request.method == "POST"
+            and f"/{fixture_region}/elasticache/" in authorization
+            and request.mimetype == "application/x-www-form-urlencoded"):
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        action = parse_qs(body.decode()).get("Action", [""])[0]
+        ec = elasticache_backends[fixture_account][fixture_region]
+        if action == "DescribeReservedCacheNodes" and pro29h_fixture():
+            body_xml = (
+                '<DescribeReservedCacheNodesResponse xmlns="http://elasticache.amazonaws.com/doc/2015-02-02/">'
+                "<DescribeReservedCacheNodesResult><ReservedCacheNodes/></DescribeReservedCacheNodesResult>"
+                "</DescribeReservedCacheNodesResponse>")
+            return Response(body_xml, content_type="text/xml")(environ, start_response)
+        if action == "ModifyReplicationGroup" and pro29h_fixture():
+            status_chunks, header_chunks, body_holder = [], [], []
+
+            def capture_sr(status, headers, exc_info=None):
+                status_chunks.append(status)
+                header_chunks.extend(headers)
+
+            app_iter = dispatch(self, environ, capture_sr)
+            if hasattr(app_iter, "__iter__"):
+                body_holder.append(b"".join(app_iter))
+            pro29h_modify_clusters(ec, body)
+            if status_chunks and body_holder:
+                ctype = next((h[1] for h in header_chunks if h[0].lower() == "content-type"), "text/xml")
+                return Response(body_holder[0], status=status_chunks[0], content_type=ctype)(environ, start_response)
+        if action == "DescribeCacheClusters" and pro29h_fixture():
+            old_created = (datetime.now(timezone.utc) - timedelta(days=40)).replace(microsecond=0)
+            status_chunks, header_chunks, body_holder = [], [], []
+
+            def capture_sr(status, headers, exc_info=None):
+                status_chunks.append(status)
+                header_chunks.extend(headers)
+
+            app_iter = dispatch(self, environ, capture_sr)
+            if hasattr(app_iter, "__iter__"):
+                body_holder.append(b"".join(app_iter))
+            if status_chunks and body_holder:
+                root = ET.fromstring(body_holder[0])
+                ns = root.tag[1:].split("}")[0] if root.tag.startswith("{") else ""
+                q = (lambda name: f"{{{ns}}}{name}") if ns else (lambda name: name)
+                if ns:
+                    ET.register_namespace("", ns)
+                stamp = old_created.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+                def set_child(item, name, text):
+                    el = item.find(q(name))
+                    if el is None:
+                        el = ET.SubElement(item, q(name))
+                    el.text = text
+
+                for item in root.iter(q("CacheCluster")):
+                    cid = item.findtext(q("CacheClusterId")) or ""
+                    if not cid.startswith("e2e-pro29h-"):
+                        continue
+                    set_child(item, "CacheClusterCreateTime", stamp)
+                patched = ET.tostring(root, encoding="unicode").encode()
+                ctype = next((h[1] for h in header_chunks if h[0].lower() == "content-type"), "text/xml")
+                return Response(patched, status=status_chunks[0], content_type=ctype)(environ, start_response)
+
+    # EFS speaks REST-JSON (no X-Amz-Target). Brand-new moto file systems fail
+    # the age and size gates of pro 11-29g, and moto 5.2.5 has no
+    # UpdateFileSystem: change moto's own model for e2e-pro29g file systems.
+    if (request.path.startswith("/2015-02-01/file-systems")
+            and f"/{fixture_region}/elasticfilesystem/" in authorization):
+        efs = efs_backends[fixture_account][fixture_region]
+
+        def pro29g_name(fs):
+            return next((t["Value"] for t in efs.list_tags_for_resource(fs.file_system_id) if t["Key"] == "Name"), "")
+
+        if request.method == "GET":
+            old_created = (datetime.now(timezone.utc) - timedelta(days=400)).timestamp()
+            for fs in efs.file_systems_by_id.values():
+                name = pro29g_name(fs)
+                if name.startswith("e2e-pro29g-"):
+                    fs.creation_time = old_created
+                    fs._size_value = int(efs_fixture_sizes.get(name, 0) * (1 << 30))
+        parts = request.path.strip("/").split("/")
+        if request.method == "PUT" and len(parts) == 3:
+            fs = efs.file_systems_by_id.get(parts[2])
+            if fs is not None and pro29g_name(fs).startswith("e2e-pro29g-"):
+                params = json.loads(request.get_data() or b"{}")
+                if params.get("ThroughputMode"):
+                    fs.throughput_mode = params["ThroughputMode"]
+                    if fs.throughput_mode != "provisioned":
+                        fs.provisioned_throughput_in_mibps = None
+                if params.get("ProvisionedThroughputInMibps") is not None:
+                    fs.provisioned_throughput_in_mibps = params["ProvisionedThroughputInMibps"]
+                return Response(json.dumps(fs.info_json()), status=202, content_type="application/json")(environ, start_response)
+
+    # Moto 5.2.5 has no provisioned-concurrency API; serve it for e2e-pro29j- only.
+    if (f"/{fixture_region}/lambda/" in authorization and request.path.startswith("/2019-09-30/functions/")
+            and request.path.endswith("/provisioned-concurrency")):
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        parts = request.path.strip("/").split("/")
+        if len(parts) == 4 and parts[1] == "functions" and parts[2].startswith("e2e-pro29j-"):
+            fn = parts[2]
+            qual = request.args.get("Qualifier")
+            stamp = (datetime.now(timezone.utc) - timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%S.000+0000")
+
+            def pc_for(fn_name, q):
+                cfg = pro29j_pc.get((fn_name, q))
+                if cfg is None:
+                    return None
+                return pro29j_pc_json(fn_name, q, cfg)
+
+            if request.method == "GET" and qual:
+                item = pc_for(fn, qual)
+                if item is None:
+                    return Response(
+                        json.dumps({"message": "Provisioned concurrency configuration not found"}),
+                        status=404, content_type="application/json",
+                    )(environ, start_response)
+                return Response(json.dumps(item), content_type="application/json")(environ, start_response)
+            if request.method == "GET":
+                items = [pro29j_pc_json(fn, q, cfg) for (n, q), cfg in pro29j_pc.items() if n == fn]
+                return Response(
+                    json.dumps({"ProvisionedConcurrencyConfigs": items, "TotalCount": len(items)}),
+                    content_type="application/json",
+                )(environ, start_response)
+            if request.method == "PUT" and qual:
+                params = json.loads(body or b"{}")
+                n = int(params.get("ProvisionedConcurrentExecutions", 0))
+                pro29j_pc[(fn, qual)] = {
+                    "allocated": n, "status": "READY", "modified": stamp,
+                }
+                return Response(
+                    json.dumps(pro29j_pc_json(fn, qual, pro29j_pc[(fn, qual)])),
+                    status=202, content_type="application/json",
+                )(environ, start_response)
+            if request.method == "DELETE" and qual:
+                pro29j_pc.pop((fn, qual), None)
+                return Response("", status=204)(environ, start_response)
+
+    return dispatch(self, environ, start_response)
+
+DomainDispatcherApplication.__call__ = fixture_dispatch
+
+# Moto has no DescribeReservedInstances. The fixture account has none; other
+# regions keep the gap the older parts expect.
+describe_reserved = ReservedInstances.describe_reserved_instances
+def fixture_reserved(self):
+    if self.region == fixture_region:
+        return ActionResult({"ReservedInstances": []})
+    return describe_reserved(self)
+ReservedInstances.describe_reserved_instances = fixture_reserved
+
+# Moto omits the EC2 billing fields. All tagged fixture AMIs are plain Linux.
+describe_instances = InstanceResponse.describe_instances
+def fixture_describe_instances(self):
+    response = describe_instances(self)
+    if self.region == fixture_region:
+        for reservation in response.result["Reservations"]:
+            for instance in reservation.instances:
+                if any(t["key"] == "e2e-fixture" and t["value"] == "pro29" for t in instance.get_tags()):
+                    instance.platform_details = "Linux/UNIX"
+                    instance.usage_operation = "RunInstances"
+    return response
+InstanceResponse.describe_instances = fixture_describe_instances
+
+# Moto's Spot response always uses the legacy EC2-Classic/VPC naming and
+# a fixed 2006 timestamp, even for a Linux/UNIX query for the current week.
+describe_spot_history = SpotInstances.describe_spot_price_history
+def fixture_spot_history(self):
+    response = describe_spot_history(self)
+    if self.region == fixture_region and self._get_param("ProductDescriptions", []) == ["Linux/UNIX"]:
+        for row in response.result["SpotPriceHistory"]:
+            row["ProductDescription"] = "Linux/UNIX"
+            row["Timestamp"] = datetime.now(timezone.utc).isoformat()
+    return response
+SpotInstances.describe_spot_price_history = fixture_spot_history
+
+# These NATs already served traffic for the back-dated metrics window.
+init_nat = NatGateway.__init__
+def init_fixture_nat(self, backend, subnet_id, allocation_id, tags=None, connectivity_type="public"):
+    init_nat(self, backend, subnet_id, allocation_id, tags, connectivity_type)
+    if (tags or {}).get("e2e-fixture") == "pro29":
+        self._created_at -= timedelta(days=7)
+NatGateway.__init__ = init_fixture_nat
+
+init_ec_cluster = CacheCluster.__init__
+def init_pro29h_cache_cluster(self, *args, **kwargs):
+    init_ec_cluster(self, *args, **kwargs)
+    if getattr(self, "cache_cluster_id", "").startswith("e2e-pro29h-"):
+        self.cache_cluster_create_time = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=40)
+CacheCluster.__init__ = init_pro29h_cache_cluster
 
 main(["-H", "127.0.0.1", "-p", sys.argv[1]])
 PYMOTO
@@ -472,6 +1227,23 @@ if "s3-standard-no-tiering" in checks:
     bad.append("S3 tiering needs a daily StandardStorage datapoint")
 if any(f["check"] == "idle-network-firewall" for f in r["findings"]):
     bad.append("idle-network-firewall judged a firewall it can't see the endpoints or metrics of")
+# nat-cross-az needs every day of NAT bytes from CloudWatch, which moto can't
+# serve (CBOR): it must stay quiet rather than guess. Unit tests cover the rule.
+if "nat-cross-az" in checks:
+    bad.append("nat-cross-az judged a NAT gateway without its CloudWatch bytes")
+# nlb-cross-zone also needs every day of ProcessedBytes from CloudWatch.
+if "nlb-cross-zone" in checks:
+    bad.append("nlb-cross-zone judged a load balancer without its CloudWatch bytes")
+# tgw-vpc-peering needs every day of attachment bytes from CloudWatch too.
+if "tgw-vpc-peering" in checks:
+    bad.append("tgw-vpc-peering judged a Transit Gateway without its CloudWatch bytes")
+# endpoint-extra-zones: moto's endpoints sit in one subnet each and are minutes
+# old, so none has a zone to give up. Unit tests cover the rule.
+if "endpoint-extra-zones" in checks:
+    bad.append("endpoint-extra-zones judged an endpoint in one zone or younger than the usage window")
+# nat-share-nonprod needs every day of NAT bytes from CloudWatch, like nat-cross-az.
+if "nat-share-nonprod" in checks:
+    bad.append("nat-share-nonprod judged a NAT gateway without its CloudWatch bytes")
 if not any(f["check"] == "opensearch-extended-support" and f["resource"] == "e2e-old-search" for f in r["findings"]):
     bad.append("opensearch-extended-support missed the planted Elasticsearch 7.4 domain")
 # moto can't answer CloudWatch's CBOR protocol (the Go SDK's default since
@@ -760,4 +1532,14 @@ PY
   if [ -f scripts/e2e-bundle.sh ]; then
     . scripts/e2e-bundle.sh
   fi
+  . scripts/e2e-pro29.sh
+  . scripts/e2e-pro29b.sh
+  . scripts/e2e-pro29c.sh
+  . scripts/e2e-pro29d.sh
+  . scripts/e2e-pro29e.sh
+  . scripts/e2e-pro29f.sh
+  . scripts/e2e-pro29g.sh
+  . scripts/e2e-pro29h.sh
+  . scripts/e2e-pro29i.sh
+  . scripts/e2e-pro29j.sh
 fi

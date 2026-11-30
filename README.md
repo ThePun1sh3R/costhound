@@ -7,17 +7,19 @@
 
 <p align="center">
   <b>Find what you pay for and don't use on AWS, Azure and Google Cloud.</b><br>
-  One read-only command that runs on your machine. Every finding is priced from the cloud's own price list,<br>
-  names who to ask, and comes with a fix you can undo. The next scan proves what each fix saved.
+  One read-only command that runs on your machine. Findings are priced from the cloud's own price list<br>
+  (purchase advice and a few review checks stay unpriced on purpose: <a href="docs/checks.md">docs/checks.md</a>),<br>
+  name who to ask, and come with a fix you can undo. The next scan proves what each fix saved.
 </p>
 
 <div align="center">
 
 | | Checks | Plans |
 |---|---|---|
-| **AWS** | 43 free, 93 more on Pro, 3 more on Team | Free, Pro, Team |
-| **Azure** (preview) | 87 | Pro, Team |
-| **Google Cloud** (preview) | 72 | Pro, Team |
+| **AWS** | 43 free, 102 more on Pro, 3 more on Team | Free, Pro, Team |
+| **Azure** (preview) | 107 | Pro, Team |
+| **Google Cloud** (preview) | 82 | Pro, Team |
+| **Total** | 337 | |
 
 </div>
 
@@ -160,7 +162,7 @@ You need **Viewer** (`roles/viewer`) and **Recommender Viewer** (`roles/recommen
 | | Free | Pro | Team |
 |---|---|---|---|
 | **For** | anyone | one person: up to 3 slots (AWS accounts, Azure subscriptions or GCP projects) | a company: every account |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 93 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (87 checks) and Google Cloud (72 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases idle at the same hours every week |
+| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 102 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
 | **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | ✓ verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | ✓ summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
@@ -248,21 +250,28 @@ One screen of the latest saved scan of every AWS account, Azure subscription set
 ### Pro
 
 <details>
-<summary><b>Show the 93 Pro checks</b></summary>
+<summary><b>Show the 102 Pro checks</b></summary>
 
 | Check | What it finds |
 |---|---|
 | EC2 instances overprovisioned for SQL Server | Running license-included SQL Server Standard or Web instances above the edition's 48 or 32 vCPU limit. Estimates savings at regional On-Demand rates for a smaller type in the same family with the same license and tenancy. |
 | NAT gateways with (almost) no traffic | NAT gateways that sent less than 1 GB in 14 days, still billed $32.85/mo |
+| NAT gateways that subnets in other zones route through | Every byte from those subnets also pays cross-zone transfer, $0.01/GB each way. Reported when a NAT gateway per zone, or pointing the subnets at one that is already there, costs less than that transfer |
+| Network Load Balancers sending traffic across zones | Cross-zone load balancing is on although every zone has healthy targets of its own, so most of the traffic also pays cross-zone transfer, $0.01/GB each way. Turning it off keeps each zone's traffic in that zone |
+| Transit Gateways that only join two VPCs | A Transit Gateway that connects just two VPCs pays an hourly fee for each attachment and a fee per GB. A VPC peering connection between the two has no hourly fee and is free within a zone |
+| Interface endpoints in zones nothing in the VPC runs in | An interface endpoint bills every hour for each zone it has a network interface in. Zones where nothing in the VPC runs can go, keeping at least two for availability |
+| Non-production NAT gateways cheaper to share with another zone | A zone's own NAT gateway bills hours and an IPv4 address every month. When a dev or test one moves so little that cross-zone transfer costs less, its subnets can use the VPC's busiest NAT |
 | Load balancers with targets but no traffic | ALB/NLB with targets and no requests, redirects, connections or bytes in 14 days |
 | Interface and Gateway Load Balancer endpoints with no traffic | Endpoints that processed nothing: interface endpoints are billed $7.30/mo per AZ, Gateway Load Balancer endpoints $7.30/mo each (their fix lists the routes that target them, as comments) |
 | Log groups that ingest the most | Standard-class log groups that ingest 10 GB or more a month, and what the Essentials class (formerly Infrequent Access) saves on ingestion, or S3 for VPC flow logs |
+| VPC flow logs delivering the same traffic to CloudWatch Logs twice | A broader flow log on the same VPC, subnet or interface already captures the traffic; priced from measured ingest when the log group holds one flow log |
 | Public IPv4 on resources that may not need it | Auto-assigned public IPs on EC2 and public databases, $3.65/mo each |
 | EKS clusters paying for extended support | Clusters on a Kubernetes version past standard support: 6x the control-plane price |
 | RDS and Aurora on engine versions past standard support | Databases billed per vCPU-hour for extended support, plus the ones about to start (the dates are read from AWS, not built in) |
 | ElastiCache Redis OSS paying for extended support | Redis OSS 4/5 caches billed extra since 2026-02-01 (v6 from 2027-02-01), priced per node from AWS's Price List |
 | DynamoDB tables with provisioned capacity and no traffic | Provisioned tables (and their indexes) with zero reads and writes in 14 days |
 | On-demand DynamoDB tables unused for 90 days | Active tables with zero consumed read and write units in 90 full UTC days and today so far, including global secondary indexes. Estimates table storage at regional Standard or Standard-IA list rates before the free tier and backup charges. |
+| On-demand DynamoDB tables whose steady traffic costs less on provisioned capacity | On-demand tables with steady traffic in 14 days of hourly CloudWatch consumed units, modelled against provisioned capacity sized to each day's peak minute at 70% utilization; global tables and tables under the per-region metric cap are left out |
 | DynamoDB indexes nobody reads | Global secondary indexes with no reads in 90 days (whatever `-usage-days` says, for monthly and quarterly jobs) while the table's writes are still copied into them: their storage and writes, or their own provisioned capacity; a global table's index only when it's idle in every replica |
 | DynamoDB tables on the costlier table class | Tables that would cost at least $5/mo and 15% less on the other class (Standard or Standard-IA), modelled from the window's CloudWatch use and the region's prices, with the region's free tier counted; global tables are left out |
 | DynamoDB auto scaling with a minimum far above use | Provisioned tables (or indexes) whose auto scaling minimum stayed above what 14 days of CloudWatch traffic needed at the target utilization, priced from capacity-unit hours with the region's free tier counted; idle tables are left to idle-dynamodb |
@@ -270,7 +279,7 @@ One screen of the latest saved scan of every AWS account, Azure subscription set
 | Lambda functions whose calls keep failing | Functions with 10% or more failed calls (100+) over the window, still failing in the last 3 days, with what the failed calls cost at most (listed from $5/mo); not counted in the total (fixing the bug lowers the bill only when the failures were retries) |
 | Lambda functions frequently reaching their timeout | Functions with at least 100 invocations and a p90 duration of at least 98% of the configured timeout. Estimates the compute cost if 10% of calls timed out. The estimate stays outside the savings total. |
 | Lambda provisioned concurrency nobody uses | Versions and aliases kept warm for calls that don't come over the usage window (none, or fewer than allocated even with a quarter to spare; callers that bypass the alias), priced at the provisioned-concurrency rate; with Application Auto Scaling, its minimum |
-| Non-production Auto Scaling group or EKS node group running only On-Demand | Running Linux instances in non-production groups with no configured Spot share |
+| Non-production Auto Scaling group, EKS node group, Karpenter NodePool or EMR TASK nodes running only On-Demand | Running Linux instances with no configured Spot share or, for Karpenter NodePools, no running Spot or Capacity Reservation nodes; EMR CORE and MASTER nodes are ignored and only TASK nodes count; EMR clusters that end after their last step, or started less than a week ago, are skipped. Karpenter NodePools on EKS Auto Mode are skipped. Leaves findings unpriced when a Reserved Instance or an active Compute or EC2 Instance Savings Plan may cover the group |
 | Aurora Serverless v2 clusters that could pause when idle | Clusters held at a minimum above 0 ACUs while their instances sit idle for hours: at 0 an instance pauses after 5 idle minutes and isn't billed for capacity, priced per idle stretch at the capacity measured then (the writer pauses only when the whole cluster is idle; binary logging, logical replication, global databases and provisioned instances keep it awake) |
 | ECS services with running tasks and no load balancer traffic | Active services older than 15 days with zero traffic on every ALB or NLB target group on every full UTC day of the usage window (14 by default). Sparse metrics can produce low-confidence, unpriced findings when target group health still reports. Services without a reliable traffic signal stay unjudged. Linux Fargate On-Demand is priced at regional rates for the current task count. EC2, Fargate Spot and Windows findings are unpriced. |
 | Fargate services sized bigger than their busiest task needs | Linux Fargate services whose busiest task's CPU and memory peaks over the window fit a cheaper valid task size (25% CPU and 33% memory to spare), priced for the tasks running now; auto-scaled services and ones deployed inside the window aren't judged; Fargate Spot services are flagged, not priced |
@@ -279,6 +288,7 @@ One screen of the latest saved scan of every AWS account, Azure subscription set
 | ElastiCache clusters a node size bigger than their peak load needs | Node-based Redis OSS, Valkey and Memcached caches (a replication group or a standalone cluster) whose busiest node's peaks over at least 30 full UTC days fit one node size down in the same family: peak used memory at most half the smaller node's advertised memory (Price List memory includes reserved-memory-percent, default 25%), engine CPU at or below 40% (Memcached scaled by current/target vCPUs; host CPU checked too when the target has 2 vCPUs), Evictions 0 every day, and no NetworkBandwidthIn/Out or NetworkPacketsPerSecondAllowanceExceeded over the window, with CPUUtilization reported on every day on every node. Priced from the Price List as the hourly difference of every node, On-Demand; reserved nodes are never counted as savings (a covered cache is flagged unpriced). Burstable, previous-generation and data-tiering types, caches mid-change, ones with only host CPU (no EngineCPUUtilization), and ones idle-elasticache owns aren't judged |
 | ElastiCache Redis OSS caches that could run Valkey on the same nodes for less | Node-based Redis OSS replication groups and standalone clusters (every member available, one engine and node type, not idle-elasticache's): priced as nodes times the Redis minus Valkey On-Demand node rate from the Price List; an active reserved node of the same family is unpriced; when elasticache-oversized also recommends a smaller type, Valkey savings use that target type so the two findings add up |
 | CloudWatch custom metrics: where the monitoring bill comes from | Namespaces with the most custom metrics (Container Insights, the CloudWatch agent, your apps) and what they cost |
+| Large S3 Standard buckets with no object reads for 30 days | Buckets with at least 1 TiB in S3 Standard and no tiering whose own whole-bucket request metrics counted requests from the window's first two days and no object read (GET) in 30 days. Priced as the move to Intelligent-Tiering: everything beyond 128 KiB per object goes to Infrequent Access, minus the monitoring fee, at the region's list prices. Buckets without request metrics stay on the cost-only check below. |
 | Large S3 Standard buckets without tiering | Buckets with at least 1 TiB in S3 Standard in the latest daily sample from the past 3 days, without enabled lifecycle transitions or expirations or signs of Intelligent-Tiering. Shows estimated monthly storage cost at regional list rates. Savings depend on object access patterns and stay unpriced. |
 | EFS provisioned throughput above measured need | Standard EFS in Provisioned throughput mode at least as old as `-usage-days`, with complete daily DataRead/DataWrite/Metadata totals and hourly TotalIOBytes when Bursting is considered. Compares provisioned throughput above the 50 KiB/s-per-GiB baseline to Elastic and Bursting at live Price List rates (saving at least $10 and 20%). max I/O performance mode skips Elastic |
 | EFS file systems nobody connects to | File systems with zero client connections in 14 days |
@@ -331,6 +341,7 @@ One screen of the latest saved scan of every AWS account, Azure subscription set
 | EMR clusters running previous-generation instances | Counts actual running nodes by type across groups and mixed fleets. Estimates the Linux EC2 On-Demand price difference for comparable newer types at 730 hours per month, assuming the per-instance EMR fee stays the same. If idle EMR already prices the cluster, the replacement estimate is shown as evidence. |
 | EMR clusters with no auto-termination policy | Active clusters on EMR 5.30+ or 6.1+ with no auto-termination policy and step concurrency left on (not auto-terminate after the last step); unpriced because idle hours are unknown; skipped when idle-emr already reported the cluster |
 | EKS clusters whose nodes are held by requests pods don't use | Clusters where pod requests fill most of the nodes but pods use half of that or less even in the busiest 5 minutes of 14 days (Container Insights, each node weighed by its capacity, with 90% of the window covered): what requests sized to use (+50% CPU, +25% memory) would save in nodes, at most half the fleet; low unless every node is Karpenter's, of one type and On-Demand; with enhanced Container Insights, which namespaces hold the requests |
+| EKS managed node groups that can run on fewer nodes | `eks-nodegroup-underused` uses the same Container Insights series to size active, single-type On-Demand groups for the busiest five minutes. Each running node must cover 90% of the window. The target keeps requests within 85% of capacity and use within 60%, with at least one node per zone in use. The estimate starts at $20/mo and is unpriced if a Reserved Instance or Savings Plan may cover the capacity. Review pod placement and disruption budgets before changing the scaling configuration. The ledger verifies the desired size or deletion. |
 | MemoryDB clusters nobody reads or writes | Clusters with no command of any kind on any node in 14 days, priced per node-hour by node type and engine; members of a Multi-Region cluster are low |
 | Multi-AZ RDS for non-production tags | Standalone Multi-AZ DB instances (not Aurora, SQL Server or a cluster member) tagged for dev, test, staging or sandbox via `env`, `environment`, `stage` or `tier`. Prices the Single-AZ delta for the same class and storage. Provisioned IOPS and throughput are excluded. |
 | Burstable EC2 instances paying surplus CPU credits | Running On-Demand Linux and Windows t2, t3, t3a, t4g, t8i and t9g instances (not nano or micro) with positive CPUSurplusCreditsCharged over at least seven full UTC days. Compares surplus cost with moving to a same-size fixed-performance type; savings under $5/mo are skipped. |
@@ -354,7 +365,7 @@ One screen of the latest saved scan of every AWS account, Azure subscription set
 |---|---|
 | Savings Plans and Reserved Instances to buy | Commitment recommendations, shown separately: rightsize first, then commit |
 | Reserved Instances and Savings Plans about to end | EC2, RDS, ElastiCache, OpenSearch and Redshift reservations and Savings Plans that end within 30 days, or ended within the last 30, unless a renewal is queued for all of it: not waste, but a cliff in next month's bill (Cost Explorer utilization for underused commitments is a Pro check; about $0.01 per request, only when active commitments exist) |
-| Databases idle at the same hours every week | RDS instances and Redshift clusters with no connections in the same stretches of every week (nights, weekends) over the last four weeks, read hour by hour, and busy at other hours: what a stop-and-start schedule saves (instance hours only), with the schedule's commands. Reserved ones are flagged, not priced |
+| Databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week | RDS instances and Redshift clusters with no connections, EC2 instances tagged dev, test, qa, staging or sandbox, and non-production On-Demand Auto Scaling groups (not EKS, ECS, Beanstalk, EMR or Karpenter) with no warm pool and no recurring schedule already, idle in the same stretches of every week (nights, weekends) over the last four weeks, read hour by hour by group or instance, and busy at other hours: what a stop-and-start or scale-to-0 schedule saves (instance hours only), with the schedule's commands and their rollback. Ones a reservation, a Savings Plan or a Capacity Reservation bills anyway are flagged, not priced |
 
 CI gates for GitHub Actions (AWS, Azure, GCP): [docs/ci.md](docs/ci.md).
 
@@ -455,7 +466,7 @@ cd fixes/123456789012
 ./ch_8f3a1c90d2-unattached-ebs/rollback.sh       # undo it
 ```
 
-`costhound plan` turns the findings into a folder you can read, commit, review in a pull request and run. It calls no AWS API and runs none of the scripts. Each fix gets:
+`costhound plan` turns the findings into a folder you can read, commit, review in a pull request and run. It calls no AWS API and runs none of the scripts; `costhound apply` runs the ones you pick, after asking twice. Each fix gets:
 
 - `apply.sh`: refuses credentials for any other AWS account; checks the resource again (and its CloudWatch usage, for usage-based findings) and changes nothing if it is no longer waste; backs up first where AWS allows it (a snapshot, an AMI, the saved settings); checks once more right before the change, since a backup can take hours; prints and logs each change; verifies the result. It stops and asks for a person when something says "careful": termination protection, deletion protection, a Kubernetes volume, a load balancer with redirect or fixed-response rules or a Route 53 record pointing at it, an Auto Scaling group, a replicated secret, a bucket policy that names the endpoint being replaced.
 - `rollback.sh`: undoes it from what apply.sh saved. Reversible fixes go back the way they were (a disk type, detailed monitoring, a capacity mode, a scheduled secret deletion, a paused Redshift cluster); restorable ones are rebuilt from their backup (a disk from its snapshot, an instance from its AMI, a load balancer with its listeners and rules, a NAT gateway with the same Elastic IP and its routes, a SageMaker endpoint from its config with its instance counts, a Dedicated Host like the old one), usually with a new ID; one-way ones (deleted snapshots, a released IP address, expired logs and images) say so before you run them.
@@ -471,6 +482,14 @@ The bundle's README lists the fixes easiest-to-undo first, with the saving, the 
 | `-checks` | all | only these checks |
 | `-min-confidence` | low | leave out findings below this confidence |
 | `-min-usd` | 0 | leave out priced findings under this many dollars a month |
+
+`costhound apply` reads the same bundle (`plan.json` and each fix's `apply.sh`). It runs every `apply.sh --check` (or only the IDs you pick with `-fix`), prints each fix still worth doing in plain words (what it does, the backup step, undo or **CAN'T BE UNDONE**, saving and confidence), and one line each for fixes that no longer apply. With `-check` it stops there. Otherwise it asks which numbered fixes to run, shows them again with the total saving, asks you to type `yes`, then runs each chosen `apply.sh` with `COSTHOUND_CONFIRM=yes` so the script's own prompt is skipped. costhound still calls no cloud API; the scripts use your CLI login. Exit `0` unless a fix stops with an error (`1`).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-from` | `fixes` | fix bundle folder from `costhound plan -out` |
+| `-fix` | all | only these finding IDs (comma-separated); still asks before running |
+| `-check` | off | read-only: list fixes after `apply.sh --check`; changes nothing |
 
 ## Who to ask: owners
 
@@ -588,7 +607,7 @@ If a permission is missing, costhound skips only that check and lists what it co
 - **Settings that can hold secrets are dropped on arrival.** A few describe calls the checks need also answer with settings where people sometimes paste passwords: Lambda `ListFunctions` (environment variables, and a container image's command), API Gateway `GetStages` (stage variables), EC2 `DescribeSpotFleetRequests` (a Spot Fleet launch specification's user data; costhound keeps only the request ID and state), and on Pro plans EMR `DescribeCluster` (configurations) and `ListSteps` (step arguments), Lambda `ListEventSourceMappings` (event filters), ECS `DescribeServices` (a Service Connect log driver's options, such as a Splunk token), `DescribeTaskDefinition` (container environment variables) and Bedrock `GetKnowledgeBase` (a vector store's connection string and database user; costhound keeps only the knowledge base's ID, name and OpenSearch Serverless collection). DMS reads can include Kerberos configuration, replication settings and failure messages. Load balancer `DescribeListeners` and `DescribeRules` answer with OIDC login settings and fixed response bodies: costhound keeps only each action's type. Transfer `DescribeServer` can include custom identity provider URLs and login banners. EMR Serverless `GetApplication` returns runtime configuration, which costhound discards. App Runner `DescribeService` can include runtime environment variables and build configuration. Costhound keeps only the instance memory and auto scaling configuration ARN. costhound drops those settings as each answer arrives: they are never stored, printed, logged or sent, and tests plant a secret in each to prove it. With `iam-policy-strict.json`, AWS refuses those calls, so nothing comes back at all.
 - **CloudTrail only when you ask.** With `-creators` (Pro), costhound reads CloudTrail's event history, your account's audit log, for findings with no owner tag, to name who created each resource, and for empty hosted zones, to leave out the ones made in the last 24 hours (CreateHostedZone, zone IDs only). It keeps the creating event's name, date and caller, and drops the rest of each event as it arrives (request parameters, source IP addresses, access keys). The creator sits next to "no owner tag" and never counts as an owner. Without the flag, costhound refuses `LookupEvents` itself. With `-creators`, saved runs hold people's names; `-redact` hides them.
 - **Every run says what it did.** The report lists each AWS call it made (`run` in `-json`), and its run ID is in every request's user agent, so your own CloudTrail can confirm it: the text report gives the `aws cloudtrail lookup-events` command, which should print `[]`.
-- **The fix commands, and the Pro fix bundles, are for you to review and run.** costhound never runs them. Where AWS allows a backup, a destructive fix starts with one (a snapshot before deleting a volume, an AMI before terminating an instance, a 30-day recovery window before deleting a secret). Commands never overwrite existing lifecycle rules.
+- **The fix commands, and the Pro fix bundles, are for you to review and run** (or pick in `costhound apply`, which lists them and asks twice before running any script). Where AWS allows a backup, a destructive fix starts with one (a snapshot before deleting a volume, an AMI before terminating an instance, a 30-day recovery window before deleting a secret). Commands never overwrite existing lifecycle rules.
 - **It only reports what's yours.** Snapshots and AMIs are read with the owner set to your own account, and costhound drops anything another account owns.
 - **It knows what's in use.** It never reports snapshots behind any of your AMIs (including deprecated and disabled ones), or snapshots managed by AWS Backup or Data Lifecycle Manager.
 - **Nothing leaves your machine.** No telemetry, no account, no server. The only network call outside AWS is the Slack webhook, and only when you pass one.
@@ -601,12 +620,12 @@ The Pro Spot check looks at tagged non-production Auto Scaling groups and EKS no
 
 ## Azure (preview)
 
-Pro and Team can run 87 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). First-time setup is in [docs/azure.md](docs/azure.md).
+Pro and Team can run 107 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). First-time setup is in [docs/azure.md](docs/azure.md).
 
 ### What it scans
 
 <details>
-<summary><b>Show the 87 Azure checks</b></summary>
+<summary><b>Show the 107 Azure checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -614,17 +633,24 @@ Pro and Team can run 87 Azure preview checks, including the Azure Advisor check.
 | Stopped-but-allocated VMs | VMs in PowerState/stopped that still incur compute; deallocate stops that charge (disks stay billed) |
 | Disks kept on deallocated VMs | Managed disks still attached to a PowerState/deallocated VM |
 | Premium SSD disks that fit Standard SSD | Premium_LRS/ZRS disks on running VMs whose composite IOPS and throughput peaks fit the same-size Standard SSD tier (50% headroom); prices capacity gap minus Standard SSD transactions |
+| Busy Premium SSD data disks cheaper as Premium SSD v2 | Premium_LRS data disks on zonal running VMs (P15+) whose peaks fit Premium SSD v2 at provisioned IOPS and MB/s with 50% headroom; prices Premium tier capacity minus v2 capacity and billable performance |
 | Premium SSD v2 or Ultra disks over-provisioned | PremiumV2_LRS or UltraSSD_LRS disks on running VMs whose provisioned IOPS and MB/s exceed composite disk peaks (50% headroom); prices billable provisioned performance |
 | Idle running VMs | Running VMs with covered low CPU, network and disk ops over the metric window; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set |
 | Idle Uniform virtual machine scale sets | Uniform scale sets with capacity and covered low CPU, network and disk ops on the set resource |
-| Non-production scale set or AKS node pool without Spot | Uniform scale sets or AKS user node pools tagged non-production that still run regular-priority VMs; priced at today's Spot list-price delta |
+| Non-production scale set or AKS node pool without Spot | Uniform scale sets or AKS user node pools tagged non-production that still run regular-priority VMs; priced at today's Spot list-price delta; does not read tenant reservations or savings plans |
+| Non-production VMs idle at the same hours every week | Running non-production VMs idle on the same weekly schedule for at least two weeks (hourly CPU and network from Azure Monitor); priced at pay-as-you-go for the deallocated hours unless an active tenant savings plan or a same-region VM reservation for that series covers them; auto-shutdown fix comments only |
+| Non-production scale sets idle at the same hours every week | Uniform non-production scale sets (not AKS or other service-owned) idle on the same weekly schedule for at least two weeks (hourly busiest-instance CPU and network from Azure Monitor); priced at pay-as-you-go for the instance-hours at capacity 0 unless an active tenant savings plan or a matching reservation may cover them; skipped when an autoscale schedule already targets the set |
 | Azure ML clusters with idle minimum nodes | Azure Machine Learning compute clusters whose minimum keeps dedicated nodes running that no job used in 14 days; prices the unused nodes at the VM list rate |
 | Azure VM backups still billed after the VM was deleted | Recovery Services vault VM backup items whose source VM is gone, last recovery point at least 7 days old; prices protected-instance and vault storage when the vault holds only those orphans |
 | Reservations and savings plans paid for but not used | Tenant-wide reservations and savings plans with low 30-day utilization; priced VM reservations and USD hourly savings plans |
+| Compute savings plans Azure Cost Management recommends buying | Subscription-scoped Compute savings plan purchase advice from Cost Management benefit recommendations (30-day lookback); not waste, not in the total or ledger |
+| Reservations Azure Cost Management recommends buying | VM, SQL, Cosmos DB and App Service reservation purchase advice from Consumption reservation recommendations (30-day lookback, Single scope); not waste, not in the total or ledger |
 | Managed HSM pools nobody uses | Pools awaiting activation for at least 7 days or with zero service API hits across 14 full UTC days. |
 | Deleted Managed HSM pools still billed until purge | Soft-deleted pools that can be purged early. Estimates the charges through the scheduled purge date, capped at 730 hours. |
 | Azure scale set one size too big | Every instance in a Uniform scale set has enough CPU, memory, disk and network headroom to move one size down in the same family. Skips idle sets and sets with autoscale. |
+| AMD sibling for Intel D/E scale sets | Uniform scale sets on Intel D- and E-series sizes whose AMD sibling costs less per instance with the same gates on every instance; skips sets flagged idle, oversized or Spot-candidate in the same scan |
 | Oversized running VMs | Running VMs whose peaks fit the next smaller available size in the same Azure SKU family; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set |
+| AMD sibling for Intel D/E VMs | Running Intel D- and E-series VMs whose AMD sibling with the same vCPUs and memory costs at least $10 and 3% less at pay-as-you-go; prices before Monitor; skips VMs flagged idle, oversized, stopped-allocated, previous-generation or off-hours in the same scan |
 | Previous-generation running VMs | Standalone running VMs on v1–v3 sizes Microsoft has announced for retirement when a cheaper D/E v5 size in the same region has at least the same vCPUs and memory; skips Ultra or ephemeral OS disks and VMs flagged idle, oversized or stopped-allocated in the same scan |
 | Unused Standard static public IPv4 | Standard static public IPv4 addresses with no IP configuration or NAT gateway |
 | Idle NAT gateways | Standard NAT gateways with no subnets, or with covered zero ByteCount |
@@ -639,10 +665,12 @@ Pro and Team can run 87 Azure preview checks, including the Azure Advisor check.
 | Oversized DTU SQL databases | Standard and Premium single databases whose usage peaks and configured size fit the next smaller size in the same tier |
 | Empty Standard DTU SQL elastic pools | Active Standard DTU pools with a complete empty database list |
 | Idle Standard DTU SQL elastic pools | Active Standard DTU pools with databases listed but covered low pool DTU, no pool sessions and zero successful connections on every database |
+| Oversized Gen5 vCore SQL elastic pools | General Purpose or Business Critical Gen5 elastic pools whose pool-level metric peaks fit one vCore size down in the same tier |
 | Unused Azure Hybrid Benefit (`azure-hybrid-benefit-unused`) | Windows VMs and Uniform scale sets paying Windows Server rates, plus SQL VMs, provisioned vCore single databases, vCore elastic pools and SQL Managed Instances paying the SQL license meter. Savings require eligible licenses. |
 | Idle Standard/Premium Azure Firewalls | Standard or Premium Firewalls with covered zero DataProcessed |
 | Premium Azure Firewalls on Standard fit | Premium firewalls with a policy chain showing no TLS inspection, IDPS or URL filtering and busiest-hour DataProcessed under Standard headroom; prices Premium minus Standard deployment hours |
 | Idle PostgreSQL/MySQL flexible servers | Running flexible servers with covered low CPU and zero active connections |
+| Non-production PostgreSQL and MySQL flexible servers idle at the same hours every week | Running non-production flexible servers idle on the same weekly schedule for at least two weeks (hourly CPU and connections from Azure Monitor); priced at compute for the stopped hours; stop/start fix comments only |
 | Oversized PostgreSQL/MySQL flexible servers | General Purpose and Memory Optimized servers whose covered CPU, memory, I/O and connection peaks fit the next smaller SKU in the same series |
 | High availability on non-production PostgreSQL/MySQL flexible servers | Running General Purpose or Memory Optimized flexible servers with zone-redundant or same-zone HA and common dev/staging tags; prices the standby compute (and notes standby storage) |
 | Idle Azure Cache for Redis | Caches with covered zero clients and commands processed |
@@ -650,6 +678,9 @@ Pro and Team can run 87 Azure preview checks, including the Azure Advisor check.
 | Empty AKS Standard clusters | AKS Standard clusters with every node pool at zero nodes and no autoscaling growth |
 | Idle AKS clusters | Running VMSS-backed AKS clusters with no ready pods outside system namespaces over the covered idle window |
 | AKS nodes the autoscaler marks unneeded held by pool minimums | Autoscaled pools at their minimum while cluster autoscaler unneeded-node counts stay positive over the metric window |
+| AKS node pools on retiring VM sizes | Running VMSS node pools on sizes Microsoft announced for retirement when a cheaper same-shape v5 size fits; pool move is review-only |
+| AKS node pools with billable managed OS disks | Running VMSS pools on Managed OS disks when the node size fits the same ephemeral OS size on cache or temp disk |
+| Manually scaled AKS node pools with low CPU and memory use | Running VMSS pools with the autoscaler off whose 14-day node metrics show fewer nodes could carry peak use; savings are removable nodes at retail VM rates; review-only (requests not visible) |
 | Non-production AKS clusters on the paid Standard tier | Standard Base-tier clusters with non-production cluster tags and 1–9 running nodes; prices the Standard versus Free tier management gap |
 | Idle Event Hubs Premium namespaces | Premium Event Hubs namespaces with covered zero incoming and outgoing messages |
 | Oversized Event Hubs Premium namespaces | Premium namespaces with two or more processing units whose covered CPU and memory peaks fit one step down |
@@ -661,6 +692,9 @@ Pro and Team can run 87 Azure preview checks, including the Azure Advisor check.
 | Premium managed-disk snapshots | Non-incremental Premium_LRS / Premium_ZRS snapshots younger than `-snapshot-age` days; unpriced (rate gap in evidence; Azure bills used size) |
 | Idle provisioned Gen5 vCore SQL databases | Single General Purpose / Business Critical Gen5 databases with covered low CPU, no sessions and zero successful connections |
 | Oversized provisioned Gen5 vCore SQL databases | Single General Purpose / Business Critical Gen5 databases whose covered metric peaks fit one vCore size down in the same tier |
+| Business Critical SQL databases for General Purpose | Single Business Critical Gen5 databases whose 30-day IO, log and in-memory peaks fit General Purpose at the same vCores; skips databases flagged idle or oversized |
+| Provisioned General Purpose SQL databases for serverless | Single Gen5 General Purpose databases idle enough over 4 weeks of hourly metrics that serverless auto-pause would cost less; skips auto-pause blockers and databases flagged idle |
+| Single General Purpose SQL databases for elastic pool | Two or more Gen5 General Purpose singles on one server (same licence type and zone redundancy) whose summed hourly peaks fit a smaller vCore elastic pool; skips databases flagged idle, oversized or serverless |
 | Idle SQL Managed Instances | Ready instances with 14 covered days of low peak CPU and at most 1 GiB of writes |
 | Oversized Gen5 SQL Managed Instances | Instances whose 30-day CPU peak and reserved storage fit the next smaller vCore size |
 | Empty paid Windows App Service plans | Paid dedicated Windows plans with a complete empty site list |
@@ -681,6 +715,7 @@ Pro and Team can run 87 Azure preview checks, including the Azure Advisor check.
 | Idle Container Instances | Running container groups with covered near-zero CPU and zero network; prices Linux Standard/Spot vCPU+memory hours |
 | Idle Azure-SSIS integration runtimes | Started Azure-SSIS runtimes in Data Factory with 14 days of zero package runs, zero starts and CPU at or under 5%; prices every node at the SSIS list rate (SSISDB on Azure SQL bills separately) |
 | Idle Azure OpenAI provisioned throughput deployments | Global, Data Zone and Regional provisioned OpenAI deployments with zero requests on all 14 days. Prices PTU hours and flags the effect of prepaid reservations. |
+| Azure OpenAI provisioned throughput deployments whose 30-day peak utilization fits on fewer PTUs | Provisioned deployments whose daily peak AzureOpenAIProvisionedManagedUtilizationV2 fits a smaller supported PTU count with peak under 80%; prices removable PTU-hours. |
 | Idle Consumption Container Apps with minimum replicas | Apps with ingress and HTTP-only scaling that kept replicas warm with zero requests on all 30 days. Prices idle CPU and memory before the free grant. |
 | Unused DDoS Network Protection plans | DDoS Network Protection plans with no associated VNets (or public IPs) visible; prices the Network Protection Plan meter |
 | Unused private endpoints | Private endpoints with no Approved private link connection |
@@ -694,13 +729,17 @@ Pro and Team can run 87 Azure preview checks, including the Azure Advisor check.
 | Idle Stream Analytics jobs | Running Cloud jobs with covered zero InputEvents (and heartbeat); prices SU × Standard / Standard V2 tier-0; stop loses window state |
 | Idle Azure Data Explorer clusters | Running clusters with covered zero queries and ingestion; unpriced (markup per-vCore UNCONFIRMED) |
 | Cosmos DB overprovisioned throughput | Manual RU/s far above peak NormalizedRUConsumption; prices the shrink to max(minimumThroughput, peak×1.3); skips serverless/autoscale/free |
+| Cosmos DB throughput billing mode | Manual or autoscale SQL throughput when 30 days of hourly metrics show the other mode saves ≥15% at list price; skips resources overprovisioned already flags |
 | Non-production Cosmos DB extra regions | Tagged dev/test/staging and replicated to multiple regions; prices removing extra regions' provisioned throughput (lower bound) |
 | Idle Analysis Services servers | Running (Succeeded) servers with covered idle metrics; prices by SKU; pausing stops compute (model persistence UNCONFIRMED) |
 | Azure Advisor Cost recommendations nothing else covers | Advisor's own cost recommendations for resources no other check reports, priced from Advisor's own estimate |
+| Log Analytics workspaces on the wrong pricing tier | Pay-as-you-go or commitment-tier workspaces whose last 31 days of Analytics ingestion fit a cheaper tier or pay-as-you-go |
+| Log Analytics tables paying for interactive retention | Analytics tables keeping data past the free retention window when long-term retention is cheaper |
+| Big Log Analytics tables that could use Basic | Analytics tables on the fixed Basic list (ContainerLogV2, AppTraces, StorageBlobLogs, StorageFileLogs, AKSAudit, AKSControlPlane) on pay-as-you-go |
 
 </details>
 
-Azure Advisor Cost recommendations are read too. When one matches a costhound finding on the same resource and charge, costhound's finding wins and shows Advisor's advice; otherwise they appear as `azure-advisor` findings priced from Advisor savings fields when monthly vs annual is unambiguous (never booked as fixes); subscription-scoped reservation and savings-plan advice stays purchase advice outside the waste total.
+Azure Advisor Cost recommendations are read too. When one matches a costhound finding on the same resource and charge, costhound's finding wins and shows Advisor's advice; otherwise they appear as `azure-advisor` findings priced from Advisor savings fields when monthly vs annual is unambiguous (never booked as fixes); subscription-scoped reservation and savings-plan advice stays purchase advice outside the waste total. `azure-savings-plan-to-buy` reads the same savings-plan estimates from Cost Management benefit recommendations and supersedes Advisor's duplicate savings-plan purchase advice when that read succeeds. `azure-reservation-to-buy` adds subscription-scoped VM, SQL, Cosmos DB and App Service reservation estimates from Consumption reservation recommendations; Advisor reservation advice is kept.
 
 App Service plan regions are stored as ARM names (for example `westeurope`, not `west europe`), so each App Service finding gets a new ID once after upgrading past that change.
 
@@ -785,7 +824,7 @@ Azure PAYG VM pricing looks up Linux and Windows rates by region and VM size. Re
 
 ### Fix bundles
 
-`-out` writes `apply.sh` and `rollback.sh` for ten kinds of finding; costhound never runs them. Every apply.sh re-checks the resource live (it still exists and is still stopped, unattached, unused, empty, Ready, Online or Running, with the reported size or SKU and the same tags), asks first, and changes nothing if anything differs:
+`-out` writes `apply.sh` and `rollback.sh` for ten kinds of finding; costhound runs none of them unless you pick them in `costhound apply -from <folder>`, which asks twice. Every apply.sh re-checks the resource live (it still exists and is still stopped, unattached, unused, empty, Ready, Online or Running, with the reported size or SKU and the same tags), asks first, and changes nothing if anything differs:
 
 - stopped-but-allocated VMs: deallocate; rollback starts the VM.
 - unattached managed disks: an incremental snapshot first (re-checking the disk's uniqueId, and after the snapshot that lastOwnershipUpdateTime and Unattached are unchanged), and the delete only once it has succeeded; rollback makes the disk again from the snapshot with the same name, SKU, size, zone and tags. A disk with a customer-managed key, Azure Disk Encryption, a Trusted Launch or confidential VM security type, or private-link-only access needs a decision (exit 4); Ultra Disk, Premium SSD v2 and shared disks (maxShares > 1) stay review steps.
@@ -806,12 +845,12 @@ Preview: each run is compared with the last scan of the same subscription set, a
 
 ## Google Cloud (preview)
 
-Pro and Team can run 72 Google Cloud preview checks. The report is labelled GCP (preview). See [first-time setup](docs/gcp.md).
+Pro and Team can run 82 Google Cloud preview checks. The report is labelled GCP (preview). See [first-time setup](docs/gcp.md).
 
 ### What it scans
 
 <details>
-<summary><b>Show the 72 Google Cloud checks</b></summary>
+<summary><b>Show the 82 Google Cloud checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -820,9 +859,15 @@ Pro and Team can run 72 Google Cloud preview checks. The report is labelled GCP 
 | Unused static public IPv4 | RESERVED static external IPv4 addresses with no users |
 | Public IPv4 on VMs | Attached external IPv4 on running VMs and confirmed static IPv4 on stopped VMs. Spot and preemptible findings are unpriced. A static address must also be released for the saving, since a detached one bills more. |
 | Idle running VMs | Running VMs with covered low CPU, network and disk ops, including predefined and custom types with catalog rates (MIG members are judged as a group, not individually) |
-| Oversized running VMs | Running VMs whose peaks fit a smaller size of the same series and shape listed in their zone (standalone VMs only; MIG members are covered by the MIG checks) |
+| Non-production VMs idle at the same hours every week | Non-production standalone VMs idle on a repeating weekly schedule (nights and weekends); saving priced on vCPU and memory only unless the VM has sole-tenant placement, reservation affinity, or a commitment resource policy |
+| Non-production Cloud SQL instances idle at the same hours every week | Non-production PostgreSQL and MySQL primaries idle on a repeating weekly schedule; saving priced on vCPU and memory only (storage and IP keep billing) |
+| Oversized running VMs | Running VMs whose peaks fit a smaller size of the same series and shape listed in their zone, with measured egress under a quarter of that type's documented bandwidth cap (standalone VMs only; MIG members are covered by the MIG checks) |
+| Cheaper E2 family VMs | Running predefined N2 VMs whose same vCPU and memory E2 type costs at least $10 and 5% less after N2's sustained use discount, with CPU and egress peaks that fit E2 limits (standalone VMs only) |
+| Compute Engine resource commitments to buy | The steady floor of eligible VMs across scanned projects on a billing account, after subtracting active commitments. Shows one- and three-year savings and break-even usage as purchase advice outside the waste total. |
+| Expiring Compute Engine resource commitments | Commitments without auto-renew that end in the next 30 days or ended in the last 30 days, after checking for replacement capacity. Shows the estimated on-demand price increase when rates are available. |
+| Underused Compute Engine resource commitments | Compares commitments with at least 30 days left against eligible running VMs in the scanned projects. Flags at least 2 unused vCPUs and at least 10% unused. Estimated cost stays outside the waste total. |
 | Idle managed instance groups | Fixed-size managed instance groups whose every member is idle by the same VM metrics; resize to zero |
-| Managed instance group one size too big | Fixed-size MIGs whose every member fits the next-smaller machine type in the zone; roll out a smaller template |
+| Managed instance group one size too big | Fixed-size MIGs whose every member fits the next-smaller machine type in the zone, including the same egress cap rule as oversized VMs; roll out a smaller template |
 | Idle pd-ssd that fit pd-balanced | pd-ssd disks on running VMs whose covered IOPS/throughput fit pd-balanced limits |
 | Idle Public NAT gateways | Public NATs with no attributable subnets, or with covered zero NAT bytes |
 | Idle HTTP(S) forwarding rules | Global external HTTP(S) forwarding rules with empty backends or covered zero requests |
@@ -839,10 +884,13 @@ Pro and Team can run 72 Google Cloud preview checks. The report is labelled GCP 
 | Idle Filestore | Filestore instances with covered zero NFS activity |
 | Oversized Filestore instances | Zonal, Regional, Enterprise and High Scale SSD Filestore with covered peaks that fit a smaller shrinkable capacity (snapshots and performance headroom included) |
 | Idle Cloud Run minimum instances | Cloud Run services with a service-level minimum and covered zero requests |
+| Oversized Cloud Run services | Request-based Cloud Run services whose CPU and memory limits sit well above 30-day utilization peaks on billed instance time |
 | Empty regional GKE Standard clusters | Regional GKE Standard clusters with zero nodes and no autoscaling growth |
 | GKE node pool without autoscaling whose pods request far less than its nodes offer | Single-pool Standard clusters where pod requests fit on fewer nodes at 70% of allocatable CPU and memory |
+| Fixed-size GKE node pools in multi-pool clusters whose nodes use a small part of their CPU and memory | Multi-pool Standard clusters where node CPU and non-evictable memory use fit on fewer fixed-size nodes at 60% headroom |
+| Autoscaled GKE node pools at their minimum whose nodes use a small part of their CPU and memory | Multi-pool Standard clusters whose autoscaled pools sat at their minimum while hourly node use fits a lower minimum at 60% headroom |
 | GKE Standard clusters whose nodes are held by requests pods do not use | Standard clusters whose pod requests fill at least 60% of the nodes while use stays at half of the requests or less, even in the busiest 5 minutes: priced as the share of the node bill that requests sized to use would free, after the node-pool and Spot findings on the same pools |
-| Non-production MIGs and GKE node pools that may fit Spot | Managed instance groups and GKE node pools labelled non-production that still run standard VMs, priced at the Spot gap from the catalog snapshot; groups labelled protect, keep, do-not-delete, standby or replica are skipped |
+| Non-production MIGs and GKE node pools that may fit Spot | Managed instance groups and GKE node pools labelled non-production that still run standard VMs, priced at the Spot gap from the catalog snapshot; does not read commitments or reservations; groups labelled protect, keep, do-not-delete, standby or replica are skipped |
 | GKE clusters in extended support | Extended release channel clusters on a minor version past standard support, billed the extended period cluster management fee until upgraded; minors that leave standard support within 180 days are a forecast |
 | Idle Cloud Composer 2 environments | Running Composer 2 environments with covered zero DAG and task runs |
 | Idle Vertex AI endpoints | Endpoints with dedicated replicas and covered zero predictions |
@@ -869,6 +917,7 @@ Pro and Team can run 72 Google Cloud preview checks. The report is labelled GCP 
 | BigQuery reservation paying for baseline slots no project uses | Older reservations with paid baseline slots, no assignments or idle-slot sharing, and pay-as-you-go savings after active commitments |
 | Log buckets kept longer than the free 30 days | User-defined Cloud Logging buckets (not _Required) with retention over 30 days, unlocked, and charged bytes_stored past the default window; priced from the catalog GiB-month rate × retained volume |
 | Logs that cost the most to ingest into Cloud Logging | Per-project `logging.googleapis.com/byte_count` by log ID over the metric window; up to five logs whose cutting would save at least $25/month at list price after the project free ingest tier (vended VPC/firewall/NAT logs at the vended rate) |
+| Metric types that ingest the most chargeable data into Cloud Monitoring | Per-project `monitoring.googleapis.com/billing/bytes_ingested` and `samples_ingested` by `metric.label.metric_type` over the metric window; up to five chargeable types whose excluding would save at least $25/month at tiered Monitoring list price (Ops Agent, custom, logs-based, and Managed Prometheus metrics) |
 | Idle Vertex AI Workbench instances | ACTIVE Workbench (notebooks v2) instances whose underlying Compute Engine VM shows covered low CPU; priced as VM compute plus the Workbench management fee (e2/n1/n2/n2d); CPU idle is an approximation of Workbench's kernel-activity shutdown |
 | Idle Dataflow streaming jobs | RUNNING STREAMING jobs with covered zero throughput; priced from current worker vCPU, memory and disk (Streaming Engine units not priced) |
 | Idle regional LB forwarding rules | Regional external Application LB and regional proxy Network LB forwarding rules with covered zero traffic; unpriced (docs do not say how regional rules bill) |
@@ -890,7 +939,7 @@ Pro and Team can run 72 Google Cloud preview checks. The report is labelled GCP 
 
 </details>
 
-GCP Recommender ACTIVE recommendations are read too: idle VM/disk/address and machine-type, Cloud SQL idle and overprovisioned, idle custom images, GKE diagnosis cost/idle-cluster, idle and underused reservations, Cloud Run cost, MIG machine-type, CUD usage-commitment (kind `commitment`, never in the waste total), and Cloud Storage bucket soft-delete. When one matches a costhound finding on the same resource, costhound's finding wins and shows Recommender's advice; otherwise they appear as `gcp-recommender` findings priced from Recommender's own `costProjection` when USD savings and duration are unambiguous (never booked as fixes).
+GCP Recommender ACTIVE recommendations are read too: idle VM/disk/address and machine-type, Cloud SQL idle and overprovisioned, idle custom images, GKE diagnosis cost/idle-cluster, idle and underused reservations, Cloud Run cost, MIG machine-type, CUD usage-commitment (kind `commitment`, never in the waste total), and Cloud Storage bucket soft-delete. When one matches a costhound finding on the same resource, costhound's finding wins and shows Recommender's advice; otherwise they appear as `gcp-recommender` findings priced from Recommender's own `costProjection` when USD savings and duration are unambiguous (never booked as fixes). `gcp-cud-to-buy` supersedes Compute Engine usage commitment recommendations in each project and region it covers.
 
 ### Check your setup
 
@@ -971,7 +1020,7 @@ From Google's Cloud Billing Catalog (USD list prices). A dated catalog snapshot 
 
 ### Fix bundles
 
-`-out` writes `apply.sh` and `rollback.sh` for six kinds of finding; costhound never runs them. Every apply.sh re-checks the resource live (the same immutable ID, still running, unattached or unused, with the reported machine type, disk type or size and the same labels), asks first, and changes nothing if anything differs:
+`-out` writes `apply.sh` and `rollback.sh` for six kinds of finding; costhound runs none of them unless you pick them in `costhound apply -from <folder>`, which asks twice. Every apply.sh re-checks the resource live (the same immutable ID, still running, unattached or unused, with the reported machine type, disk type or size and the same labels), asks first, and changes nothing if anything differs:
 
 - idle running VMs: stop; rollback starts the VM.
 - unattached zonal Persistent Disks (pd-standard, pd-balanced, pd-ssd): a snapshot first (re-checking lastAttachTimestamp and lastDetachTimestamp afterwards, and that the disk is still unattached), and the delete only once it is READY and of this disk; rollback makes the disk again from the snapshot with the same name, type, size, zone and labels. A disk with a Cloud KMS or customer-supplied key needs a decision (exit 4); regional, Hyperdisk and pd-extreme disks stay review steps.

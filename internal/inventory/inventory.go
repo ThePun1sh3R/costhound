@@ -25,18 +25,37 @@ import (
 	"github.com/aws/smithy-go"
 )
 
+// LBHealthyTarget is one healthy target in a target group, for zone checks.
+type LBHealthyTarget struct {
+	InstanceID string // set for instance targets; zone comes from the instance
+	Zone       string // set for ip targets in the VPC; empty for instance targets
+}
+
+// LBTargetGroup is one target group attached to a load balancer.
+type LBTargetGroup struct {
+	ARN        string
+	TargetType string // instance, ip, lambda, alb, ...
+	Healthy    []LBHealthyTarget
+	// OutsideVPC: a healthy IP target outside the VPC (zone "all"). It has no
+	// zone, so per-zone checks can't judge the group.
+	OutsideVPC bool
+}
+
 // LoadBalancer is an ALB/NLB/GWLB with its target counts already resolved.
 type LoadBalancer struct {
 	ARN          string
 	Name         string
 	Type         string
+	State        string // active, provisioning, ...
 	Scheme       string
 	TargetGroups int
 	Targets      int
 	Created      *time.Time
 
 	VPC             string
+	Zones           []string // enabled Availability Zones (NLB/ALB)
 	TargetGroupARNs []string
+	TargetGroupInfo []LBTargetGroup
 	TargetInstances []string   // EC2 instances registered with its target groups
 	TargetIPs       []TargetIP // targets registered by IP address
 	Kubernetes      string     // the Kubernetes cluster its tags name ("?" if they don't say which), "" if none
@@ -75,6 +94,21 @@ type Skip struct {
 type TargetIP struct{ IP, VPC string }
 
 // Region is the read-only snapshot of one region.
+// GatewayRoute is a VPC route table's route to a Transit Gateway or NAT gateway. Dest is an
+// IPv4 or IPv6 CIDR, or a prefix list ID.
+type GatewayRoute struct {
+	RouteTable, VPC, Gateway, Dest string
+}
+
+// NATRouteTable is one route table's VPC, whether it is the VPC main table,
+// its explicit subnet associations, and any NAT gateway IDs its routes name.
+type NATRouteTable struct {
+	VPC     string
+	Main    bool
+	Subnets []string
+	NATs    []string
+}
+
 type Region struct {
 	spotRegion
 	Name           string
@@ -103,19 +137,32 @@ type Region struct {
 
 	KinesisOnDemandBilling KinesisOnDemandBilling
 
+	EKSNodeGroupNames map[string][]string // complete node group lists, keyed by cluster
+
 	// Long-tail free checks (longtail.go).
-	ImageRefs          map[string]bool // AMI IDs that something references (EC2 DescribeImageReferences); nil = unknown
-	LaunchConfigASGs   int             // Auto Scaling groups on a launch configuration (-1 = unknown)
-	Hosts              []Host
-	Offered            map[string]map[string]bool // Availability Zone -> the asked-about instance types offered there; nil = unknown
-	Accelerators       []Accelerator              // the "global" pseudo-region of the Global Accelerator pass (us-west-2)
-	Keys               []KMSKey
-	DBSnapshots        []DBSnapshot
-	EKSClusters        []EKSInfo
-	EKSListed          bool                // EKS ListClusters answered in this region
-	EKSNames           []string            // every cluster it returned, even one whose details couldn't be read
-	EKSAutoScaling     map[string]int      // EKS cluster -> Auto Scaling groups tagged as its nodes (self-managed, even at 0)
-	NATRouted          map[string]bool     // route targets: "nat:<id>", "eni:<id>", "ip:<vpc>/<addr>"; nil = unknown
+	ImageRefs        map[string]bool // AMI IDs that something references (EC2 DescribeImageReferences); nil = unknown
+	LaunchConfigASGs int             // Auto Scaling groups on a launch configuration (-1 = unknown)
+	Hosts            []Host
+	Offered          map[string]map[string]bool // Availability Zone -> the asked-about instance types offered there; nil = unknown
+	Accelerators     []Accelerator              // the "global" pseudo-region of the Global Accelerator pass (us-west-2)
+	Keys             []KMSKey
+	DBSnapshots      []DBSnapshot
+	EKSClusters      []EKSInfo
+	EKSDescriptions  map[string]EKSInfo // DescribeCluster results, even if a workload list failed
+	EKSListed        bool               // EKS ListClusters answered in this region
+	EKSNames         []string           // every cluster it returned, even one whose details couldn't be read
+	EKSAutoScaling   map[string]int     // EKS cluster -> Auto Scaling groups tagged as its nodes (self-managed, even at 0)
+	NATRouted        map[string]bool    // route targets: "nat:<id>", "eni:<id>", "ip:<vpc>/<addr>"; nil = unknown
+	NATRouteTables   []NATRouteTable    // per route table: VPC, main flag, explicit subnets, NAT gateway routes; nil = unknown
+	TGWRoutes        []GatewayRoute     // every VPC route to a Transit Gateway; nil = unknown
+	NATRoutes        []GatewayRoute     // every VPC route to a NAT gateway (Gateway = its ID); nil = unknown
+	// VPCRemoteRoutes: VPC -> it has a route to a transit gateway, peering
+	// connection, virtual private gateway, local gateway or Cloud WAN, so
+	// clients outside it may use its endpoints. nil = unknown.
+	VPCRemoteRoutes map[string]bool
+	// VPCCIDRs: VPC -> its IPv4 and IPv6 CIDRs, from the "local" route every
+	// one of its route tables has. nil = unknown.
+	VPCCIDRs           map[string][]string
 	EndpointRoutes     map[string][]string // VPC endpoint ID -> the routes that target it ("rtb-1 0.0.0.0/0"); nil = unknown
 	Trails             []Trail             // trails that log in this region (cloudtrail.go)
 	RestStages         []RestStage         // REST API stages and their caches (apigateway.go)
@@ -388,13 +435,21 @@ func loadBalancers(ctx context.Context, c ELBAPI) ([]LoadBalancer, string, error
 	if err := drain(ctx, p8.HasMorePages, p8.NextPage, func(o *elb.DescribeLoadBalancersOutput) {
 		for _, lb := range o.LoadBalancers {
 			idx[aws.ToString(lb.LoadBalancerArn)] = len(lbs)
+			var zones []string
+			for _, az := range lb.AvailabilityZones {
+				if z := aws.ToString(az.ZoneName); z != "" {
+					zones = append(zones, z)
+				}
+			}
 			lbs = append(lbs, LoadBalancer{
 				ARN:     aws.ToString(lb.LoadBalancerArn),
 				Name:    aws.ToString(lb.LoadBalancerName),
 				Type:    string(lb.Type),
+				State:   lbState(lb.State),
 				Scheme:  string(lb.Scheme),
 				Created: lb.CreatedTime,
 				VPC:     aws.ToString(lb.VpcId),
+				Zones:   zones,
 			})
 		}
 	}); err != nil {
@@ -416,6 +471,26 @@ func loadBalancers(ctx context.Context, c ELBAPI) ([]LoadBalancer, string, error
 				tgErr = err
 				continue
 			}
+			tgARN := aws.ToString(tg.TargetGroupArn)
+			tgType := string(tg.TargetType)
+			var healthy []LBHealthyTarget
+			outside := false
+			for _, d := range h.TargetHealthDescriptions {
+				if d.Target == nil || d.TargetHealth == nil || string(d.TargetHealth.State) != "healthy" {
+					continue
+				}
+				id := aws.ToString(d.Target.Id)
+				if strings.HasPrefix(id, "i-") {
+					healthy = append(healthy, LBHealthyTarget{InstanceID: id})
+				} else if _, err := netip.ParseAddr(id); err == nil {
+					zone := aws.ToString(d.Target.AvailabilityZone)
+					if zone == "all" {
+						outside = true // outside the VPC: zone unknown for per-zone checks
+						continue
+					}
+					healthy = append(healthy, LBHealthyTarget{Zone: zone})
+				}
+			}
 			for _, arn := range tg.LoadBalancerArns {
 				if i, ok := idx[arn]; ok {
 					for _, d := range h.TargetHealthDescriptions {
@@ -433,7 +508,8 @@ func loadBalancers(ctx context.Context, c ELBAPI) ([]LoadBalancer, string, error
 							lbs[i].TargetIPs = append(lbs[i].TargetIPs, TargetIP{IP: ip.Unmap().String(), VPC: vpc})
 						}
 					}
-					lbs[i].TargetGroupARNs = append(lbs[i].TargetGroupARNs, aws.ToString(tg.TargetGroupArn))
+					lbs[i].TargetGroupARNs = append(lbs[i].TargetGroupARNs, tgARN)
+					lbs[i].TargetGroupInfo = append(lbs[i].TargetGroupInfo, LBTargetGroup{ARN: tgARN, TargetType: tgType, Healthy: healthy, OutsideVPC: outside})
 					lbs[i].TargetGroups++
 					lbs[i].Targets += len(h.TargetHealthDescriptions)
 				}
@@ -605,4 +681,11 @@ func NodeCluster(tags []ec2types.Tag) (name string, kops bool) {
 		}
 	}
 	return name, kops
+}
+
+func lbState(s *elbtypes.LoadBalancerState) string {
+	if s == nil {
+		return ""
+	}
+	return string(s.Code)
 }

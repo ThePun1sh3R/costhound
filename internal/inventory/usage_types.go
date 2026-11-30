@@ -22,6 +22,12 @@ type FlowLog struct {
 	TrafficType            string
 	LogFormat              string
 	MaxAggregationInterval int32 // 60 or 600 seconds
+	// DeliverLogsPermissionArn: the IAM role it delivers with (a rollback
+	// recreates the flow log with it).
+	DeliverLogsPermissionArn string
+	// DeliverLogsStatus from DescribeFlowLogs (SUCCESS or FAILED). Empty if
+	// AWS did not report it; only FAILED is treated as not delivering.
+	DeliverLogsStatus string
 }
 
 // Usage is what the paid checks add on top of the inventory: how much each
@@ -51,9 +57,20 @@ type Usage struct {
 	APIRequests            map[string]float64 // REST API ID/stage -> requests over the window
 	Clusters               []EKSCluster
 	PublicENIs             []ec2types.NetworkInterface // network interfaces holding a public IPv4
-	FlowLogs               map[string][]FlowLog        // log group -> VPC flow logs writing to it
+	SubnetAZ               map[string]string           // subnet ID -> Availability Zone (from DescribeNetworkInterfaces)
+	SubnetVPC              map[string]string           // subnet ID -> VPC ID
+	SubnetENIs             map[string]int              // subnet ID -> ENIs that can send through a NAT gateway (natUserENI)
+	SubnetUsedENIs         map[string]int              // subnet ID -> in-use ENIs other than VPC endpoints' and NAT gateways': something runs there
+	NLBCrossZone           map[string]bool             // NLB ARN -> load_balancing.cross_zone.enabled at the load balancer (Pro: nlb-cross-zone)
+	TGCrossZone            map[string]string           // target group ARN -> raw cross-zone attribute (Pro: nlb-cross-zone)
+	NLBBytes               map[string]float64          // NLB ARN -> ProcessedBytes sum over NLBDays whole UTC days
+	NLBBytesCovered        map[string]bool             // NLB had ProcessedBytes on every day of NLBDays
+	NLBDays                int                         // whole UTC days behind the NLB byte maps
+	FlowLogs               map[string][]FlowLog        // log group -> ACTIVE VPC flow logs writing to CloudWatch Logs
+	FlowLogIDs             map[string]bool             // every flow log ID from DescribeFlowLogs on a complete read
 	FlowLogSubFilters      map[string]int              // log group -> subscription filter count (vended groups only)
 	FlowLogSubUnread       map[string]bool             // log group -> subscription filters couldn't be listed
+	ENISubnet              map[string]string           // network interface ID -> subnet ID (DescribeNetworkInterfaces)
 	Databases              []Database                  // RDS and Aurora instances with their engine lifecycle
 	CostHub                *CostHub                    // account-wide; only on the "global" pseudo-region
 	ComputeOptimizer       *ComputeOptimizer           // account-wide; only on the "global" pseudo-region (when the hub is off or unread)
@@ -78,6 +95,34 @@ type S3StandardUsage struct {
 	Bytes      float64
 	Tiered     bool
 	MonthlyUSD float64 // current storage estimate, zero when regional rates are unavailable
+
+	TieredBytes bool // Intelligent-Tiering bytes were measured (an archive configuration alone moves nothing)
+
+	Cold *S3ColdStandard // set when the bucket has a whole-bucket request metrics configuration
+}
+
+// S3ColdStandard is s3-cold-standard-bucket's evidence: a whole-bucket request
+// metrics configuration whose GetRequests stayed at zero for S3ColdDays.
+type S3ColdStandard struct {
+	FilterID      string    // the metrics configuration's Id (the FilterId dimension)
+	From          time.Time // the window's first day
+	Unknown       bool      // a configuration or metric read failed, or the metrics don't cover the window
+	Gets          float64   // GetRequests over the window
+	Objects       float64   // NumberOfObjects, all storage types
+	EligibleBytes float64   // Standard bytes minus 128 KiB per object: at least this much can tier down
+	StandardUSD   float64   // the eligible bytes' monthly Standard cost, at the bucket's top tiers
+	MonthlyUSD    float64
+	Priced        bool
+	Unpriced      string // why there is no price
+	Rates         S3ColdRates
+}
+
+// S3ColdRates are per unit as the AWS Price List lists them.
+type S3ColdRates struct {
+	IA         float64 // Intelligent-Tiering Infrequent Access, per GB-month
+	Monitor    float64 // monitoring and automation, per object a month
+	Transition float64 // lifecycle transition into Intelligent-Tiering, per object
+	Source     string
 }
 
 // Database is an RDS or Aurora instance and where its engine version stands.

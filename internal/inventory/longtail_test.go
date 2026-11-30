@@ -319,6 +319,7 @@ func (f fakeEKSFree) DescribeCluster(_ context.Context, in *eks.DescribeClusterI
 	case "empty":
 		c.DeletionProtection = aws.Bool(true)
 		c.ControlPlaneScalingConfig = &ekstypes.ControlPlaneScalingConfig{Tier: ekstypes.ProvisionedControlPlaneTierTierXl}
+		c.Tags = map[string]string{"env": "test"}
 	case "auto":
 		c.ComputeConfig = &ekstypes.ComputeConfigResponse{Enabled: aws.Bool(true)}
 	case "hybrid":
@@ -356,11 +357,14 @@ func TestLoadEKS(t *testing.T) {
 	if len(by) != 3 || !by["auto"].AutoMode || !by["hybrid"].Hybrid || by["hybrid"].NodeGroups != 1 || by["hybrid"].Capabilities != 1 || by["empty"].NodeGroups != 0 || by["empty"].Version != "1.33" {
 		t.Fatalf("got %+v", r.EKSClusters)
 	}
-	if e := by["empty"]; e.VpcID != "vpc-empty" || e.Tier != "tier-xl" || !e.DeletionProtection || by["auto"].Tier != "standard" {
-		t.Fatalf("VPC, tier and deletion protection: %+v", by)
+	if e := by["empty"]; e.VpcID != "vpc-empty" || e.Tier != "tier-xl" || !e.DeletionProtection || e.Tags["env"] != "test" || by["auto"].Tier != "standard" {
+		t.Fatalf("VPC, tier, tags and deletion protection: %+v", by)
 	}
 	if _, ok := by["broken"]; ok || len(r.Skipped) != 1 {
 		t.Fatalf("a cluster whose node groups can't be listed must be left out, with a skip: %+v %+v", r.EKSClusters, r.Skipped)
+	}
+	if r.EKSDescriptions["broken"].Name != "broken" || r.EKSDescriptions["empty"].Tags["env"] != "test" {
+		t.Fatalf("DescribeCluster results: %+v", r.EKSDescriptions)
 	}
 	// Any read that fails for a cluster leaves that cluster out: it would look empty.
 	for _, f := range []fakeEKSFree{{failDescribe: "empty"}, {failFargate: "empty"}, {failCapabilities: "empty"}} {
@@ -375,6 +379,9 @@ func TestLoadEKS(t *testing.T) {
 		}
 		if len(r.Skipped) != 1 {
 			t.Errorf("%+v: want one skip, got %v", f, r.Skipped)
+		}
+		if _, ok := r.EKSDescriptions["empty"]; ok != (f.failDescribe == "") {
+			t.Errorf("%+v: DescribeCluster results %+v", f, r.EKSDescriptions)
 		}
 	}
 }

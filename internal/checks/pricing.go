@@ -17,6 +17,7 @@ var pricingMode = map[string]string{
 	"lambda-timeouts":         PriceCostOnly,
 	"vpn-tunnels-down":        PriceUnpriced, // kind needs a secret-capable call
 	"s3-standard-no-tiering":  PriceCostOnly,
+	"s3-cold-standard-bucket": PriceLiveList,
 	"s3-versions-no-expiry":   PriceUnpriced, // old-version bytes need S3 Inventory or Storage Lens
 	"cloudtrail-duplicate":    PriceUnpriced, // the event count is not readable from the trail
 	"nat-no-s3-endpoint":      PriceUnpriced, // NAT data volume is not measured

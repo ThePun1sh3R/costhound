@@ -30,6 +30,7 @@ var tagRefs = map[string]func(f Finding, derived bool) string{
 	"idle-attached-ebs":         byKey("ec2:volume/"),
 	ebsProvisionedPerformance:   byFact("ec2:volume/", "volume"),
 	"eks-overrequested":         byKey("eks:cluster/"),
+	eksNodeGroupUnderused:       byARN("arn"),
 	"idle-emr":                  byKey("elasticmapreduce:cluster/"),
 	"emr-prev-gen-instances":    byKey("elasticmapreduce:cluster/"),
 	emrNoAutoTerm:               byKey("elasticmapreduce:cluster/"),
@@ -57,8 +58,13 @@ var tagRefs = map[string]func(f Finding, derived bool) string{
 	"idle-ip":                      byFact("ec2:elastic-ip/", "allocation"),
 	"log-retention":                byKey("logs:log-group:"),
 	"log-ingest":                   byKey("logs:log-group:"),
+	"flow-logs-duplicate":          byFact("ec2:flow-log/", "flow_log"),
 	"idle-load-balancer":           byARN("lb_arn"),
 	"quiet-load-balancer":          byARN("lb_arn"),
+	"nlb-cross-zone":               byARN("lb_arn"),
+	"tgw-vpc-peering":              byKey("ec2:transit-gateway/"),
+	"endpoint-extra-zones":         byKey("ec2:vpc-endpoint/"),
+	"nat-share-nonprod":            byKey("ec2:natgateway/"),
 	"nat-no-s3-endpoint":           byKey("ec2:vpc/"), // the VPC's owner decides on its endpoints
 	"paid-s3-endpoint":             byKey("ec2:vpc-endpoint/"),
 	"idle-endpoint":                byKey("ec2:vpc-endpoint/"),
@@ -67,6 +73,7 @@ var tagRefs = map[string]func(f Finding, derived bool) string{
 	"dynamodb-no-autoscaling":      byKey("dynamodb:table/"),
 	"idle-dynamodb":                byKey("dynamodb:table/"),
 	"dynamodb-stale-ondemand":      byKey("dynamodb:table/"),
+	"dynamodb-ondemand-steady":     byKey("dynamodb:table/"),
 	"idle-dynamodb-index":          byFact("dynamodb:table/", "table"), // an index has no tags: its table's
 	"dynamodb-autoscaling-floor":   byKey("dynamodb:table/"),
 	"dynamodb-table-class":         byKey("dynamodb:table/"),
@@ -94,6 +101,7 @@ var tagRefs = map[string]func(f Finding, derived bool) string{
 	"eks-extended-support":         byKey("eks:cluster/"),
 	"nat-no-routes":                byKey("ec2:natgateway/"),
 	"idle-nat":                     byKey("ec2:natgateway/"),
+	"nat-cross-az":                 byKey("ec2:natgateway/"),
 	"rds-extended-support":         byKey("rds:db:"),
 	"idle-kinesis":                 byKey("kinesis:stream/"),
 	"opensearch-extended-support":  byKey("es:domain/"),
@@ -106,11 +114,12 @@ var tagRefs = map[string]func(f Finding, derived bool) string{
 	"idle-elasticache": func(f Finding, _ bool) string {
 		return cacheRef(f.Facts["cache"], f.Facts["replication_group"] == "true")
 	},
-	"idle-msk":               byARN("cluster_arn"),
-	"idle-client-vpn":        byKey("ec2:client-vpn-endpoint/"),
-	"vpn-tunnels-down":       byKey("ec2:vpn-connection/"),
-	"s3-standard-no-tiering": byFact("s3:", "bucket"),
-	"s3-versions-no-expiry":  byKey("s3:"), // a bucket ARN names no type: arn:aws:s3:::<bucket>
+	"idle-msk":                byARN("cluster_arn"),
+	"idle-client-vpn":         byKey("ec2:client-vpn-endpoint/"),
+	"vpn-tunnels-down":        byKey("ec2:vpn-connection/"),
+	"s3-standard-no-tiering":  byFact("s3:", "bucket"),
+	"s3-cold-standard-bucket": byFact("s3:", "bucket"),
+	"s3-versions-no-expiry":   byKey("s3:"), // a bucket ARN names no type: arn:aws:s3:::<bucket>
 	// Batch 5. A Classic Load Balancer's ARN is loadbalancer/<name>.
 	"idle-rds":              byARN("arn"),
 	"idle-rds-replica":      byARN("arn"),
@@ -126,9 +135,23 @@ var tagRefs = map[string]func(f Finding, derived bool) string{
 	"unused-capacity-reservation": byFact("ec2:capacity-reservation/", "capacity_reservation"),
 	"ec2-detailed-monitoring":     byFirstFact("ec2:instance/", "instance", "sample"), // an Auto Scaling group: one of its instances
 	"off-hours": func(f Finding, x bool) string {
-		if f.Facts["kind"] == "redshift" {
+		switch f.Facts["kind"] {
+		case "redshift":
 			if c := f.Facts["cluster"]; c != "" {
 				return "redshift:cluster:" + c
+			}
+			return ""
+		case "ec2":
+			if id := f.Facts["instance"]; id != "" {
+				return "ec2:instance/" + id
+			}
+			return ""
+		case "asg":
+			if arn := f.Facts["arn"]; arn != "" {
+				return "autoscaling:group/" + arn
+			}
+			if g := f.Facts["group"]; g != "" {
+				return "autoscaling:group/" + g
 			}
 			return ""
 		}

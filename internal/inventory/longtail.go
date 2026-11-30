@@ -74,6 +74,7 @@ type EKSInfo struct {
 	Hybrid                bool   // hybrid nodes run outside AWS, where costhound can't see them
 	DeletionProtection    bool
 	Created               *time.Time
+	Tags                  map[string]string
 }
 
 // Host is an EC2 Dedicated Host.
@@ -232,15 +233,43 @@ func loadLongTail(ctx context.Context, r *Region, c Clients, skip func(string, e
 		// Balancer endpoint, or a gateway endpoint's prefix list) names it as
 		// GatewayId. nil (unknown) if any page fails.
 		routed, viaEndpoint := map[string]bool{}, map[string][]string{}
+		var nrt []NATRouteTable
+		tgwRoutes, natRoutes, remote, cidrs := []GatewayRoute{}, []GatewayRoute{}, map[string]bool{}, map[string][]string{}
 		p := ec2.NewDescribeRouteTablesPaginator(c.Routes, &ec2.DescribeRouteTablesInput{})
 		if err := drain(ctx, p.HasMorePages, p.NextPage, func(o *ec2.DescribeRouteTablesOutput) {
 			for _, rt := range o.RouteTables {
+				var nats, subs []string
+				main := false
+				if len(rt.PropagatingVgws) > 0 {
+					remote[aws.ToString(rt.VpcId)] = true // a VPN or Direct Connect gateway, even with no route up right now
+				}
 				for _, route := range rt.Routes {
 					if id := aws.ToString(route.NatGatewayId); id != "" {
 						routed["nat:"+id] = true
+						dest := cmp.Or(aws.ToString(route.DestinationCidrBlock), aws.ToString(route.DestinationIpv6CidrBlock), aws.ToString(route.DestinationPrefixListId))
+						natRoutes = append(natRoutes, GatewayRoute{RouteTable: aws.ToString(rt.RouteTableId), VPC: aws.ToString(rt.VpcId), Gateway: id, Dest: dest})
+						if natDefaultRoute(route) {
+							nats = append(nats, id)
+						}
 					}
 					if id := aws.ToString(route.NetworkInterfaceId); id != "" {
 						routed["eni:"+id] = true
+					}
+					if aws.ToString(route.GatewayId) == "local" {
+						vpc := aws.ToString(rt.VpcId)
+						for _, c := range []string{aws.ToString(route.DestinationCidrBlock), aws.ToString(route.DestinationIpv6CidrBlock)} {
+							if c != "" && !slices.Contains(cidrs[vpc], c) {
+								cidrs[vpc] = append(cidrs[vpc], c)
+							}
+						}
+					}
+					if aws.ToString(route.TransitGatewayId) != "" || aws.ToString(route.VpcPeeringConnectionId) != "" || aws.ToString(route.LocalGatewayId) != "" ||
+						aws.ToString(route.CoreNetworkArn) != "" || strings.HasPrefix(aws.ToString(route.GatewayId), "vgw-") {
+						remote[aws.ToString(rt.VpcId)] = true
+					}
+					if id := aws.ToString(route.TransitGatewayId); id != "" {
+						dest := cmp.Or(aws.ToString(route.DestinationCidrBlock), aws.ToString(route.DestinationIpv6CidrBlock), aws.ToString(route.DestinationPrefixListId))
+						tgwRoutes = append(tgwRoutes, GatewayRoute{RouteTable: aws.ToString(rt.RouteTableId), VPC: aws.ToString(rt.VpcId), Gateway: id, Dest: dest})
 					}
 					if ip := aws.ToString(route.IpAddress); ip != "" {
 						routed["ip:"+aws.ToString(rt.VpcId)+"/"+ip] = true
@@ -250,13 +279,34 @@ func loadLongTail(ctx context.Context, r *Region, c Clients, skip func(string, e
 						viaEndpoint[id] = append(viaEndpoint[id], strings.TrimSpace(aws.ToString(rt.RouteTableId)+" "+dest))
 					}
 				}
+				for _, a := range rt.Associations {
+					if aws.ToBool(a.Main) {
+						main = true
+					}
+					if sid := aws.ToString(a.SubnetId); sid != "" {
+						subs = append(subs, sid)
+					}
+				}
+				nrt = append(nrt, NATRouteTable{VPC: aws.ToString(rt.VpcId), Main: main, Subnets: subs, NATs: nats})
 			}
 		}); err != nil {
 			skip("ec2:DescribeRouteTables", err)
 		} else {
-			r.NATRouted, r.EndpointRoutes = routed, viaEndpoint
+			r.NATRouted, r.EndpointRoutes, r.NATRouteTables, r.TGWRoutes, r.VPCRemoteRoutes, r.VPCCIDRs = routed, viaEndpoint, nrt, tgwRoutes, remote, cidrs
+			r.NATRoutes = natRoutes
 		}
 	}
+}
+
+// natDefaultRoute reports whether a route to a NAT gateway is a table's
+// active default route (IPv4 0.0.0.0/0, or the NAT64 prefix 64:ff9b::/96):
+// the one that carries its subnets' internet traffic. A narrower route carries
+// only part of it, so its subnets don't count toward that NAT's bytes.
+func natDefaultRoute(rt ec2types.Route) bool {
+	if rt.State != "" && rt.State != ec2types.RouteStateActive {
+		return false
+	}
+	return aws.ToString(rt.DestinationCidrBlock) == "0.0.0.0/0" || aws.ToString(rt.DestinationIpv6CidrBlock) == "64:ff9b::/96"
 }
 
 // imageRefBatch is DescribeImageReferences' limit of image IDs per call.
@@ -534,27 +584,38 @@ func loadEKS(ctx context.Context, r *Region, c EKSFreeAPI) (string, error) {
 	// Every name, before any detail read can fail: a resource tagged for a
 	// cluster that isn't here is left behind; one whose details failed isn't.
 	r.EKSListed, r.EKSNames = true, append([]string{}, names...)
+	r.EKSDescriptions = make(map[string]EKSInfo, len(names))
 	for _, n := range names {
 		d, err := c.DescribeCluster(ctx, &eks.DescribeClusterInput{Name: aws.String(n)})
-		if err != nil || d.Cluster == nil {
+		if err == nil && (d == nil || d.Cluster == nil) {
+			err = errors.New("cluster details missing")
+		}
+		if err != nil {
 			r.Skipped = append(r.Skipped, Skip{Region: r.Name, What: "eks:DescribeCluster", Error: ShortError(err)})
 			continue
 		}
 		cl := d.Cluster
 		info := EKSInfo{Name: n, Status: string(cl.Status), Version: aws.ToString(cl.Version), Created: cl.CreatedAt,
 			AutoMode: cl.ComputeConfig != nil && aws.ToBool(cl.ComputeConfig.Enabled), Hybrid: cl.RemoteNetworkConfig != nil,
-			DeletionProtection: aws.ToBool(cl.DeletionProtection), Tier: "standard"}
+			DeletionProtection: aws.ToBool(cl.DeletionProtection), Tier: "standard", Tags: cl.Tags}
 		if v := cl.ResourcesVpcConfig; v != nil {
 			info.VpcID = aws.ToString(v.VpcId)
 		}
 		if s := cl.ControlPlaneScalingConfig; s != nil && s.Tier != "" {
 			info.Tier = string(s.Tier)
 		}
+		r.EKSDescriptions[n] = info
 		ng := eks.NewListNodegroupsPaginator(c, &eks.ListNodegroupsInput{ClusterName: aws.String(n)})
-		if err := drain(ctx, ng.HasMorePages, ng.NextPage, func(o *eks.ListNodegroupsOutput) { info.NodeGroups += len(o.Nodegroups) }); err != nil {
+		var nodeGroups []string
+		if err := drain(ctx, ng.HasMorePages, ng.NextPage, func(o *eks.ListNodegroupsOutput) { nodeGroups = append(nodeGroups, o.Nodegroups...) }); err != nil {
 			r.Skipped = append(r.Skipped, Skip{Region: r.Name, What: "eks:ListNodegroups", Error: ShortError(err)})
 			continue
 		}
+		info.NodeGroups = len(nodeGroups)
+		if r.EKSNodeGroupNames == nil {
+			r.EKSNodeGroupNames = map[string][]string{}
+		}
+		r.EKSNodeGroupNames[n] = nodeGroups
 		fp := eks.NewListFargateProfilesPaginator(c, &eks.ListFargateProfilesInput{ClusterName: aws.String(n)})
 		if err := drain(ctx, fp.HasMorePages, fp.NextPage, func(o *eks.ListFargateProfilesOutput) { info.Fargate += len(o.FargateProfileNames) }); err != nil {
 			r.Skipped = append(r.Skipped, Skip{Region: r.Name, What: "eks:ListFargateProfiles", Error: ShortError(err)})

@@ -20,6 +20,7 @@ type Diff struct {
 	ResolvedUSD float64          `json:"resolved_monthly_usd"`
 	Moved       []CliffMove      `json:"moved,omitempty"` // cost cliffs whose date AWS moved since the last run
 	newKeys     map[string]bool
+	priorOwn    map[string]bool // IDs of the last report's own findings, priced against each other there
 }
 
 // findingKey identifies a finding across runs: its stable ID, or for runs

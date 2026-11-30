@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,6 +87,11 @@ type Report struct {
 	// RDSInstanceClasses records fully listed regions and their DB classes by
 	// resource key. An empty class means the database is mid-change.
 	RDSInstanceClasses map[string]map[string]string `json:"rds_instance_classes,omitempty"`
+	// RDSDeployments records fully listed regions and each DB instance's
+	// status, Multi-AZ setting and storage type by identifier, so the ledger
+	// books rds-multiaz-nonprod and rds-piops-to-gp3 only on an observed
+	// change or a deleted DB, never on a retag or a stopped DB.
+	RDSDeployments map[string]map[string]RDSDeployment `json:"rds_deployments,omitempty"`
 	// PendingRDSResizes retain the original estimate until a later listing
 	// verifies the resize or deletion.
 	PendingRDSResizes []checks.Finding `json:"pending_rds_resizes,omitempty"`
@@ -92,9 +100,9 @@ type Report struct {
 	AuroraStorageTypes map[string]map[string]string `json:"aurora_storage_types,omitempty"`
 	// PendingAuroraStorageChanges keeps the estimate until a listing verifies the change or deletion.
 	PendingAuroraStorageChanges []checks.Finding `json:"pending_aurora_storage_changes,omitempty"`
-	// SpotASGCounts gives the running Spot count for a fully converted ASG,
-	// -1 for an eligible group with no running members, or zero for other changes.
-	SpotASGCounts          map[string]int   `json:"-"`
+	// SpotGroupCounts gives running Spot counts for fully converted ASGs and
+	// any running Karpenter NodePools. ASGs use -1 for eligible groups at zero.
+	SpotGroupCounts        map[string]int   `json:"-"`
 	PendingSpotConversions []checks.Finding `json:"pending_spot_conversions,omitempty"`
 	// ECSClusterCounts is the full cluster list per account and region
 	// ("<account>|<region>"). A count of -1 means the cluster was unreadable.
@@ -102,8 +110,42 @@ type Report struct {
 	// CacheGroupEngines records a fully listed region's cache group key (the
 	// replication group or cluster ID) to its engine, for elasticache-redis-to-valkey.
 	CacheGroupEngines map[string]map[string]string `json:"cache_group_engines,omitempty"`
+	// DynamoDBBilling records each region's table name to "on-demand" or "provisioned"
+	// for dynamodb-ondemand-steady ledger verification.
+	DynamoDBBilling map[string]map[string]string `json:"dynamodb_billing,omitempty"`
+	// S3BucketTiering records each region's bucket name to its Intelligent-Tiering
+	// state for the s3-cold-standard-bucket ledger.
+	S3BucketTiering map[string]map[string]S3BucketTiering `json:"s3_bucket_tiering,omitempty"`
+	// FlowLogIDs records flow log IDs seen on a complete DescribeFlowLogs per
+	// region for the flow-logs-duplicate ledger.
+	FlowLogIDs map[string]map[string]bool `json:"flow_log_ids,omitempty"`
 	// PendingECSScaleIns retain the prior estimate while a fix is unverified.
 	PendingECSScaleIns []checks.Finding `json:"pending_ecs_scale_ins,omitempty"`
+	// EKSNodeGroups records complete cluster lists per account and region.
+	// A nil cluster value means its node group list is unknown. A listed group
+	// with no ARN means its configuration is unknown.
+	EKSNodeGroups map[string]EKSNodeGroupLists `json:"eks_node_groups,omitempty"`
+	// EMRClusters holds cluster IDs seen in a complete ListClusters per account
+	// and region for spot-candidate-nonprod EMR ledger checks.
+	EMRClusters        map[string]map[string]bool `json:"emr_clusters,omitempty"`
+	PendingEKSScaleIns []checks.Finding           `json:"pending_eks_scale_ins,omitempty"`
+	// EKSClusterNodes counts each listed cluster's running nodes per account
+	// and region (none recorded when the instance list failed): eks-overrequested
+	// books only the nodes that went.
+	EKSClusterNodes map[string]map[string]int `json:"eks_cluster_nodes,omitempty"`
+	// OffHoursASGs is every Auto Scaling group per account and region, as
+	// off-hours saw it (a region only when its groups and their scheduled
+	// actions were read); PendingOffHoursASGs keeps an off-hours group finding
+	// that stopped being a candidate without a schedule (desired 0 for now, a
+	// warm pool, ...), so a schedule added later still books it.
+	OffHoursASGs        map[string]map[string]OffHoursASGState `json:"off_hours_asgs,omitempty"`
+	PendingOffHoursASGs []checks.Finding                       `json:"pending_off_hours_asgs,omitempty"`
+	// NATShareAssets holds the current scan's billed assets by region.
+	NATShareAssets   map[string]NATShareAssets `json:"-"`
+	PendingNATShares []checks.Finding          `json:"pending_nat_shares,omitempty"`
+	// PendingS3ColdStandard retains the prior estimate while a bucket still
+	// exists but the priced Intelligent-Tiering move is not verified.
+	PendingS3ColdStandard []checks.Finding `json:"pending_s3_cold_standard,omitempty"`
 	// Unjudged: this run's "|<region>|<check>|<key>" of every resource a
 	// check couldn't judge, the raw list KeepParked bounds. Not saved.
 	Unjudged     []string        `json:"-"`
@@ -155,6 +197,7 @@ type ProPreview struct {
 // Hidden) and sorting the rest biggest first (unpriced last).
 func New(version, account string, at time.Time, regions []string, findings []checks.Finding, skipped []inventory.Skip, minUSD float64) *Report {
 	findings = adjustSpotOverlap(findings, minUSD)
+	findings = adjustOffHoursOverlap(findings, minUSD)
 	var kept []checks.Finding
 	var total float64
 	var hidden *Hidden
@@ -453,6 +496,29 @@ func acct(f checks.Finding) string {
 }
 
 const ecsScaleInCheck = "ecs-cluster-overprovisioned"
+const eksNodeGroupScaleInCheck = "eks-nodegroup-underused"
+
+type EKSNodeGroupLists map[string]map[string]EKSNodeGroupObservation
+
+// S3BucketTiering is a bucket's state for the s3-cold-standard-bucket ledger.
+// A bucket missing from its region's map was deleted.
+type S3BucketTiering struct {
+	TieredBytes     bool `json:"tiered_bytes,omitempty"`      // Intelligent-Tiering bytes measured
+	ITLifecycleRule bool `json:"it_lifecycle_rule,omitempty"` // an enabled whole-bucket rule moves current versions to INTELLIGENT_TIERING
+	NoStandardBytes bool `json:"no_standard_bytes,omitempty"` // Standard-class storage is below the large-bucket threshold
+	OtherLifecycle  bool `json:"other_lifecycle,omitempty"`   // another transition or expiry is active (not whole-bucket IT)
+}
+
+// NATShareAssets lists the gateways and addresses still incurring charges.
+type NATShareAssets struct {
+	Gateways    map[string]bool
+	Allocations map[string]bool
+}
+
+type EKSNodeGroupObservation struct {
+	ARN         string `json:"arn,omitempty"`
+	DesiredSize *int32 `json:"desired_size,omitempty"`
+}
 
 // FindingID is a finding's stable ID: the same resource with the same problem
 // gets the same ID in every run, so it can be acknowledged in .costhound.yaml.
@@ -469,6 +535,8 @@ func FindingID(account string, f checks.Finding) string {
 		key += "|" + f.Facts["class"]
 	case ecsScaleInCheck:
 		key += "|" + f.Facts["instances"]
+	case eksNodeGroupScaleInCheck:
+		key += "|" + f.Facts["desired_size"]
 	case "azure-oversized-flexible-server", "azure-oversized-redis":
 		// A further downsize on the same server is a separate repair.
 		key += "|" + strings.ToLower(f.Facts["sku"])
@@ -585,29 +653,142 @@ func PriceNoteFor(sources map[string]string) string {
 	}
 }
 
-// adjustSpotOverlap prices Spot only for the capacity a priced scale-in
-// keeps, after the Graviton savings already counted on those same members.
-func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Finding {
+// adjustOffHoursOverlap: an EC2 instance a schedule stops may also get a
+// cheaper type or Spot from another finding (ec2-graviton, old-instance-type,
+// ec2-sqlserver-overprovisioned, Compute Optimizer, spot-candidate-nonprod).
+// Both at once save the type change on every hour and the schedule only the
+// cheaper hour on the stopped ones, so the off-hours saving drops by the
+// largest such saving x saved hours / 168 (the stopped share of the month).
+func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.Finding {
 	if !checks.BuildHasPro {
 		return findings
 	}
-	type member struct{ account, region, id string }
-	graviton, removed := map[member]float64{}, map[member]float64{}
+	type instance struct{ account, region, id string }
+	other := map[instance]float64{}
 	hidden := underMin(findings, minUSD)
 	for _, f := range findings {
 		if !f.Priced || hidden(f) {
 			continue
 		}
-		if f.Check == "ec2-graviton" {
-			for id, monthly := range f.EC2MemberSavings {
-				graviton[member{f.Account, f.Region, id}] = monthly
+		switch {
+		case f.Check == "ec2-graviton", f.Check == "spot-candidate-nonprod", f.Check == "old-instance-type", f.Check == "ec2-sqlserver-overprovisioned",
+			f.Check == "compute-optimizer" && f.Facts["resource_type"] == "Ec2Instance":
+		default:
+			continue
+		}
+		for id, monthly := range f.EC2MemberSavings {
+			k := instance{f.Account, f.Region, id}
+			other[k] = max(other[k], monthly)
+		}
+		if id, _, _ := strings.Cut(f.Resource, " "); len(f.EC2MemberSavings) == 0 && strings.HasPrefix(id, "i-") {
+			k := instance{f.Account, f.Region, id}
+			other[k] = max(other[k], f.MonthlyUSD)
+		}
+	}
+	type groupKey struct{ account, region, group string }
+	groupOther := map[groupKey]float64{}
+	for _, f := range findings {
+		if !f.Priced || hidden(f) || f.Check != "spot-candidate-nonprod" || f.Facts["kind"] != "asg" {
+			continue
+		}
+		if g := f.Facts["group"]; g != "" {
+			k := groupKey{f.Account, f.Region, g}
+			groupOther[k] = max(groupOther[k], f.MonthlyUSD)
+		}
+	}
+	if len(other) == 0 && len(groupOther) == 0 {
+		return findings
+	}
+	for i := range findings {
+		f := &findings[i]
+		if f.Check != "off-hours" || !f.Priced {
+			continue
+		}
+		saved, err := strconv.Atoi(f.Facts["saved_hours"])
+		if err != nil {
+			continue
+		}
+		switch f.Facts["kind"] {
+		case "ec2":
+			o := other[instance{f.Account, f.Region, f.Facts["instance"]}]
+			if o <= 0 {
+				continue
 			}
+			overlap := min(f.MonthlyUSD, o*float64(saved)/168)
+			f.MonthlyUSD -= overlap
+			f.Evidence = append(f.Evidence, fmt.Sprintf("Another finding changes this instance's type or moves it to Spot: this report counts %s/mo for the schedule, after the %s/mo that change already saves in the stopped hours.", Money(f.MonthlyUSD), Money(overlap)))
+		case "asg":
+			// The group's spot saving, or what the type changes save on its
+			// members, whichever is larger.
+			var members float64
+			for _, id := range f.Members {
+				members += other[instance{f.Account, f.Region, id}]
+			}
+			o := max(groupOther[groupKey{f.Account, f.Region, f.Facts["group"]}], members)
+			if o <= 0 {
+				continue
+			}
+			overlap := min(f.MonthlyUSD, o*float64(saved)/168)
+			f.MonthlyUSD -= overlap
+			f.Evidence = append(f.Evidence, fmt.Sprintf("Another finding changes this group's instances or moves them to Spot: this report counts %s/mo for the schedule, after the %s/mo that change already saves in the stopped hours.", Money(f.MonthlyUSD), Money(overlap)))
+		}
+	}
+	return findings
+}
+
+// adjustSpotOverlap prices Graviton and Spot on the capacity a priced scale-in
+// keeps. Spot counts only the savings beyond Graviton on those same members.
+func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Finding {
+	if !checks.BuildHasPro {
+		return findings
+	}
+	type member struct{ account, region, id string }
+	removed := map[member]float64{}
+	hidden := underMin(findings, minUSD)
+	for _, f := range findings {
+		if !f.Priced || hidden(f) {
 			continue
 		}
 		if share := f.EC2ScaleInShare; share > 0 {
 			for _, id := range f.Members {
 				m := member{f.Account, f.Region, id}
 				removed[m] = max(removed[m], share)
+			}
+		}
+	}
+	graviton := map[member]float64{}
+	for i := range findings {
+		f := &findings[i]
+		if f.Check != "ec2-graviton" || !f.Priced || hidden(*f) {
+			continue
+		}
+		savings := f.EC2MemberSavings
+		if id := f.Facts["instance"]; len(savings) == 0 && id != "" && removed[member{f.Account, f.Region, id}] > 0 {
+			savings = map[string]float64{id: f.MonthlyUSD}
+		}
+		if len(removed) > 0 {
+			var adjusted map[string]float64
+			var scaledIn float64
+			for _, id := range slices.Sorted(maps.Keys(savings)) {
+				monthly := savings[id]
+				m := member{f.Account, f.Region, id}
+				if overlap := monthly * removed[m]; overlap > 0 {
+					if adjusted == nil {
+						adjusted = maps.Clone(savings)
+					}
+					adjusted[id] = monthly - overlap
+					scaledIn += overlap
+				}
+			}
+			if adjusted != nil {
+				f.EC2MemberSavings = adjusted
+				f.MonthlyUSD = max(0, f.MonthlyUSD-scaledIn)
+				f.Evidence = append(f.Evidence, fmt.Sprintf("Cluster scale-in already counts the capacity that would be removed. The Graviton estimate excludes %s/mo for that capacity.", Money(scaledIn)))
+			}
+		}
+		if !hidden(*f) {
+			for id, monthly := range f.EC2MemberSavings {
+				graviton[member{f.Account, f.Region, id}] = monthly
 			}
 		}
 	}
@@ -625,7 +806,7 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 			spot := f.EC2MemberSavings[id]
 			kept := 1 - removed[m]
 			scaledIn += spot * removed[m]
-			gravitonOverlap += min(spot, graviton[m]) * kept
+			gravitonOverlap += min(spot*kept, graviton[m])
 		}
 		f.MonthlyUSD = max(0, f.MonthlyUSD-scaledIn-gravitonOverlap)
 		if scaledIn > 0 {
@@ -636,4 +817,18 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 		}
 	}
 	return findings
+}
+
+// OffHoursASGState is one Auto Scaling group as a scan listed it.
+type OffHoursASGState struct {
+	Scheduled bool `json:"scheduled,omitempty"`       // a recurring scheduled action
+	Stops     bool `json:"stops_off_hours,omitempty"` // now stops in its idle hours by another scheduler (checks.OffHoursASGStops)
+	NonProd   bool `json:"non_prod,omitempty"`        // a non-production tag
+}
+
+// RDSDeployment is one DB instance as a scan listed it.
+type RDSDeployment struct {
+	Available bool   `json:"available,omitempty"` // status "available"
+	MultiAZ   bool   `json:"multi_az,omitempty"`
+	Storage   string `json:"storage,omitempty"` // lower case: gp2, gp3, io1, io2, standard
 }

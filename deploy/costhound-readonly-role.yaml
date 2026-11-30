@@ -93,6 +93,7 @@ Resources:
                   - s3:GetBucketLocation
                   - s3:GetLifecycleConfiguration
                   - s3:GetIntelligentTieringConfiguration
+                  - s3:GetMetricsConfiguration
                   - s3:GetBucketVersioning
                   - s3:GetBucketObjectLockConfiguration
                   - elasticache:DescribeCacheClusters
@@ -137,6 +138,7 @@ Resources:
                   - rds:DescribeDBSnapshots
                   - rds:DescribeDBClusterSnapshots
                   - autoscaling:DescribeAutoScalingGroups
+                  - autoscaling:DescribeScheduledActions
                   - batch:DescribeComputeEnvironments
                   - eks:ListClusters
                   - eks:DescribeCluster
@@ -258,6 +260,8 @@ Resources:
                   - ecs:ListContainerInstances
                   - ecs:DescribeContainerInstances
                   - ecs:DescribeCapacityProviders
+                  - elasticloadbalancing:DescribeLoadBalancerAttributes
+                  - elasticloadbalancing:DescribeTargetGroupAttributes
               # Keyspaces authorizes metadata listings on its system keyspaces.
               - Effect: Allow
                 Action:

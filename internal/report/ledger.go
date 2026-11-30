@@ -17,8 +17,10 @@ type LedgerEntry struct {
 	MonthlyUSD float64    `json:"monthly_usd"`
 	FixedAt    time.Time  `json:"fixed_at"`
 	BackAt     *time.Time `json:"back_at,omitempty"`
-	Ends       *time.Time `json:"ends,omitempty"` // when it would have stopped costing anyway (the finding's "ends" fact)
-	Keys       []string   `json:"keys,omitempty"` // HubKeys of the resolved finding; open ours block a lagging hub copy (and same-run key shares)
+	Ends       *time.Time `json:"ends,omitempty"`  // when it would have stopped costing anyway (the finding's "ends" fact)
+	Keys       []string   `json:"keys,omitempty"`  // HubKeys of the resolved finding; open ours block a lagging hub copy (and same-run key shares)
+	Nodes      float64    `json:"nodes,omitempty"` // EKS nodes a same-waste booking counted (sameWasteLeft)
+	Share      float64    `json:"share,omitempty"` // a node group scale-in: the share of the group's nodes it removed
 }
 
 // Ledger sums the verified fixes of an account.

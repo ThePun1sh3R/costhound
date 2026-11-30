@@ -53,6 +53,7 @@
 | aws | `cost-hub` | pro | AWS Cost Optimization Hub: rightsize, idle, Graviton | live list price | no |
 | aws | `custom-metrics` | pro | CloudWatch custom metrics: where the monitoring bill comes from | cost-only | no |
 | aws | `dynamodb-autoscaling-floor` | pro | DynamoDB auto scaling with a minimum far above use | live list price | no |
+| aws | `dynamodb-ondemand-steady` | pro | On-demand DynamoDB tables whose steady traffic costs less on provisioned capacity | live list price | no |
 | aws | `dynamodb-stale-ondemand` | pro | On-demand DynamoDB tables unused for 90 days | live list price | no |
 | aws | `dynamodb-table-class` | pro | DynamoDB tables on the costlier table class | live list price | no |
 | aws | `ebs-provisioned-performance` | pro | EBS volumes with excess provisioned IOPS or throughput | live list price | no |
@@ -60,14 +61,17 @@
 | aws | `ecs-cluster-overprovisioned` | pro | ECS clusters with excess EC2 container instances (preview) | live list price | no |
 | aws | `efs-provisioned-throughput` | pro | EFS provisioned throughput above measured need | live list price | no |
 | aws | `eks-extended-support` | pro | EKS clusters paying for extended support | live list price | no |
+| aws | `eks-nodegroup-underused` | pro | EKS managed node groups that can run on fewer nodes | live list price | no |
 | aws | `eks-overrequested` | pro | EKS clusters whose nodes are held by requests pods don't use | live list price | no |
 | aws | `elasticache-extended-support` | pro | ElastiCache Redis OSS paying for extended support | live list price | no |
 | aws | `elasticache-oversized` | pro | ElastiCache clusters a node size bigger than their peak load needs | live list price | no |
 | aws | `elasticache-redis-to-valkey` | pro | ElastiCache Redis OSS caches that could run Valkey on the same nodes for less | live list price | no |
 | aws | `emr-no-auto-termination` | pro | EMR clusters with no auto-termination policy | unpriced | no |
 | aws | `emr-prev-gen-instances` | pro | EMR clusters running previous-generation instances | live list price | no |
+| aws | `endpoint-extra-zones` | pro | Interface endpoints in zones nothing in the VPC runs in | live list price | no |
 | aws | `fargate-oversized` | pro | Fargate services sized bigger than their busiest task needs | live list price | no |
 | aws | `fargate-x86` | pro | Fargate services on x86 that could run on Graviton | live list price | no |
+| aws | `flow-logs-duplicate` | pro | VPC flow logs delivering the same traffic to CloudWatch Logs twice | live list price | no |
 | aws | `idle-apprunner-service` | pro | App Runner services with no requests | live list price | no |
 | aws | `idle-appstream-fleet` | pro | AppStream fleets with no sessions | live list price | no |
 | aws | `idle-attached-ebs` | pro | Disks attached to running instances with no reads or writes | live list price | no |
@@ -116,6 +120,9 @@
 | aws | `lambda-timeouts` | pro | Lambda functions frequently reaching their timeout | cost-only | no |
 | aws | `lightsail-waste` | pro | Stopped or unattached Lightsail resources and load balancers with no instances | live list price | no |
 | aws | `log-ingest` | pro | Log groups that ingest the most | live list price | no |
+| aws | `nat-cross-az` | pro | NAT gateways that subnets in other zones route through | live list price | no |
+| aws | `nat-share-nonprod` | pro | Non-production NAT gateways cheaper to share with another zone | live list price | no |
+| aws | `nlb-cross-zone` | pro | Network Load Balancers sending traffic across zones | live list price | no |
 | aws | `opensearch-extended-support` | pro | OpenSearch and Elasticsearch domains past standard support | live list price | no |
 | aws | `opensearch-oversized` | pro | OpenSearch data nodes with room to downsize | live list price | no |
 | aws | `public-ipv4-in-use` | pro | Public IPv4 on resources that may not need it | live list price | no |
@@ -129,26 +136,34 @@
 | aws | `rds-piops-to-gp3` | pro | RDS io1 storage that costs less as gp3 | live list price | no |
 | aws | `redshift-orphan-snapshot` | pro | Redshift manual snapshots of deleted clusters | live list price | no |
 | aws | `redshift-oversized` | pro | Provisioned Redshift clusters with room to downsize | live list price | no |
+| aws | `s3-cold-standard-bucket` | pro | Large S3 Standard buckets with no object reads for 30 days | live list price | no |
 | aws | `s3-standard-no-tiering` | pro | Large S3 Standard buckets without tiering | cost-only | no |
-| aws | `spot-candidate-nonprod` | pro | Non-production Auto Scaling group or EKS node group running only On-Demand | live Spot price history | no |
+| aws | `spot-candidate-nonprod` | pro | Non-production Auto Scaling group, EKS node group, Karpenter NodePool or EMR TASK nodes running only On-Demand | live Spot price history | no |
 | aws | `stale-synthetics-canary` | pro | Synthetics canaries failing every run | live list price | no |
+| aws | `tgw-vpc-peering` | pro | Transit Gateways that only join two VPCs | live list price | no |
 | aws | `unused-shield-advanced` | pro | Shield Advanced subscriptions with no protected resources | live list price | no |
 | aws | `vpn-tunnels-down` | pro | Site-to-Site VPN connections with every tunnel down | unpriced | no |
 | aws | `waf-unused-web-acl` | pro | WAFv2 web ACLs with nothing attached | live list price | no |
 | aws | `workspace-billing-mode` | pro | WorkSpaces on the wrong billing mode | live list price | no |
 | aws | `commitments` | team | Savings Plans and Reserved Instances to buy | live list price | no |
 | aws | `commitments-expiring` | team | Reserved Instances and Savings Plans about to end | live list price | no |
-| aws | `off-hours` | team | Databases idle at the same hours every week | live list price | no |
+| aws | `off-hours` | team | Databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week | live list price | no |
 | azure | `azure-acr-premium-unneeded` | pro (preview) | Premium Container Registry on Standard fit | live list price | no |
 | azure | `azure-advisor` | pro (preview) | Azure Advisor Cost recommendations nothing else covers | provider estimate | no |
 | azure | `azure-aks-autoscaler-min-count` | pro (preview) | AKS nodes the autoscaler marks unneeded held by pool minimums | live list price | no |
+| azure | `azure-aks-nodepool-managed-os-disk` | pro (preview) | AKS node pools paying for managed OS disks where an ephemeral OS disk fits | live list price | no |
+| azure | `azure-aks-nodepool-previous-generation` | pro (preview) | AKS node pools on VM sizes Microsoft is retiring, priced above a current same-shape size | live list price | no |
+| azure | `azure-aks-nodepool-underused` | pro (preview) | Manually scaled AKS node pools whose nodes use a small part of their CPU and memory | live list price | no |
 | azure | `azure-aks-standard-tier-nonprod` | pro (preview) | Non-production AKS clusters on the paid Standard tier | live list price | no |
+| azure | `azure-amd-sibling-vm` | pro (preview) | Running Intel D- and E-series VMs whose AMD sibling with the same vCPUs and memory costs less | live list price | no |
+| azure | `azure-amd-sibling-vmss` | pro (preview) | Intel D- and E-series scale sets whose AMD sibling size costs less per instance | live list price | no |
 | azure | `azure-app-service-premium-v2` | pro (preview) | App Service plans on Premium v2, priced against the same-size Premium v3 | live list price | no |
 | azure | `azure-backup-orphaned-vm` | pro (preview) | Azure VM backups still billed after the VM was deleted | live list price | no |
 | azure | `azure-cold-hot-blob-account` | pro (preview) | Hot blob data with no reads for 30 days | live list price | no |
 | azure | `azure-commitment-underused` | pro (preview) | Reservations and savings plans paid for but not used | live list price | no |
 | azure | `azure-cosmos-extra-regions-nonprod` | pro (preview) | Non-production Cosmos DB account replicated to more than one region | live list price | no |
 | azure | `azure-cosmos-overprovisioned-throughput` | pro (preview) | Cosmos DB overprovisioned throughput | live list price | no |
+| azure | `azure-cosmos-throughput-mode` | pro (preview) | Cosmos DB throughput whose 30-day hourly use costs less on the other billing mode (manual or autoscale) | live list price | no |
 | azure | `azure-deleted-managed-hsm` | pro (preview) | Deleted Managed HSM pools still billed until purge | live list price | no |
 | azure | `azure-disk-provisioned-performance` | pro (preview) | Premium SSD v2 or Ultra disks over-provisioned | live list price | no |
 | azure | `azure-empty-aks-standard` | pro (preview) | Empty AKS Standard clusters | live list price | no |
@@ -163,6 +178,7 @@
 | azure | `azure-empty-windows-app-service-plan` | pro (preview) | Empty paid Windows App Service plans | live list price | yes |
 | azure | `azure-firewall-premium-unneeded` | pro (preview) | Premium Azure Firewalls on Standard fit | live list price | no |
 | azure | `azure-flexible-server-ha-nonprod` | pro (preview) | High availability on non-production PostgreSQL/MySQL flexible servers | live list price | no |
+| azure | `azure-flexible-server-off-hours` | pro (preview) | Non-production PostgreSQL and MySQL flexible servers idle at the same hours every week | live list price | no |
 | azure | `azure-geo-redundant-nonprod` | pro (preview) | Geo-redundant storage on a non-production account | live list price | no |
 | azure | `azure-hybrid-benefit-unused` | pro (preview) | PAYG Windows or SQL licences without Azure Hybrid Benefit | live list price | yes |
 | azure | `azure-idle-ai-search` | pro (preview) | Idle Azure AI Search | live list price | no |
@@ -197,25 +213,36 @@
 | azure | `azure-idle-vmss` | pro (preview) | Idle Uniform virtual machine scale sets | live list price | no |
 | azure | `azure-idle-windows-app-service-plan` | pro (preview) | Idle paid Windows App Service plans | live list price | no |
 | azure | `azure-large-hot-storage-no-lifecycle` | pro (preview) | Large Hot storage without lifecycle | cost-only | no |
+| azure | `azure-log-analytics-basic-plan` | pro (preview) | Big Log Analytics tables that could use the Basic plan | live list price | no |
+| azure | `azure-log-analytics-commitment-tier` | pro (preview) | Log Analytics workspaces on the wrong pricing tier for their daily ingestion | live list price | no |
+| azure | `azure-log-analytics-retention` | pro (preview) | Log Analytics tables paying for interactive retention past the free days | live list price | no |
 | azure | `azure-ml-idle-min-nodes` | pro (preview) | Azure ML compute cluster keeping idle minimum nodes | live list price | no |
 | azure | `azure-netapp-pool-unallocated` | pro (preview) | NetApp capacity pools with unallocated space | live list price | no |
 | azure | `azure-old-snapshot` | pro (preview) | Old managed-disk snapshots | unpriced | no |
 | azure | `azure-oversized-app-service-plan` | pro (preview) | Oversized paid App Service plans | live list price | no |
 | azure | `azure-oversized-eventhubs-premium` | pro (preview) | Oversized Event Hubs Premium namespaces | live list price | no |
 | azure | `azure-oversized-flexible-server` | pro (preview) | Oversized PostgreSQL/MySQL flexible servers | live list price | no |
+| azure | `azure-oversized-openai-ptu` | pro (preview) | Azure OpenAI provisioned throughput deployments whose 30-day peak utilization fits on fewer PTUs | live list price | no |
 | azure | `azure-oversized-redis` | pro (preview) | Oversized Azure Cache for Redis | live list price | no |
 | azure | `azure-oversized-running-vm` | pro (preview) | Oversized running VMs | live list price | no |
 | azure | `azure-oversized-servicebus-premium` | pro (preview) | Oversized Service Bus Premium namespaces | live list price | no |
 | azure | `azure-oversized-sql-dtu` | pro (preview) | Oversized DTU SQL databases | live list price | no |
+| azure | `azure-oversized-sql-elastic-pool` | pro (preview) | vCore SQL elastic pools whose pool peaks fit one size down | live list price | no |
 | azure | `azure-oversized-sql-managed-instance` | pro (preview) | Oversized Gen5 SQL Managed Instances | live list price | no |
 | azure | `azure-oversized-sql-vcore` | pro (preview) | Oversized provisioned Gen5 vCore SQL databases | live list price | no |
 | azure | `azure-oversized-vmss` | pro (preview) | Azure scale set one size too big | live list price | no |
+| azure | `azure-premium-disk-to-v2` | pro (preview) | Busy Premium SSD data disks that would cost less as Premium SSD v2 at the IOPS and throughput they use | live list price | no |
 | azure | `azure-premium-disk-underused` | pro (preview) | Premium SSD disks that fit Standard SSD | live list price | no |
 | azure | `azure-premium-fileshare-overprovisioned` | pro (preview) | Premium v1 file shares over-provisioned | live list price | no |
 | azure | `azure-premium-snapshot` | pro (preview) | Premium managed-disk snapshots | unpriced | no |
 | azure | `azure-previous-generation-vm` | pro (preview) | Running VMs on sizes Microsoft is retiring, priced above a current same-shape size | live list price | no |
+| azure | `azure-reservation-to-buy` | pro (preview) | Reservations Azure Cost Management recommends buying | provider estimate | no |
 | azure | `azure-retained-disk` | pro (preview) | Disks kept on deallocated VMs | unpriced | no |
+| azure | `azure-savings-plan-to-buy` | pro (preview) | Compute savings plans Azure Cost Management recommends buying | provider estimate | no |
 | azure | `azure-spot-candidate-nonprod` | pro (preview) | Non-production scale set or AKS node pool without Spot | live list price | no |
+| azure | `azure-sql-business-critical-unneeded` | pro (preview) | Business Critical SQL databases whose 30-day use fits General Purpose at the same vCores | live list price | no |
+| azure | `azure-sql-databases-to-elastic-pool` | pro (preview) | Single General Purpose SQL databases on one server whose combined hourly peaks fit a smaller elastic pool | live list price | no |
+| azure | `azure-sql-serverless-candidate` | pro (preview) | Provisioned General Purpose SQL databases idle long enough that serverless, which pauses when idle, costs less | live list price | no |
 | azure | `azure-stopped-allocated-vm` | pro (preview) | Stopped-but-allocated VMs | live list price | yes |
 | azure | `azure-unattached-disk` | pro (preview) | Unattached managed disks | live list price | yes |
 | azure | `azure-unprovisioned-expressroute` | pro (preview) | Unprovisioned ExpressRoute circuits still billing | live list price | no |
@@ -225,6 +252,8 @@
 | azure | `azure-unused-private-endpoint` | pro (preview) | Unused private endpoints | live list price | no |
 | azure | `azure-unused-public-ip` | pro (preview) | Unused Standard static public IPv4 | live list price | yes |
 | azure | `azure-unused-public-ip-prefix` | pro (preview) | Unused Standard public IP prefixes | live list price | no |
+| azure | `azure-vm-off-hours` | pro (preview) | Non-production VMs idle at the same hours every week | live list price | no |
+| azure | `azure-vmss-off-hours` | pro (preview) | Non-production Uniform scale sets idle at the same hours every week | live list price | no |
 | azure | `azure-vpn-no-connections` | pro (preview) | VPN gateways with no connections | live list price | no |
 | gcp | `gcp-artifact-registry-no-cleanup` | pro (preview) | Large Artifact Registry repositories without cleanup | cost-only | no |
 | gcp | `gcp-bigquery-idle-reservation` | pro (preview) | BigQuery reservation paying for baseline slots no project uses | catalog snapshot | no |
@@ -233,14 +262,21 @@
 | gcp | `gcp-bucket-incomplete-multipart` | pro (preview) | Cloud Storage incomplete multipart uploads | catalog snapshot | no |
 | gcp | `gcp-bucket-noncurrent-no-lifecycle` | pro (preview) | Cloud Storage noncurrent versions without expiry | catalog snapshot | no |
 | gcp | `gcp-bucket-soft-delete-bytes` | pro (preview) | Cloud Storage soft-deleted object bytes | catalog snapshot | no |
+| gcp | `gcp-cheaper-family-vm` | pro (preview) | Running N2 VMs whose E2 machine type with the same vCPUs and memory costs less after the sustained use discount | catalog snapshot | no |
 | gcp | `gcp-cloudsql-enterprise-plus-unneeded` | pro (preview) | Cloud SQL Enterprise Plus without data cache | catalog snapshot | no |
 | gcp | `gcp-cloudsql-extended-support` | pro (preview) | Cloud SQL on a version in extended support | catalog snapshot | no |
 | gcp | `gcp-cloudsql-ha-nonprod` | pro (preview) | Regional HA on non-production Cloud SQL | catalog snapshot | no |
+| gcp | `gcp-cloudsql-off-hours` | pro (preview) | Non-production Cloud SQL instances idle at the same hours every week | catalog snapshot | no |
 | gcp | `gcp-cold-standard-bucket` | pro (preview) | Standard buckets with no object reads for 30 days | catalog snapshot | no |
+| gcp | `gcp-commitment-expiring` | pro (preview) | Compute Engine resource commitments ending soon or recently ended without renewal | unpriced | no |
+| gcp | `gcp-commitment-underused` | pro (preview) | Compute Engine resource commitments above the vCPU capacity running now | unpriced | no |
+| gcp | `gcp-cud-to-buy` | pro (preview) | Compute Engine resource commitments sized from the steady floor of running VMs | unpriced | no |
 | gcp | `gcp-empty-gke-regional` | pro (preview) | Empty regional GKE Standard clusters | catalog snapshot | no |
 | gcp | `gcp-empty-sole-tenant-node` | pro (preview) | Empty sole-tenant nodes | catalog snapshot | no |
+| gcp | `gcp-gke-autoscaler-min-count` | pro (preview) | Autoscaled GKE node pools at their minimum whose nodes use a small part of their CPU and memory | catalog snapshot | no |
 | gcp | `gcp-gke-extended-support` | pro (preview) | GKE clusters on the Extended channel past standard support | catalog snapshot | no |
 | gcp | `gcp-gke-nodepool-underrequested` | pro (preview) | GKE node pool without autoscaling whose pods request far less than its nodes offer | catalog snapshot | no |
+| gcp | `gcp-gke-nodepool-underused` | pro (preview) | Fixed-size GKE node pools in multi-pool clusters whose nodes use a small part of their CPU and memory | catalog snapshot | no |
 | gcp | `gcp-gke-overrequested` | pro (preview) | GKE Standard clusters whose nodes are held by requests pods do not use | catalog snapshot | no |
 | gcp | `gcp-hyperdisk-overprovisioned` | pro (preview) | Over-provisioned Hyperdisk performance | catalog snapshot | no |
 | gcp | `gcp-idle-alloydb` | pro (preview) | Idle AlloyDB primaries | catalog snapshot | no |
@@ -278,12 +314,14 @@
 | gcp | `gcp-large-standard-bucket-no-lifecycle` | pro (preview) | Large Standard buckets without lifecycle | cost-only | no |
 | gcp | `gcp-log-ingest` | pro (preview) | Logs that cost the most to ingest into Cloud Logging | catalog snapshot | no |
 | gcp | `gcp-log-retention` | pro (preview) | Log buckets kept longer than the free 30 days | catalog snapshot | no |
+| gcp | `gcp-monitoring-ingest` | pro (preview) | Metric types that ingest the most chargeable data into Cloud Monitoring | catalog snapshot | no |
 | gcp | `gcp-multiregion-bucket-nonprod` | pro (preview) | Non-production bucket in a multi-region | catalog snapshot | no |
 | gcp | `gcp-old-custom-image` | pro (preview) | Old custom images | catalog snapshot | no |
 | gcp | `gcp-old-machine-image` | pro (preview) | Old machine images | catalog snapshot | no |
 | gcp | `gcp-old-snapshot` | pro (preview) | Old disk snapshots | catalog snapshot | no |
 | gcp | `gcp-oversized-alloydb` | pro (preview) | Oversized AlloyDB instances | catalog snapshot | no |
 | gcp | `gcp-oversized-bigtable` | pro (preview) | Oversized Bigtable clusters | catalog snapshot | no |
+| gcp | `gcp-oversized-cloudrun` | pro (preview) | Cloud Run services whose CPU and memory limits are well above their 30-day peak use | catalog snapshot | no |
 | gcp | `gcp-oversized-cloudsql` | pro (preview) | Oversized Cloud SQL | catalog snapshot | no |
 | gcp | `gcp-oversized-filestore` | pro (preview) | Oversized Filestore instances | catalog snapshot | no |
 | gcp | `gcp-oversized-memorystore-redis` | pro (preview) | Oversized Memorystore Redis | catalog snapshot | no |
@@ -298,3 +336,4 @@
 | gcp | `gcp-unattached-disk` | pro (preview) | Unattached Persistent Disks | catalog snapshot | yes |
 | gcp | `gcp-unused-public-ip` | pro (preview) | Unused static public IPv4 | catalog snapshot | yes |
 | gcp | `gcp-unused-reservation` | pro (preview) | Unused Compute Engine reservations | catalog snapshot | no |
+| gcp | `gcp-vm-off-hours` | pro (preview) | Non-production VMs idle at the same hours every week | catalog snapshot | no |

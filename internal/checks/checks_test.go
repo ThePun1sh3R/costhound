@@ -217,6 +217,7 @@ func fixture() *inventory.Region {
 			{Name: "bare", Region: "eu-west-1", LifecycleRead: true},
 			{Name: "has-rules", Region: "eu-west-1", HasLifecycle: true},
 			{Name: "clean", Region: "eu-west-1", HasLifecycle: true, AbortsMPU: true},
+			{Name: "cold", Region: "eu-west-1", LifecycleRead: true, HasLifecycle: true, AbortsMPU: true},
 		},
 		Trails: []inventory.Trail{ // a member account's own trail beside the organization trail
 			{Name: "org-trail", ARN: "arn:aws:cloudtrail:us-east-1:999999999999:trail/org-trail", HomeRegion: "us-east-1", MultiRegion: true, Organization: true, Logging: true, Management: "all"},
@@ -246,19 +247,22 @@ func fixture() *inventory.Region {
 		}(),
 		// What the paid plans load from CloudWatch and EKS.
 		Usage: &inventory.Usage{
-			Days:                  14,
-			NatBytes:              map[string]float64{"nat-1": 2 << 20, "nat-2": 50 * float64(gib)},
-			EndpointBytes:         map[string]float64{"vpce-ecr-idle": 0, "vpce-sts-busy": 1e9, "vpce-gwlb-idle": 0},
-			APICacheUse:           map[string]float64{"api1/unused": 0, "api1/quiet": 0, "api1/nocalls": 0, "api1/busy": 40, "api2/shared": 0, "api1/new": 0},
-			APIRequests:           map[string]float64{"api1/quiet": 5000, "api1/busy": 9000},
-			EFSConnections:        map[string]float64{"fs-quiet": 0, "fs-busy": 900},
-			StreamRecords:         map[string]float64{"clicks": 0, "audit": 0, "orders": 5e6},
-			TableActivity:         map[string]float64{"orders": 1e6, "abandoned": 0, "scaled": 0, "tiny": 3},
-			CustomMetrics:         map[string]int{"ContainerInsights": 12000, "CWAgent": 800, "MyApp": 40},
-			CacheExtendedPrices:   map[string]inventory.ExtendedPrice{"cache.m5.large": {Year12: 0.138, Year3: 0.275}, "cache.r6g.large": {Year12: 0.166, Year3: 0.331}},
-			LBTraffic:             map[string]float64{"arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/lb-quiet/0f1e2d3c4b5a6978": 0, "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/lb-new-quiet/0f1e2d3c4b5a6978": 0, "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/lb-busy/0f1e2d3c4b5a6978": 1e6, "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/lb-idle/0f1e2d3c4b5a6978": 0},
-			LogIngest:             map[string]float64{"/big": 200 * float64(gib), "/kept": float64(gib), "/ia": 500 * float64(gib)},
-			S3Standard:            map[string]inventory.S3StandardUsage{"bare": {Bytes: 1 << 40, MonthlyUSD: 24.58}},
+			Days:                14,
+			NatBytes:            map[string]float64{"nat-1": 2 << 20, "nat-2": 50 * float64(gib)},
+			EndpointBytes:       map[string]float64{"vpce-ecr-idle": 0, "vpce-sts-busy": 1e9, "vpce-gwlb-idle": 0},
+			APICacheUse:         map[string]float64{"api1/unused": 0, "api1/quiet": 0, "api1/nocalls": 0, "api1/busy": 40, "api2/shared": 0, "api1/new": 0},
+			APIRequests:         map[string]float64{"api1/quiet": 5000, "api1/busy": 9000},
+			EFSConnections:      map[string]float64{"fs-quiet": 0, "fs-busy": 900},
+			StreamRecords:       map[string]float64{"clicks": 0, "audit": 0, "orders": 5e6},
+			TableActivity:       map[string]float64{"orders": 1e6, "abandoned": 0, "scaled": 0, "tiny": 3},
+			CustomMetrics:       map[string]int{"ContainerInsights": 12000, "CWAgent": 800, "MyApp": 40},
+			CacheExtendedPrices: map[string]inventory.ExtendedPrice{"cache.m5.large": {Year12: 0.138, Year3: 0.275}, "cache.r6g.large": {Year12: 0.166, Year3: 0.331}},
+			LBTraffic:           map[string]float64{"arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/lb-quiet/0f1e2d3c4b5a6978": 0, "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/lb-new-quiet/0f1e2d3c4b5a6978": 0, "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/lb-busy/0f1e2d3c4b5a6978": 1e6, "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/lb-idle/0f1e2d3c4b5a6978": 0},
+			LogIngest:           map[string]float64{"/big": 200 * float64(gib), "/kept": float64(gib), "/ia": 500 * float64(gib)},
+			S3Standard: map[string]inventory.S3StandardUsage{"bare": {Bytes: 1 << 40, MonthlyUSD: 24.58},
+				"cold": {Bytes: 4 << 40, MonthlyUSD: 98.30, Cold: &inventory.S3ColdStandard{FilterID: "EntireBucket", Objects: 1000,
+					EligibleBytes: 4<<40 - 1000*128<<10, StandardUSD: 94.2, MonthlyUSD: 42.9, Priced: true,
+					Rates: inventory.S3ColdRates{IA: 0.0125, Monitor: 0.0000025, Transition: 0.00001, Source: "eu-west-1 AWS Price List rates"}}}},
 			S3StandardPriceSource: "eu-west-1 AWS Price List rates",
 
 			PublicENIs: []ec2types.NetworkInterface{
@@ -345,6 +349,13 @@ func fixture() *inventory.Region {
 	addMultiAZBurstFixture(r)
 	addWorkspaceBillingModeFixture(r)
 	addDDBAutoscaleFloorFixture(r)
+	addDDBOnDemandSteadyFixture(r)
+	addNATCrossAZFixture(r)
+	addNLBCrossZoneFixture(r)
+	addTGWPeeringFixture(r)
+	addEndpointExtraZonesFixture(r)
+	addNATShareFixture(r)
+	addFlowLogsDuplicateFixture(r)
 	return r
 }
 
@@ -574,10 +585,12 @@ var addEMRAutoTermFixture = func(*inventory.Region) {}
 // addCoverageFixture adds resources only the every-check coverage tests use:
 // a resource that would change other checks' exact expectations on fixture().
 var addCoverageFixture = func(*inventory.Region) {}
+var addEKSNodeGroupFixture = func(*inventory.Region) {}
 
 func coverageFixture() *inventory.Region {
 	r := fixture()
 	addCoverageFixture(r)
+	addEKSNodeGroupFixture(r)
 	addSpotFixture(r)
 	addValkeyFixture(r)
 	if BuildHasPro {
@@ -612,6 +625,16 @@ var addWorkspaceBillingModeFixture = func(*inventory.Region) {}
 var addRedshiftSizingFixture = func(*inventory.Region) {}
 
 var addDDBAutoscaleFloorFixture = func(*inventory.Region) {}
+
+var addDDBOnDemandSteadyFixture = func(*inventory.Region) {}
+
+var addNATCrossAZFixture = func(*inventory.Region) {}
+
+var addNLBCrossZoneFixture = func(*inventory.Region) {}
+var addTGWPeeringFixture = func(*inventory.Region) {}
+var addEndpointExtraZonesFixture = func(*inventory.Region) {}
+var addNATShareFixture = func(*inventory.Region) {}
+var addFlowLogsDuplicateFixture = func(*inventory.Region) {}
 
 func TestRunCoversEveryCheck(t *testing.T) {
 	seen := map[string]bool{}

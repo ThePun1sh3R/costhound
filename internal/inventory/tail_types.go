@@ -51,17 +51,23 @@ type Tail struct {
 	idleServicesTail
 	ecsIdleTail
 	ecsCapacityTail
+	eksNodeGroupTail
 	rightsizeTail                     // ElastiCache and RDS Pro: class ladders, peaks, reservations
 	workspacesTail                    // unused-workspace Pro: CloudWatch age and AmazonWorkSpaces User prices
-	EKSFit         map[string]*EKSFit // EKS cluster -> Container Insights requests and use, hour by hour
+	EKSFit         map[string]*EKSFit // EKS cluster -> Container Insights requests and use, every five minutes
 	Domains        []Domain
 	Endpoints      []SageMakerEndpoint
 	Warehouses     []Warehouse
 	Attachments    []Attachment
-	Kafka          []KafkaCluster
-	ClientVPNs     []ClientVPN
-	VPNs           []string // Site-to-Site VPN connections whose TunnelState series is active
-	Firewalls      []Firewall
+	// GatewayAttachments: for each Transit Gateway this account owns, every
+	// attachment not deleted or failed, whoever owns it (a gateway's owner
+	// sees all of them). nil when not read.
+	GatewayAttachments map[string][]Attachment
+	Kafka              []KafkaCluster
+	ClientVPNs         []ClientVPN
+	VPNs               []string // Site-to-Site VPN connections whose TunnelState series is active
+	Firewalls          []Firewall
+	FirewallsRead      bool // every firewall was listed and described
 
 	DomainRequests  map[string]float64 // domain name -> requests + searches + indexing over the window
 	Invocations     map[string]float64 // "endpoint/variant" -> invocations over the window
@@ -79,40 +85,45 @@ type Tail struct {
 	// there was no Aurora / Multi-AZ DB cluster to ask about); keys are cluster ARNs that are a
 	// blue/green source or target. DBClusterRead is set when a candidate cluster's
 	// member metrics were read; DBClusterMember holds each member's proof.
-	BlueGreen                 map[string]bool
-	DBClusterRead             map[string]bool               // cluster ID -> metrics read
-	DBClusterMember           map[string]DBClusterMemberUse // "clusterID/memberID"
-	DBClusterHour             map[string]float64            // provisioned member ID -> On-Demand $/hour
-	DBClusterWholeHour        map[string]float64            // Multi-AZ DB cluster ID -> whole-deployment On-Demand $/hour
-	FirewallHour              float64                       // Network Firewall $ per endpoint-hour (0 = built-in)
-	FirewallGB                float64                       // Network Firewall $ per GB processed (0 = built-in)
-	EC2CPU                    map[string]float64            // EC2 instance -> highest daily average CPU %
-	EC2CPUPeak                map[string]float64            // EC2 instance -> highest single CPU sample % (5 minutes, or 1 with detailed monitoring)
-	EBSOps                    map[string]float64            // attached data volume -> read + write operations over the window
-	Window                    int                           // the usage window in days the series were read over
-	EMRClusters               []EMRCluster
-	EMRCompute                []EMRCompute
-	EMRIdle                   map[string]float64 // EMR cluster -> IsIdle summed over the window (1 per idle 5-minute check)
-	EMRSamples                map[string]float64 // EMR cluster -> IsIdle checks over the window
-	EMRAutoIdle               map[string]float64 // EMR cluster -> AutoTerminationIsClusterIdle summed (with an auto-termination policy only)
-	EMRAutoSamples            map[string]float64 // EMR cluster -> AutoTerminationIsClusterIdle samples
-	EMRHDFS                   map[string]float64 // EMR cluster -> highest daily HDFSUtilization %
-	EMRFee                    map[string]float64 // instance type -> EMR fee per instance-hour
-	MemDBClusters             []MemDBCluster
-	MemDBNodeDims             map[string][][]string // MemoryDB cluster -> each node's metric dimensions, as CloudWatch lists them
-	MemDBCommands             map[string]float64    // MemoryDB cluster -> commands of every family, on every node, over the window
-	MemDBConns                map[string]float64    // MemoryDB cluster -> highest CurrConnections on any node, any day
-	MemDBHour                 map[string]float64    // MemoryDB cluster -> On-Demand price per node-hour
-	EC2NetIn                  map[string]float64    // EC2 instance -> highest daily NetworkIn bytes
-	EC2NetOut                 map[string]float64    // EC2 instance -> highest daily NetworkOut bytes
-	EC2Hour                   map[string]float64    // idle-looking EC2 instance -> its On-Demand $/hour for its billing code (Price List)
-	EC2TypeHour               map[string]float64    // EC2, EMR and ECS checks: instance type -> the region's Linux On-Demand $/hour (Price List)
-	DDBReads, DDBWrites       map[string]float64    // dynamodb-table-class: on-demand table -> read / write units consumed over the window (with its global secondary indexes)
-	DDBStaleActivity          map[string]float64    // on-demand table -> read + write units in the fixed 90-day window
-	DDBProvRead, DDBProvWrite map[string]float64    // auto-scaled provisioned table -> its mean provisioned RCU / WCU over the window (with its indexes)
-	DDBPrice                  map[string]float64    // DynamoDB usage type without the region's prefix -> $ per unit (Price List)
-	ddbProvRaw                map[string]float64    // "table|metric|series" -> the sum of its daily averages
-	GAFlows, GABytes          map[string]float64    // accelerator ID -> new flows / bytes in and out over the window (us-west-2)
+	BlueGreen           map[string]bool
+	DBClusterRead       map[string]bool               // cluster ID -> metrics read
+	DBClusterMember     map[string]DBClusterMemberUse // "clusterID/memberID"
+	DBClusterHour       map[string]float64            // provisioned member ID -> On-Demand $/hour
+	DBClusterWholeHour  map[string]float64            // Multi-AZ DB cluster ID -> whole-deployment On-Demand $/hour
+	FirewallHour        float64                       // Network Firewall $ per endpoint-hour (0 = built-in)
+	FirewallGB          float64                       // Network Firewall $ per GB processed (0 = built-in)
+	EC2CPU              map[string]float64            // EC2 instance -> highest daily average CPU %
+	EC2CPUPeak          map[string]float64            // EC2 instance -> highest single CPU sample % (5 minutes, or 1 with detailed monitoring)
+	EBSOps              map[string]float64            // attached data volume -> read + write operations over the window
+	Window              int                           // the usage window in days the series were read over
+	EMRClusters         []EMRCluster
+	EMRCompute          []EMRCompute
+	EMRListed           bool               // ListClusters succeeded this scan
+	EMRIdle             map[string]float64 // EMR cluster -> IsIdle summed over the window (1 per idle 5-minute check)
+	EMRSamples          map[string]float64 // EMR cluster -> IsIdle checks over the window
+	EMRAutoIdle         map[string]float64 // EMR cluster -> AutoTerminationIsClusterIdle summed (with an auto-termination policy only)
+	EMRAutoSamples      map[string]float64 // EMR cluster -> AutoTerminationIsClusterIdle samples
+	EMRHDFS             map[string]float64 // EMR cluster -> highest daily HDFSUtilization %
+	EMRFee              map[string]float64 // instance type -> EMR fee per instance-hour
+	MemDBClusters       []MemDBCluster
+	MemDBNodeDims       map[string][][]string // MemoryDB cluster -> each node's metric dimensions, as CloudWatch lists them
+	MemDBCommands       map[string]float64    // MemoryDB cluster -> commands of every family, on every node, over the window
+	MemDBConns          map[string]float64    // MemoryDB cluster -> highest CurrConnections on any node, any day
+	MemDBHour           map[string]float64    // MemoryDB cluster -> On-Demand price per node-hour
+	EC2NetIn            map[string]float64    // EC2 instance -> highest daily NetworkIn bytes
+	EC2NetOut           map[string]float64    // EC2 instance -> highest daily NetworkOut bytes
+	EC2Hour             map[string]float64    // idle-looking EC2 instance -> its On-Demand $/hour for its billing code (Price List)
+	EC2TypeHour         map[string]float64    // EC2, EMR and ECS checks: instance type -> the region's Linux On-Demand $/hour (Price List)
+	DDBReads, DDBWrites map[string]float64    // dynamodb-table-class: on-demand table -> read / write units consumed over the window (with its global secondary indexes)
+	DDBStaleActivity    map[string]float64    // on-demand table -> read + write units in the fixed 90-day window
+	// DDBHourly: dynamodb-ondemand-steady hourly CloudWatch series (nil: not read for that table).
+	DDBHourly map[string]DDBHourlyUsage
+	// DDBHourlyCapped: on-demand tables past the per-region CloudWatch cap, left unjudged.
+	DDBHourlyCapped           []string
+	DDBProvRead, DDBProvWrite map[string]float64 // auto-scaled provisioned table -> its mean provisioned RCU / WCU over the window (with its indexes)
+	DDBPrice                  map[string]float64 // DynamoDB usage type without the region's prefix -> $ per unit (Price List)
+	ddbProvRaw                map[string]float64 // "table|metric|series" -> the sum of its daily averages
+	GAFlows, GABytes          map[string]float64 // accelerator ID -> new flows / bytes in and out over the window (us-west-2)
 	// lambda-errors, per function name, over the window (AWS/Lambda): errors,
 	// invocations, the duration's sum (ms) and highest call (ms), invocations
 	// on provisioned concurrency, asynchronous events, and errors in the last
@@ -128,7 +139,7 @@ type Tail struct {
 	PCFnInvocations                                                       map[string]float64      // function -> calls on provisioned concurrency, any version or alias
 	PCPrice                                                               map[string]float64      // architecture (x86_64, arm64) -> the region's provisioned concurrency $/GB-second (Price List)
 	PCSeries                                                              map[string][]string     // function -> the Resource of each ProvisionedConcurrentExecutions series CloudWatch lists (2 weeks); nil: unread
-	OffHours                                                              map[string]*Hourly      // Team plans: "rds:<id>" or "redshift:<id>" -> its hours; nil = not read
+	OffHours                                                              map[string]*Hourly      // Team plans: "rds:<id>", "redshift:<id>" or "ec2:<id>" -> its hours; nil = not read
 	AuroraHours                                                           map[string]*Hourly      // Aurora Serverless v2 instance -> its last OffHoursWeeks weeks by the hour; nil = not read
 	AuroraBlocked                                                         map[string]string       // Aurora cluster -> the replication that keeps its writer awake ("binary logging", "logical replication"); read when AuroraHours is
 	AuroraZeroMin                                                         map[string]bool         // "engine|version" -> whether it can scale to 0 ACUs (DescribeDBEngineVersions); missing = unknown
@@ -263,6 +274,21 @@ const IndexWindowDays = 90
 // OffHoursWeeks is how many whole weeks an Hourly holds, whatever
 // -usage-days says.
 const OffHoursWeeks = 4
+
+const DDBOnDemandSteadyHours = 336 // 14 full UTC days at period 3600 s
+
+// DDBHourlyEntity is one table or GSI: hourly ConsumedRead/Write CapacityUnits sums and maximums.
+type DDBHourlyEntity struct {
+	ReadSum, ReadMax   [DDBOnDemandSteadyHours]float64
+	WriteSum, WriteMax [DDBOnDemandSteadyHours]float64
+}
+
+// DDBHourlyUsage is what dynamodb-ondemand-steady reads for one table.
+type DDBHourlyUsage struct {
+	Table   DDBHourlyEntity
+	Indexes map[string]DDBHourlyEntity // nil when the table has no global secondary indexes
+	OK      bool                       // false when any metric series failed
+}
 
 // Hourly is a database's last OffHoursWeeks whole weeks hour by hour, up to
 // the last full hour (Team plans: off-hours). An hour with no datapoint
@@ -448,12 +474,29 @@ type EMRCompute struct {
 	ID, Name, State string
 	Created         *time.Time
 	Running         map[EMRNodeType]int // previous-generation nodes; nil if the read failed
+	SpotLayout      *EMRSpotLayout      // running nodes for spot-candidate-nonprod; nil if ListInstances failed
 	ReleaseLabel    string
 	AutoTerminate   bool // step concurrency "terminate after last step"
 	// TerminationKnown is set once elasticmapreduce:GetAutoTerminationPolicy
 	// succeeds (including when no policy exists).
 	TerminationKnown  bool
 	HasAutoTermPolicy bool
+}
+
+type EMRSpotLayout struct {
+	// CollectionType is INSTANCE_GROUP or INSTANCE_FLEET (DescribeCluster).
+	CollectionType string
+	ListOK         bool
+	DescribeOK     bool
+	// AutoTerminate: the cluster ends after its last step (DescribeCluster).
+	AutoTerminate bool
+	Nodes         []EMRNode // every running node, any role
+}
+
+// EMRNode is one running instance from ListInstances.
+type EMRNode struct {
+	Ec2InstanceID, InstanceGroupID, InstanceFleetID, Type string
+	OnDemand                                              bool
 }
 
 type EMRNodeType struct {

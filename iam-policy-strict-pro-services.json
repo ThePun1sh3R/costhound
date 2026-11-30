@@ -9,9 +9,12 @@
         "ce:GetReservationUtilization",
         "ce:GetSavingsPlansUtilizationDetails",
         "application-autoscaling:DescribeScalingPolicies",
+        "autoscaling:DescribeScheduledActions",
         "ecs:ListContainerInstances",
         "ecs:DescribeContainerInstances",
         "ecs:DescribeCapacityProviders",
+        "elasticloadbalancing:DescribeLoadBalancerAttributes",
+        "elasticloadbalancing:DescribeTargetGroupAttributes",
         "elasticmapreduce:ListInstances",
         "elasticmapreduce:GetAutoTerminationPolicy",
         "emr-serverless:ListApplications",
@@ -33,7 +36,8 @@
         "wafv2:GetWebACL",
         "logs:DescribeSubscriptionFilters",
         "ec2:DescribeSpotPriceHistory",
-        "eks:DescribeNodegroup"
+        "eks:DescribeNodegroup",
+        "s3:GetMetricsConfiguration"
       ],
       "Resource": "*"
     },
