@@ -34,12 +34,16 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from urllib.parse import parse_qs, unquote
+from uuid import uuid4
 
 from botocore.parsers import RpcV2CBORParser
 from botocore.serialize import RpcV2CBORSerializer
 from botocore.session import get_session
 from moto.acmpca.models import CertificateAuthority, acmpca_backends
+from moto.apigateway.responses import APIGatewayResponse
+from moto.cloudhsmv2.models import cloudhsmv2_backends
 from moto.cloudwatch.models import cloudwatch_backends
+from moto.directconnect.models import Connection, DirectConnectBackend
 from moto.dynamodb.models import dynamodb_backends
 from moto.dms.models import FakeReplicationInstance
 from moto.efs.models import efs_backends
@@ -54,6 +58,7 @@ from moto.ec2.responses.reserved_instances import ReservedInstances
 from moto.ec2.responses.spot_instances import SpotInstances
 from moto.emrserverless.models import Application, EMRServerlessBackend
 from moto.moto_server.werkzeug_app import DomainDispatcherApplication
+from moto.osis.models import Pipeline
 from moto.rds.models import DBProxy, rds_backends
 from moto.route53resolver.models import ResolverEndpoint
 from moto.server import main
@@ -239,6 +244,8 @@ mdb_path = "/service/AmazonMemoryDB/operation/"
 pro29o_emr_auto_term = {}  # cluster id -> AutoTerminationPolicy dict or None marker
 comprehend_model = get_session().get_service_model("comprehend")
 comprehend_cbor_path = "/service/Comprehend_20171127/operation/"
+hsm_model = get_session().get_service_model("cloudhsmv2")
+hsm_describe_path = "/service/BaldrApiService/operation/DescribeClusters"
 
 # CBOR timestamps arrive timezone-aware; moto keeps naive UTC and can't
 # compare the two.
@@ -361,6 +368,61 @@ def pro29r_billing_ws_ids():
         if tags.get("e2e-fixture") == "pro29r" and tags.get("e2e-role") == "billing":
             out.add(ws.workspace_id)
     return out
+
+def pro29s_fixture():
+    # The tagged HSM subnet remains after the HSMs and cluster are deleted.
+    return any(t.get("e2e-fixture") == "pro29s"
+               for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+# pro 11-29s: the pinned JSON 1.1 DX SDK expects a string enum and epoch
+# seconds. Moto 5.2.5 emits a bool and a date string for these fields.
+dx_connection_to_dict = Connection.to_dict
+def pro29s_dx_connection_to_dict(self):
+    row = dx_connection_to_dict(self)
+    if self.region == fixture_region and self.connection_name.startswith("e2e-pro29s-"):
+        row["hasLogicalRedundancy"] = "yes" if self.has_logical_redundancy else "no"
+        row["loaIssueTime"] = datetime.fromisoformat(self.loa_issue_time).replace(tzinfo=timezone.utc).timestamp()
+    return row
+Connection.to_dict = pro29s_dx_connection_to_dict
+
+# The real delete sets DELETED in moto, but the row never leaves the list.
+# Model the settled deletion for this fixture. A row still listed in DELETED
+# is unjudged (internal/checks/dx_pro.go:30) and parks in diff_pro.go:226.
+dx_delete_connection = DirectConnectBackend.delete_connection
+def pro29s_dx_delete_connection(self, connection_id):
+    conn = dx_delete_connection(self, connection_id)
+    if self.region_name == fixture_region and conn.connection_name.startswith("e2e-pro29s-"):
+        del self.connections[connection_id]
+    return conn
+DirectConnectBackend.delete_connection = pro29s_dx_delete_connection
+
+# OSIS stores real create/update timestamps. Backdate the initial ones; moto
+# owns all state transitions, including STOPPING -> STOPPED after the fix.
+init_osi_pipeline = Pipeline.__init__
+def init_pro29s_osi_pipeline(self, *args, **kwargs):
+    init_osi_pipeline(self, *args, **kwargs)
+    if self.region == fixture_region and self.pipeline_name.startswith("e2e-pro29s-"):
+        self.created_at -= timedelta(days=30)
+        self.last_updated_at = self.created_at
+Pipeline.__init__ = init_pro29s_osi_pipeline
+
+# Moto stores cache settings and applies disabling natively, but Stage.to_json
+# omits lastUpdatedDate. Supply an old date on the fixture's enabled stage.
+api_get_stages = APIGatewayResponse.get_stages
+def pro29s_api_get_stages(self):
+    reply = api_get_stages(self)
+    if self.region != fixture_region:
+        return reply
+    api = self.backend.get_rest_api(self.path.split("/")[2])
+    if not api.name.startswith("e2e-pro29s-") or api.tags.get("e2e-fixture") != "pro29s":
+        return reply
+    data = json.loads(reply)
+    for stage in data["item"]:
+        if (stage["stageName"].startswith("e2e-pro29s-") and stage["cacheClusterEnabled"]
+                and stage.get("tags", {}).get("e2e-fixture") == "pro29s"):
+            stage["lastUpdatedDate"] = api.create_date - 30 * 86400
+    return json.dumps(data)
+APIGatewayResponse.get_stages = pro29s_api_get_stages
 
 # pro 11-29r: moto FakeSession.as_dict omits IdleTimeout / workers (MaxCapacity
 # is hardcoded 123); stop_session leaves STOPPING (unjudged → ledger park).
@@ -497,6 +559,51 @@ def pro29h_modify_clusters(backend, body):
 def fixture_dispatch(self, environ, start_response):
     request = Request(environ)
     authorization = request.headers.get("Authorization", "")
+    # CloudHSM V2 moto serves JSON 1.1, while Go DescribeClusters uses CBOR.
+    # Read the same paginated cluster store the AWS CLI writes.
+    if (request.method == "POST" and f"/{fixture_region}/cloudhsm/" in authorization):
+        backend = cloudhsmv2_backends[fixture_account][fixture_region]
+        if (request.path == hsm_describe_path
+                and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"):
+            body = request.get_data()
+            params = cw_parser.parse_data_item(cw_parser.get_peekable_stream_from_bytes(body)) if body else {}
+            clusters, next_token = backend.describe_clusters(
+                filters=params.get("Filters"), next_token=params.get("NextToken"),
+                max_results=params.get("MaxResults"))
+            result = {"Clusters": clusters, "NextToken": next_token}
+            body = cw_serializer._serialize_body_params(result, hsm_model.operation_model("DescribeClusters").output_shape)
+            return Response(body, content_type="application/cbor",
+                            headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
+
+        # Moto does not implement CreateHsm/DeleteHsm. Use the cluster's own
+        # Hsms list so DescribeClusters and the fixes see the same state.
+        target = request.headers.get("X-Amz-Target", "")
+        if request.path == "/" and target in ("BaldrApiService.CreateHsm", "BaldrApiService.DeleteHsm"):
+            body = request.get_data()
+            environ["wsgi.input"] = BytesIO(body)
+            params = json.loads(body)
+            cluster = backend.clusters.get(params.get("ClusterId"))
+            tags = {t["Key"]: t["Value"] for t in cluster.tag_list} if cluster else {}
+            if tags.get("e2e-fixture") == "pro29s" and tags.get("Name", "").startswith("e2e-pro29s-"):
+                content_type = "application/x-amz-json-1.1"
+                if target == "BaldrApiService.CreateHsm":
+                    hsm = {
+                        "HsmId": "hsm-" + uuid4().hex[:11],
+                        "ClusterId": cluster.cluster_id,
+                        "AvailabilityZone": params["AvailabilityZone"],
+                        "SubnetId": cluster.subnet_mapping[fixture_region],
+                        "HsmType": cluster.hsm_type,
+                        "State": "ACTIVE",
+                    }
+                    cluster.hsms.append(hsm)
+                    return Response(json.dumps({"Hsm": hsm}), content_type=content_type)(environ, start_response)
+                hsm_id = params.get("HsmId")
+                for i, hsm in enumerate(cluster.hsms):
+                    if hsm["HsmId"] == hsm_id:
+                        del cluster.hsms[i]
+                        return Response(json.dumps({"HsmId": hsm_id}), content_type=content_type)(environ, start_response)
+                return Response(json.dumps({"__type": "ResourceNotFoundException", "message": "Unknown HSM"}),
+                                status=400, content_type=content_type)(environ, start_response)
     # AWS Backup: moto has vaults but no recovery-point APIs. Answer only for
     # e2e-pro29p- vaults (backup-orphans); every other vault keeps moto's reply.
     if f"/{fixture_region}/backup/" in authorization:
@@ -1230,6 +1337,25 @@ def fixture_dispatch(self, environ, start_response):
                     prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
                         "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
                     }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        if (params["ServiceCode"] in ("CloudHSM", "AmazonES")
+                and pro29s_fixture()
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)
+                and (params["ServiceCode"] == "CloudHSM"
+                     or any(f["Field"] == "operation" and f["Value"] == "IngestionOCU" for f in filters))):
+            # Live us-east-1 list, checked 2026-11-30: CloudHSM $1.60 an HSM-hour, OpenSearch Ingestion $0.24 an OCU-hour
+            # and OpenSearch Ingestion $0.24/OCU-hour (local build-log rates).
+            offers = {
+                "CloudHSM": ({"regionCode": fixture_region, "usagetype": "USE1-CloudHSMv2Usage"}, "Hrs", "1.60"),
+                "AmazonES": ({"regionCode": fixture_region, "operation": "IngestionOCU",
+                              "usagetype": "USE1-IngestionOCU"}, "OCU-hours", "0.24"),
+            }
+            attrs, unit, usd = offers[params["ServiceCode"]]
+            prices = []
+            if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                    "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                }}}))
             return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
         if (pro29o_fixture() and params["ServiceCode"] == "AmazonES"
                 and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
@@ -2377,7 +2503,7 @@ known = {"cloudwatch:GetMetricData", "cloudwatch:ListMetrics", "cost-optimizatio
          "directconnect:DescribeConnections",
          "bedrock:ListProvisionedModelThroughputs",  # moto Bedrock has no Provisioned Throughput
          "kendra:ListIndices",  # moto has no Kendra backend
-         "cloudhsm:DescribeClusters",  # moto has no CloudHSM v2 backend (404)
+         "cloudhsm:DescribeClusters",  # the CloudHSM CBOR bridge only serves the fixture region
          "glue:ListSessions", "glue:GetSession", "glue:GetDevEndpoints",  # moto Glue has no interactive sessions / GetDevEndpoints path used here
          "neptune-graph:ListGraphs", "cassandra:ListKeyspaces",  # moto has neither backend
          # This Moto build has no App Runner or DocumentDB Elastic backend.
@@ -2646,4 +2772,5 @@ PY
   . scripts/e2e-pro29p.sh
   . scripts/e2e-pro29q.sh
   . scripts/e2e-pro29r.sh
+  . scripts/e2e-pro29s.sh
 fi
