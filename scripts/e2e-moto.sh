@@ -77,7 +77,7 @@ from moto.opensearch.models import opensearch_backends
 from moto.wafv2.models import wafv2_backends
 from moto.backup.models import backup_backends
 from moto.ce.responses import CostExplorerResponse
-from moto.eks.models import eks_backends
+from moto.eks.models import Cluster, eks_backends
 from moto.fsx.models import FileSystem, fsx_backends
 from moto.logs.models import LogGroup
 from moto.logs.responses import LogsResponse
@@ -272,6 +272,39 @@ efs_fixture_sizes = {  # GiB Standard storage moto never accrues; names from the
 def pro29f_fixture():
     # Any EC2 resource tagged e2e-fixture=pro29f (moto's tag store: id -> {key: value}).
     return any(t.get("e2e-fixture") == "pro29f" for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+def pro29y_fixture():
+    # EKS cluster tagged e2e-fixture=pro29y (kept after node terminate so GetMetricData stays answered).
+    return any(name.startswith("e2e-pro29y-") and c.tags.get("e2e-fixture") == "pro29y"
+               for name, c in eks_backends[fixture_account][fixture_region].clusters.items())
+
+def pro29y_running_karpenter(cluster):
+    ec2 = ec2_backends[fixture_account][fixture_region]
+    out = []
+    for iid, tags in ec2.tags.items():
+        if tags.get("e2e-fixture") != "pro29y":
+            continue
+        if not any(k.startswith("karpenter.sh/") for k in tags):
+            continue
+        owned = tags.get(f"kubernetes.io/cluster/{cluster}") == "owned"
+        named = tags.get("eks:eks-cluster-name") == cluster or tags.get("eks:cluster-name") == cluster
+        if not (owned or named):
+            continue
+        try:
+            inst = ec2.get_instance(iid)
+        except Exception:
+            continue
+        if getattr(inst, "state_code", None) == 16:
+            out.append(iid)
+    return out
+
+init_eks_cluster = Cluster.__init__
+def init_pro29y_eks_cluster(self, *args, **kwargs):
+    init_eks_cluster(self, *args, **kwargs)
+    if self.name.startswith("e2e-pro29y-") and self.tags.get("e2e-fixture") == "pro29y":
+        # Age >= usage-days 14 (eks_requests.go:40).
+        self.created_at = moto_utcnow() - timedelta(days=40)
+Cluster.__init__ = init_pro29y_eks_cluster
 
 def pro29h_fixture():
     ec = elasticache_backends[fixture_account][fixture_region]
@@ -1525,6 +1558,10 @@ def fixture_dispatch(self, environ, start_response):
             # rereads every stored point per period; synthesize zeros for the
             # billing fixture WorkspaceId only and leave other queries to moto.
             bill_ids = pro29r_billing_ws_ids() if pro29r_fixture() else set()
+            # pro 11-29y: eks-overrequested reads Container Insights Average
+            # Period 300 over 14d (≥90% of ~4032 slots). Synthesize for
+            # e2e-pro29y- clusters only; overrequested while ≥2 Karpenter
+            # nodes run, reserved < 60% after one is terminated.
             synth_rows, moto_queries = [], []
             start_g = naive_utc(params["StartTime"])
             end_g = naive_utc(params["EndTime"])
@@ -1535,6 +1572,7 @@ def fixture_dispatch(self, environ, start_response):
                 metric = ms.get("Metric") or {}
                 dims = {d.get("Name"): d.get("Value") for d in (metric.get("Dimensions") or [])}
                 wid = dims.get("WorkspaceId", "")
+                cluster = dims.get("ClusterName", "")
                 if (bill_ids and metric.get("Namespace") == "AWS/WorkSpaces"
                         and metric.get("MetricName") == "UserConnected"
                         and int(ms.get("Period") or 0) == 300
@@ -1551,6 +1589,43 @@ def fixture_dispatch(self, environ, start_response):
                         "id": q.get("Id"), "label": "UserConnected",
                         "values": values, "timestamps": stamps, "status_code": "Complete",
                     })
+                elif (pro29y_fixture() and metric.get("Namespace") == "ContainerInsights"
+                        and str(cluster).startswith("e2e-pro29y-")
+                        and int(ms.get("Period") or 0) == 300
+                        and str(ms.get("Stat", "")) == "Average"):
+                    running = pro29y_running_karpenter(cluster)
+                    over = len(running) >= 2
+                    name = metric.get("MetricName") or ""
+                    # Overrequested: reserved 80/60, use 20/25 (TestEKSOverRequested).
+                    # Fixed (1 node): reserved 40 (< EKSFullRequests 60).
+                    vals = {
+                        "node_cpu_reserved_capacity": 80.0 if over else 40.0,
+                        "node_cpu_utilization": 20.0 if over else 30.0,
+                        "node_cpu_limit": 4000.0,
+                        "node_memory_reserved_capacity": 60.0 if over else 40.0,
+                        "node_memory_utilization": 25.0 if over else 30.0,
+                        "node_memory_limit": 16e9,
+                        "cluster_node_count": float(len(running)),
+                        "pod_cpu_request": 0.0,
+                        "pod_cpu_usage_total": 0.0,
+                    }
+                    value = vals.get(name)
+                    if value is None:
+                        moto_queries.append(q)
+                    else:
+                        stamps, values = [], []
+                        minute = start_g.minute - (start_g.minute % 5)
+                        t = start_g.replace(minute=minute, second=0, microsecond=0)
+                        if t < start_g:
+                            t = t + timedelta(minutes=5)
+                        while t < end_g:
+                            stamps.append(t)
+                            values.append(value)
+                            t = t + timedelta(minutes=5)
+                        synth_rows.append({
+                            "id": q.get("Id"), "label": name,
+                            "values": values, "timestamps": stamps, "status_code": "Complete",
+                        })
                 else:
                     moto_queries.append(q)
             rows = []
@@ -2548,7 +2623,9 @@ def fixture_dispatch(self, environ, start_response):
                         continue
                     if action == "DescribeInstances" and item.find(q("instanceId")) is not None:
                         # pro29q: backdate age gates too (EBS perf needs >=14d).
-                        if fixture_tag(item, "pro29f") or fixture_tag(item, "pro29p") or fixture_tag(item, "pro29q"):
+                        # pro29y: UsageOperation required for EC2Hour pricing of EKS nodes.
+                        if (fixture_tag(item, "pro29f") or fixture_tag(item, "pro29p")
+                                or fixture_tag(item, "pro29q") or fixture_tag(item, "pro29y")):
                             set_child(item, "launchTime", stamp)
                             # Moto sends no billing code; a Linux On-Demand instance has these.
                             set_child(item, "usageOperation", "RunInstances")
@@ -3676,4 +3753,5 @@ PY
   . scripts/e2e-pro29x.sh
   . scripts/e2e-pro29t.sh
   . scripts/e2e-pro29w.sh
+  . scripts/e2e-pro29y.sh
 fi
