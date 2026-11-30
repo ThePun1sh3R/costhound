@@ -318,6 +318,18 @@ def pro29i_fixture():
         return True
     return "e2e-pro29i-cluster" in rds.clusters
 
+pro30b_seen = False
+
+def pro30b_fixture():
+    # Sticky once any pro30b RDS name exists so Price List / RI shims keep
+    # answering after a stop (fixed scan must not skip GetProducts).
+    global pro30b_seen
+    rds = rds_backends[fixture_account][fixture_region]
+    if (any(iid.startswith("e2e-pro30b-") for iid in rds.databases)
+            or any(cid.startswith("e2e-pro30b-") for cid in rds.clusters)):
+        pro30b_seen = True
+    return pro30b_seen
+
 def pro29j_fixture():
     lam = lambda_backends[fixture_account][fixture_region]
     return any(name.startswith("e2e-pro29j-") for name in lam._lambdas._functions)
@@ -2113,8 +2125,9 @@ def fixture_dispatch(self, environ, start_response):
         aurora = rds.clusters.get("e2e-pro29d-aurora")
         pro29i = pro29i_fixture()
         pro29n = pro29n_fixture()
+        pro30b = pro30b_fixture()
         empty_reservations = fixture_reservation_lists(authorization)
-        if resize is not None or aurora is not None or pro29i or pro29n or empty_reservations:
+        if resize is not None or aurora is not None or pro29i or pro29n or pro30b or empty_reservations:
             body = request.get_data()
             action = parse_qs(body.decode()).get("Action", [""])[0]
             # Leave Moto's own Query parser the original request body.
@@ -2135,13 +2148,18 @@ def fixture_dispatch(self, environ, start_response):
                     if iid.startswith("e2e-pro29n-"):
                         # Same shared DbiResourceId trap as pro29i / e2e-gone.
                         db.dbi_resource_id = "db-" + iid.upper()
+            if action == "DescribeDBInstances" and pro30b:
+                for iid, db in rds.databases.items():
+                    if iid.startswith("e2e-pro30b-"):
+                        # Same shared DbiResourceId trap as pro29i / 29d.
+                        db.dbi_resource_id = "db-" + iid.upper()
             if action == "DescribeDBClusters" and aurora is not None:
                 # The cluster must predate the full UTC day of planted data.
                 aurora.cluster_create_time = aurora.created - timedelta(days=7)
             idle_cl = rds.clusters.get("e2e-pro29i-cluster")
             if action == "DescribeDBClusters" and idle_cl is not None:
                 idle_cl.cluster_create_time = idle_cl.created - timedelta(days=7)
-            if action == "DescribeReservedDBInstances" and (resize is not None or pro29i or empty_reservations):
+            if action == "DescribeReservedDBInstances" and (resize is not None or pro29i or pro30b or empty_reservations):
                 # Moto lacks this operation. The fixtures have no RI.
                 body = (
                     '<DescribeReservedDBInstancesResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/">'
@@ -2333,8 +2351,8 @@ def fixture_dispatch(self, environ, start_response):
                       if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters)]
             return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
         # Regional On-Demand rows from the AmazonRDS us-east-1 catalog
-        # published 2026-11-27. Enable them once the pro29d fixtures exist.
-        if ((pro29d or pro29i or pro29n_fixture()) and params["ServiceCode"] == "AmazonRDS"
+        # published 2026-11-27. Enable them once the pro29d / pro30b fixtures exist.
+        if ((pro29d or pro29i or pro29n_fixture() or pro30b_fixture()) and params["ServiceCode"] == "AmazonRDS"
                 and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
             offers = []
             for engine, deployment, cls, usage, vcpu, memory, usd in (
@@ -2342,9 +2360,12 @@ def fixture_dispatch(self, environ, start_response):
                 ("PostgreSQL", "Single-AZ", "db.r6g.xlarge", "InstanceUsage:db.r6g.xl", "4", "32 GiB", "0.450"),
                 ("PostgreSQL", "Single-AZ", "db.t4g.medium", "InstanceUsage:db.t4g.medium", "2", "4 GiB", "0.065"),
                 ("PostgreSQL", "Multi-AZ", "db.t4g.medium", "Multi-AZUsage:db.t4g.medium", "2", "4 GiB", "0.129"),
+                ("Aurora PostgreSQL", "Single-AZ", "db.r6g.large", "InstanceUsage:db.r6g.large", "2", "16 GiB", "0.260"),
                 ("Aurora PostgreSQL", "Single-AZ", "db.r6g.xlarge", "InstanceUsage:db.r6g.xl", "4", "32 GiB", "0.519"),
                 ("Aurora PostgreSQL", "Single-AZ", "db.r6g.xlarge", "InstanceUsageIOOptimized:db.r6g.xl", "4", "32 GiB", "0.675"),
             ):
+                # Aurora db.r6g.large 0.260: TO VERIFY vs live us-east-1 Price List
+                # (BUILD-LOG / chats record Aurora PostgreSQL Standard $0.26).
                 attrs = {"regionCode": fixture_region, "productFamily": "Database Instance",
                          "databaseEngine": engine, "licenseModel": "No license required", "deploymentOption": deployment,
                          "instanceType": cls, "usagetype": usage, "vcpu": vcpu, "memory": memory, "currentGeneration": "Yes"}
@@ -4138,4 +4159,5 @@ PY
   . scripts/e2e-pro29y.sh
   . scripts/e2e-pro29z.sh
   . scripts/e2e-pro30a.sh
+  . scripts/e2e-pro30b.sh
 fi
