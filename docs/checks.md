@@ -52,6 +52,7 @@
 | aws | `compute-optimizer` | pro | AWS Compute Optimizer rightsizing (when the hub is off) | live list price | no |
 | aws | `cost-hub` | pro | AWS Cost Optimization Hub: rightsize, idle, Graviton | live list price | no |
 | aws | `custom-metrics` | pro | CloudWatch custom metrics: where the monitoring bill comes from | cost-only | no |
+| aws | `data-transfer-spend` | pro | Data-transfer charges by kind and region, from your bill | cost-only | no |
 | aws | `dynamodb-autoscaling-floor` | pro | DynamoDB auto scaling with a minimum far above use | live list price | no |
 | aws | `dynamodb-ondemand-steady` | pro | On-demand DynamoDB tables whose steady traffic costs less on provisioned capacity | live list price | no |
 | aws | `dynamodb-stale-ondemand` | pro | On-demand DynamoDB tables unused for 90 days | live list price | no |

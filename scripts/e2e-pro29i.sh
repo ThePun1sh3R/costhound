@@ -42,7 +42,7 @@
   python3 - "$dir" "$idle" "$ext" "$rep_src" "$rep" "$cluster_w" <<'PY'
 # Metric windows (see internal/inventory/tail.go, usage.go statMetrics, dbcluster_pro.go):
 # idle-rds / idle-rds-replica tail: [now-max(days,1)*24h, now), Period 86400, default Sum.
-# idle-db-cluster: [UTC midnight-days, now), CPU Average; DatabaseConnections Maximum;
+# idle-db-cluster: [UTC midnight-days, now) (dbcluster_pro.go readMetricWindow), CPU Average; DatabaseConnections Maximum;
 # IamDbAuthConnectionRequests Sum (aurora-postgresql).
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -81,8 +81,11 @@ points.extend(tail_idle(rep))
 points.append(point("CPUUtilization", 5.0, idle_in, rep_src))
 points.append(point("DatabaseConnections", 4.0, idle_in, rep_src))
 
+# Today's point sits at 00:00 UTC (as in 29d): at noon it lay in the future
+# for a scan before 12:00 UTC, so today's slot had no data and the cluster
+# went unjudged.
 for day in (midnight - timedelta(days=1), midnight):
-    at = day + timedelta(hours=12)
+    at = day + timedelta(hours=12) if day < midnight else day
     for m, v in (("CPUUtilization", 5.0), ("DatabaseConnections", 0.0), ("IamDbAuthConnectionRequests", 0.0)):
         points.append(point(m, v, at, cluster_w))
 

@@ -6,6 +6,7 @@
       "Effect": "Allow",
       "Action": [
         "comprehend:ListEndpoints",
+        "ce:GetCostAndUsage",
         "ce:GetReservationUtilization",
         "ce:GetSavingsPlansUtilizationDetails",
         "application-autoscaling:DescribeScalingPolicies",

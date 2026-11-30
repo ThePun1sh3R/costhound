@@ -16,10 +16,10 @@
 
 | | Checks | Plans |
 |---|---|---|
-| **AWS** | 43 free, 102 more on Pro, 3 more on Team | Free, Pro, Team |
+| **AWS** | 43 free, 103 more on Pro, 3 more on Team | Free, Pro, Team |
 | **Azure** (preview) | 107 | Pro, Team |
 | **Google Cloud** (preview) | 82 | Pro, Team |
-| **Total** | 337 | |
+| **Total** | 338 | |
 
 </div>
 
@@ -162,7 +162,7 @@ You need **Viewer** (`roles/viewer`) and **Recommender Viewer** (`roles/recommen
 | | Free | Pro | Team |
 |---|---|---|---|
 | **For** | anyone | one person: up to 3 slots (AWS accounts, Azure subscriptions or GCP projects) | a company: every account |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 102 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
+| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
 | **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | ✓ verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | ✓ summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
@@ -250,7 +250,7 @@ One screen of the latest saved scan of every AWS account, Azure subscription set
 ### Pro
 
 <details>
-<summary><b>Show the 102 Pro checks</b></summary>
+<summary><b>Show the 103 Pro checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -261,6 +261,7 @@ One screen of the latest saved scan of every AWS account, Azure subscription set
 | Transit Gateways that only join two VPCs | A Transit Gateway that connects just two VPCs pays an hourly fee for each attachment and a fee per GB. A VPC peering connection between the two has no hourly fee and is free within a zone |
 | Interface endpoints in zones nothing in the VPC runs in | An interface endpoint bills every hour for each zone it has a network interface in. Zones where nothing in the VPC runs can go, keeping at least two for availability |
 | Non-production NAT gateways cheaper to share with another zone | A zone's own NAT gateway bills hours and an IPv4 address every month. When a dev or test one moves so little that cross-zone transfer costs less, its subnets can use the VPC's busiest NAT |
+| Data-transfer charges by kind and region, from your bill | Where the data-transfer dollars of the last 30 days went, from Cost Explorer: inter-AZ, NAT gateway processing, internet and CloudFront egress, other regions, Transit Gateway and interface endpoint processing, per region from $25. Each names its top services, the busiest NAT gateways where CloudWatch already measured them, how much the findings above already price of it, and the steps for the rest. Billed cost to review, not added to the waste total (one Cost Explorer request, about $0.01; skipped with `-no-cost-explorer`) |
 | Load balancers with targets but no traffic | ALB/NLB with targets and no requests, redirects, connections or bytes in 14 days |
 | Interface and Gateway Load Balancer endpoints with no traffic | Endpoints that processed nothing: interface endpoints are billed $7.30/mo per AZ, Gateway Load Balancer endpoints $7.30/mo each (their fix lists the routes that target them, as comments) |
 | Log groups that ingest the most | Standard-class log groups that ingest 10 GB or more a month, and what the Essentials class (formerly Infrequent Access) saves on ingestion, or S3 for VPC flow logs |
@@ -580,7 +581,7 @@ costhound needs read-only access. Use the minimal policy in [`iam-policy.json`](
 aws iam create-policy --policy-name costhound-readonly --policy-document file://iam-policy.json
 ```
 
-For the Pro checks covering underused Savings Plans and Reserved Instances (Cost Explorer), non-production Spot candidates, Comprehend endpoints, EMR previous-generation instances, EMR Serverless, Neptune Analytics, Keyspaces, RDS Proxies, DAX, Redshift snapshots and WAFv2 web ACLs, attach [`iam-policy-pro-services.json`](iam-policy-pro-services.json) alongside the base policy. AWS limits each managed policy to 6,144 characters. Keyspaces listings use `cassandra:Select` scoped to AWS system keyspaces. Spot pricing uses `ec2:DescribeSpotPriceHistory`, and EKS node group capacity and tags use `eks:DescribeNodegroup`.
+For the Pro checks covering underused Savings Plans and Reserved Instances and data-transfer charges (Cost Explorer), non-production Spot candidates, Comprehend endpoints, EMR previous-generation instances, EMR Serverless, Neptune Analytics, Keyspaces, RDS Proxies, DAX, Redshift snapshots and WAFv2 web ACLs, attach [`iam-policy-pro-services.json`](iam-policy-pro-services.json) alongside the base policy. AWS limits each managed policy to 6,144 characters. Keyspaces listings use `cassandra:Select` scoped to AWS system keyspaces. Spot pricing uses `ec2:DescribeSpotPriceHistory`, and EKS node group capacity and tags use `eks:DescribeNodegroup`.
 
 ```sh
 aws iam create-policy --policy-name costhound-pro-services --policy-document file://iam-policy-pro-services.json

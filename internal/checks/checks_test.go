@@ -605,6 +605,10 @@ func coverageFixture() *inventory.Region {
 				Utilization: inventory.ReservationUtilization{UtilizationPercent: "50", RICostForUnusedHours: "100"},
 			}},
 		}
+		r.Usage.DataTransfer = &inventory.DataTransferSpend{
+			WindowStart: "2026-10-28", WindowEnd: "2026-11-27", TotalUSD: 2000,
+			Rows: []inventory.DataTransferRow{{Kind: "inter-az", Region: r.Name, UsageType: "EU-DataTransfer-Regional-Bytes", Service: "EC2 - Other", USD: 100, GB: 10000}},
+		}
 	}
 	return r
 }

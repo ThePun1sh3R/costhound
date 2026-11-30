@@ -198,6 +198,7 @@ type ProPreview struct {
 func New(version, account string, at time.Time, regions []string, findings []checks.Finding, skipped []inventory.Skip, minUSD float64) *Report {
 	findings = adjustSpotOverlap(findings, minUSD)
 	findings = adjustOffHoursOverlap(findings, minUSD)
+	findings = adjustDataTransferCovered(findings, regions, minUSD)
 	var kept []checks.Finding
 	var total float64
 	var hidden *Hidden

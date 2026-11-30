@@ -27,6 +27,7 @@ var pricingMode = map[string]string{
 	"dynamodb-no-autoscaling": PriceCostOnly, // shows provisioned cost, not a saving
 	"backup-orphans":          PriceCostOnly, // shows backup cost, not in the waste total
 	"custom-metrics":          PriceCostOnly, // tiered monitoring cost, not a saving
+	"data-transfer-spend":     PriceCostOnly, // billed transfer cost from Cost Explorer, not a saving
 	"commitment-underused":    "Cost Explorer (your bill)",
 }
 

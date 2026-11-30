@@ -33,17 +33,18 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 from botocore.parsers import RpcV2CBORParser
 from botocore.serialize import RpcV2CBORSerializer
 from botocore.session import get_session
 from moto.acmpca.models import CertificateAuthority, acmpca_backends
 from moto.cloudwatch.models import cloudwatch_backends
+from moto.dynamodb.models import dynamodb_backends
 from moto.dms.models import FakeReplicationInstance
 from moto.efs.models import efs_backends
 from moto.awslambda.models import lambda_backends
-from moto.ecs.models import Service
+from moto.ecs.models import ContainerInstance, EC2ContainerServiceBackend, Service
 from moto.ec2.models.nat_gateways import NatGateway
 from moto.core.responses import ActionResult
 from moto.ec2.models import ec2_backends
@@ -53,12 +54,28 @@ from moto.ec2.responses.reserved_instances import ReservedInstances
 from moto.ec2.responses.spot_instances import SpotInstances
 from moto.emrserverless.models import Application, EMRServerlessBackend
 from moto.moto_server.werkzeug_app import DomainDispatcherApplication
-from moto.rds.models import rds_backends
+from moto.rds.models import DBProxy, rds_backends
+from moto.route53resolver.models import ResolverEndpoint
 from moto.server import main
 from moto.sagemaker.models import FakeSagemakerNotebookInstance
 from moto.synthetics.models import Canary
 from moto.timestreaminfluxdb.models import InstanceStatus, TimestreamInfluxDBBackend
+from moto.transfer.models import transfer_backends
 from moto.transfer.types import Server, ServerState
+from moto.mq.models import Broker, mq_backends
+from moto.kafka.models import KafkaBackend, kafka_backends
+from moto.dax.models import dax_backends
+from moto.redshift.models import Cluster as RedshiftCluster, Snapshot, redshift_backends
+from moto.memorydb.models import MemoryDBCluster, memorydb_backends
+from moto.emr.models import emr_backends
+from moto.opensearch.models import opensearch_backends
+from moto.wafv2.models import wafv2_backends
+from moto.backup.models import backup_backends
+from moto.fsx.models import FileSystem, fsx_backends
+from moto.workspaces.models import WorkSpacesBackend, workspaces_backends
+from moto.glue.models import FakeSession, glue_backends
+from moto.comprehend.models import Endpoint, comprehend_backends
+from moto.core.utils import utcnow as moto_utcnow
 from werkzeug.wrappers import Request, Response
 
 init_server = Server.__post_init__
@@ -124,7 +141,40 @@ def init_fixture_ecs_service(self, *args, **kwargs):
         self.created_at = datetime.now(timezone.utc) - timedelta(days=40)
         self.running_count = 2
         self.pending_count = 0
+    # pro 11-29l: running==desired and PRIMARY deployment older than -usage-days 0 (1 day).
+    if str(self.name).startswith("e2e-pro29l-"):
+        old = datetime.now(timezone.utc) - timedelta(days=40)
+        self.created_at = old
+        self.running_count = self.desired_count
+        self.pending_count = 0
+        for d in self.deployments:
+            d["createdAt"] = old
+            d["updatedAt"] = old
+            d["runningCount"] = self.desired_count
+            d["pendingCount"] = 0
+            d["desiredCount"] = self.desired_count
+            d["rolloutState"] = "COMPLETED"
 Service.__init__ = init_fixture_ecs_service
+
+# pro 11-29l: moto's default registered MEMORY (7482) is below an m5.xlarge.
+init_ecs_ci = ContainerInstance.__init__
+def init_fixture_ecs_ci(self, ec2_instance_id, account_id, region_name, cluster_name, backend):
+    init_ecs_ci(self, ec2_instance_id, account_id, region_name, cluster_name, backend)
+    tags = ec2_backends[account_id][region_name].tags.get(ec2_instance_id, {})
+    if tags.get("e2e-fixture") == "pro29l":
+        for res in self.registered_resources + self.remaining_resources:
+            if res.get("name") == "MEMORY":
+                res["integerValue"] = 16384
+ContainerInstance.__init__ = init_fixture_ecs_ci
+
+# pro 11-29l: moto 500s on DescribeCapacityProviders without names (real AWS lists
+# every provider, FARGATE and FARGATE_SPOT included); list the region's own ones.
+describe_cp = EC2ContainerServiceBackend.describe_capacity_providers
+def describe_fixture_cp(self, names):
+    if not names and self.region_name == fixture_region and pro29l_fixture():
+        return list(self.capacity_providers.values()), []
+    return describe_cp(self, names)
+EC2ContainerServiceBackend.describe_capacity_providers = describe_fixture_cp
 
 init_emr_app = Application.__init__
 def init_fixture_emr_app(self, *args, **kwargs):
@@ -152,6 +202,43 @@ cw_model = get_session().get_service_model("cloudwatch")
 cw_parser = RpcV2CBORParser()
 cw_serializer = RpcV2CBORSerializer()
 cw_path = "/service/GraniteServiceVersion20100801/operation/"
+
+# Speed shim (same results): moto's get_metric_data checks every stored data
+# point of every metric for each period of each query, so with the whole
+# suite's planted metrics a 5-minute query over 14 days took minutes and part
+# pro 11-29r's scans hit the 10-minute scan timeout. Run each MetricStat query
+# on its own, against only the points with that metric name (moto matches on
+# the name either way: on namespace and name, or on dimensions and name).
+import threading
+from moto.cloudwatch.models import CloudWatchBackend
+cw_query_name = threading.local()
+cw_all_metrics = CloudWatchBackend.get_all_metrics
+cw_get_metric_data = CloudWatchBackend.get_metric_data
+
+def cw_all_metrics_for_query(self):
+    data = cw_all_metrics(self)
+    name = getattr(cw_query_name, "name", None)
+    return data if name is None else [md for md in data if md.name == name]
+
+def cw_get_metric_data_per_query(self, queries, start_time, end_time, scan_by="TimestampAscending"):
+    if not queries or any("MetricStat" not in q for q in queries):
+        return cw_get_metric_data(self, queries, start_time, end_time, scan_by)
+    rows = []
+    for q in queries:
+        cw_query_name.name = q["MetricStat"]["Metric"]["MetricName"]
+        try:
+            rows.extend(cw_get_metric_data(self, [q], start_time, end_time, scan_by))
+        finally:
+            cw_query_name.name = None
+    return rows
+
+CloudWatchBackend.get_all_metrics = cw_all_metrics_for_query
+CloudWatchBackend.get_metric_data = cw_get_metric_data_per_query
+mdb_model = get_session().get_service_model("memorydb")
+mdb_path = "/service/AmazonMemoryDB/operation/"
+pro29o_emr_auto_term = {}  # cluster id -> AutoTerminationPolicy dict or None marker
+comprehend_model = get_session().get_service_model("comprehend")
+comprehend_cbor_path = "/service/Comprehend_20171127/operation/"
 
 # CBOR timestamps arrive timezone-aware; moto keeps naive UTC and can't
 # compare the two.
@@ -188,6 +275,185 @@ def pro29i_fixture():
 def pro29j_fixture():
     lam = lambda_backends[fixture_account][fixture_region]
     return any(name.startswith("e2e-pro29j-") for name in lam._lambdas._functions)
+
+def pro29k_fixture():
+    # Any EC2 resource tagged e2e-fixture=pro29k (moto's tag store: id -> {key: value}).
+    return any(t.get("e2e-fixture") == "pro29k" for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+def pro29l_fixture():
+    # Any EC2 resource tagged e2e-fixture=pro29l (moto's tag store: id -> {key: value}).
+    return any(t.get("e2e-fixture") == "pro29l" for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+def pro29m_fixture():
+    # MQ / MSK / DAX / Redshift snapshot named e2e-pro29m-, or EC2 tagged pro29m.
+    if any(b.name.startswith("e2e-pro29m-") for b in mq_backends[fixture_account][fixture_region].brokers.values()):
+        return True
+    if any(c.cluster_name.startswith("e2e-pro29m-") for c in kafka_backends[fixture_account][fixture_region].clusters.values()):
+        return True
+    if any(n.startswith("e2e-pro29m-") for n in dax_backends[fixture_account][fixture_region].clusters):
+        return True
+    if any(s.startswith("e2e-pro29m-") for s in redshift_backends[fixture_account][fixture_region].snapshots):
+        return True
+    return any(t.get("e2e-fixture") == "pro29m" for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+def pro29n_fixture():
+    # EC2 tagged pro29n, RDS proxy / WAF / Transfer named or tagged e2e-pro29n-.
+    if any(t.get("e2e-fixture") == "pro29n" for t in ec2_backends[fixture_account][fixture_region].tags.values()):
+        return True
+    if any(n.startswith("e2e-pro29n-") for n in rds_backends[fixture_account][fixture_region].db_proxies):
+        return True
+    if any(n.startswith("e2e-pro29n-") for n in rds_backends[fixture_account][fixture_region].databases):
+        return True
+    waf = wafv2_backends[fixture_account][fixture_region]
+    if any(str(w.name).startswith("e2e-pro29n-") for w in waf.wacls.values()):
+        return True
+    for s in transfer_backends[fixture_account][fixture_region].servers.values():
+        if any(t.get("Key") == "e2e-fixture" and t.get("Value") == "pro29n" for t in (s.tags or [])):
+            return True
+    return False
+
+def pro29o_fixture():
+    # MemoryDB / OpenSearch / Redshift / EMR / EC2 tagged or named e2e-pro29o-.
+    if any(n.startswith("e2e-pro29o-") for n in memorydb_backends[fixture_account][fixture_region].clusters):
+        return True
+    if any(n.startswith("e2e-pro29o-") for n in opensearch_backends[fixture_account][fixture_region].domains):
+        return True
+    if any(n.startswith("e2e-pro29o-") for n in redshift_backends[fixture_account][fixture_region].clusters):
+        return True
+    if any(str(getattr(c, "name", "")).startswith("e2e-pro29o-")
+            for c in emr_backends[fixture_account][fixture_region].clusters.values()):
+        return True
+    return any(t.get("e2e-fixture") == "pro29o" for t in ec2_backends[fixture_account][fixture_region].tags.values())
+def pro29p_fixture():
+    # EC2 / FSx tagged pro29p, Backup vault or CloudWatch alarm named e2e-pro29p-.
+    if any(t.get("e2e-fixture") == "pro29p" for t in ec2_backends[fixture_account][fixture_region].tags.values()):
+        return True
+    if any(n.startswith("e2e-pro29p-") for n in backup_backends[fixture_account][fixture_region].vaults):
+        return True
+    if any(n.startswith("e2e-pro29p-") for n in cloudwatch_backends[fixture_account][fixture_region].alarms):
+        return True
+    for fs in fsx_backends[fixture_account][fixture_region].file_systems.values():
+        tags = fs.backend.list_tags_for_resource(fs.resource_arn) or []
+        if any(t.get("Key") == "e2e-fixture" and t.get("Value") == "pro29p" for t in tags):
+            return True
+        if any(t.get("Key") == "Name" and str(t.get("Value", "")).startswith("e2e-pro29p-") for t in tags):
+            return True
+    return False
+
+def pro29r_ws_tags(ws):
+    return {t.get("Key"): t.get("Value") for t in (ws.tags or [])}
+
+def pro29r_fixture():
+    # WorkSpaces / Glue sessions / Comprehend endpoints tagged or named e2e-pro29r-.
+    ws_be = workspaces_backends[fixture_account][fixture_region]
+    if any(pro29r_ws_tags(ws).get("e2e-fixture") == "pro29r" for ws in ws_be.workspaces.values()):
+        return True
+    if any(str(sid).startswith("e2e-pro29r-") for sid in glue_backends[fixture_account][fixture_region].sessions):
+        return True
+    if any(str(ep.name).startswith("e2e-pro29r-") for ep in comprehend_backends[fixture_account][fixture_region].endpoints.values()):
+        return True
+    return any(t.get("e2e-fixture") == "pro29r" for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+def pro29r_billing_ws_ids():
+    out = set()
+    for ws in workspaces_backends[fixture_account][fixture_region].workspaces.values():
+        tags = pro29r_ws_tags(ws)
+        if tags.get("e2e-fixture") == "pro29r" and tags.get("e2e-role") == "billing":
+            out.add(ws.workspace_id)
+    return out
+
+# pro 11-29r: moto FakeSession.as_dict omits IdleTimeout / workers (MaxCapacity
+# is hardcoded 123); stop_session leaves STOPPING (unjudged → ledger park).
+init_glue_session = FakeSession.__init__
+def init_pro29r_glue_session(self, session_id, *args, **kwargs):
+    init_glue_session(self, session_id, *args, **kwargs)
+    if str(session_id).startswith("e2e-pro29r-"):
+        self.creation_time = moto_utcnow() - timedelta(hours=2)
+        self.last_updated = self.creation_time
+FakeSession.__init__ = init_pro29r_glue_session
+
+glue_session_as_dict = FakeSession.as_dict
+def pro29r_glue_session_as_dict(self):
+    d = glue_session_as_dict(self)
+    if str(self.session_id).startswith("e2e-pro29r-"):
+        d["IdleTimeout"] = self.idle_timeout
+        d["NumberOfWorkers"] = self.number_of_workers
+        d["WorkerType"] = self.worker_type
+        d["GlueVersion"] = self.glue_version
+        # Drop the hardcoded MaxCapacity=123 so GlueDPUs uses workers × G.1X.
+        d.pop("MaxCapacity", None)
+        if self.max_capacity:
+            d["MaxCapacity"] = self.max_capacity
+    return d
+FakeSession.as_dict = pro29r_glue_session_as_dict
+
+glue_stop_session = FakeSession.stop_session
+def pro29r_glue_stop_session(self):
+    glue_stop_session(self)
+    if str(self.session_id).startswith("e2e-pro29r-"):
+        self.state = "STOPPED"
+FakeSession.stop_session = pro29r_glue_stop_session
+
+# pro 11-29r: moto Comprehend Endpoint.to_dict omits CurrentInferenceUnits and ages.
+comprehend_endpoint_to_dict = Endpoint.to_dict
+def pro29r_comprehend_endpoint_to_dict(self):
+    d = comprehend_endpoint_to_dict(self)
+    if str(self.name).startswith("e2e-pro29r-"):
+        old = (datetime.now(timezone.utc) - timedelta(days=40)).timestamp()
+        d["CurrentInferenceUnits"] = int(self.desired_inference_units or 1)
+        d["CreationTime"] = old
+        d["LastModifiedTime"] = old
+    return d
+Endpoint.to_dict = pro29r_comprehend_endpoint_to_dict
+
+# pro 11-29r: ensure OperatingSystemName survives on fixture WorkSpaces.
+create_workspaces_orig = WorkSpacesBackend.create_workspaces
+def create_pro29r_workspaces(self, workspaces):
+    failed, pending = create_workspaces_orig(self, workspaces)
+    for p in pending:
+        wid = p.get("WorkspaceId")
+        ws = self.workspaces.get(wid)
+        if ws is None or pro29r_ws_tags(ws).get("e2e-fixture") != "pro29r":
+            continue
+        props = dict(ws.workspace_properties or {})
+        if not props.get("OperatingSystemName"):
+            props["OperatingSystemName"] = "WINDOWS_10"
+        ws.workspace_properties = props
+    return failed, pending
+WorkSpacesBackend.create_workspaces = create_pro29r_workspaces
+
+# Moto Backup has vaults but no recovery points. Seed / delete only for e2e-pro29p- vaults.
+pro29p_rps = {}
+
+def ensure_pro29p_rps(vault_name):
+    if not vault_name.startswith("e2e-pro29p-") or vault_name in pro29p_rps:
+        return
+    created = (datetime.now(timezone.utc) - timedelta(days=60)).timestamp()
+    pro29p_rps[vault_name] = [{
+        "RecoveryPointArn": f"arn:aws:backup:{fixture_region}:{fixture_account}:recovery-point:e2e-pro29p-rp-orphan",
+        "BackupVaultName": vault_name,
+        "ResourceArn": f"arn:aws:ec2:{fixture_region}:{fixture_account}:volume/vol-e2e29pgone0001",
+        "ResourceType": "EBS",
+        "Status": "COMPLETED",
+        "BackupSizeInBytes": 10 * (1 << 30),
+        "CreationDate": created,
+        "CompletionDate": created,
+        "IsEncrypted": False,
+    }]
+    vault = backup_backends[fixture_account][fixture_region].vaults.get(vault_name)
+    if vault is not None:
+        vault.num_of_recovery_points = len(pro29p_rps[vault_name])
+
+# Moto FSx DescribeFileSystems omits Lifecycle and CreationTime; idle-fsx needs both.
+fsx_to_dict = FileSystem.to_dict
+def fsx_fixture_to_dict(self):
+    d = fsx_to_dict(self)
+    tags = {t.get("Key"): t.get("Value") for t in (d.get("Tags") or [])}
+    if tags.get("e2e-fixture") == "pro29p" or str(tags.get("Name", "")).startswith("e2e-pro29p-"):
+        d["Lifecycle"] = "AVAILABLE"
+        d["CreationTime"] = (datetime.now(timezone.utc) - timedelta(days=60)).timestamp()
+    return d
+FileSystem.to_dict = fsx_fixture_to_dict
 
 def pro29j_pc_arn(fn, q):
     return f"arn:aws:lambda:{fixture_region}:{fixture_account}:function:{fn}:{q}"
@@ -231,21 +497,147 @@ def pro29h_modify_clusters(backend, body):
 def fixture_dispatch(self, environ, start_response):
     request = Request(environ)
     authorization = request.headers.get("Authorization", "")
+    # AWS Backup: moto has vaults but no recovery-point APIs. Answer only for
+    # e2e-pro29p- vaults (backup-orphans); every other vault keeps moto's reply.
+    if f"/{fixture_region}/backup/" in authorization:
+        path = request.path
+        if request.method == "GET" and path.rstrip("/").endswith("/backup-vaults"):
+            status_chunks, body_holder = [], []
+
+            def capture_sr(status, headers, exc_info=None):
+                status_chunks.append(status)
+
+            app_iter = dispatch(self, environ, capture_sr)
+            if hasattr(app_iter, "__iter__"):
+                body_holder.append(b"".join(app_iter))
+            if status_chunks and body_holder:
+                doc = json.loads(body_holder[0].decode() or "{}")
+                for v in doc.get("BackupVaultList") or []:
+                    name = v.get("BackupVaultName") or ""
+                    if name.startswith("e2e-pro29p-"):
+                        ensure_pro29p_rps(name)
+                        v["NumberOfRecoveryPoints"] = len(pro29p_rps.get(name, []))
+                return Response(json.dumps(doc).encode(), status=status_chunks[0],
+                                content_type="application/x-amz-json-1.1")(environ, start_response)
+        if "/backup-vaults/" in path and "/recovery-points" in path:
+            parts = path.split("/backup-vaults/", 1)[1]
+            vault_name = unquote(parts.split("/", 1)[0])
+            if vault_name.startswith("e2e-pro29p-"):
+                ensure_pro29p_rps(vault_name)
+                if request.method == "GET" and parts.rstrip("/").endswith("recovery-points"):
+                    return Response(json.dumps({
+                        "RecoveryPoints": list(pro29p_rps.get(vault_name, [])),
+                    }).encode(), content_type="application/x-amz-json-1.1")(environ, start_response)
+                if request.method == "DELETE" and "/recovery-points/" in parts:
+                    rp_arn = unquote(parts.split("/recovery-points/", 1)[1].split("?", 1)[0])
+                    kept = [p for p in pro29p_rps.get(vault_name, []) if p.get("RecoveryPointArn") != rp_arn]
+                    pro29p_rps[vault_name] = kept
+                    vault = backup_backends[fixture_account][fixture_region].vaults.get(vault_name)
+                    if vault is not None:
+                        vault.num_of_recovery_points = len(kept)
+                    return Response(b"{}", content_type="application/x-amz-json-1.1")(environ, start_response)
+        if request.method == "GET" and "/recovery-points-by-resource" in path:
+            # list-recovery-points-by-resource (backup-orphans Fix); empty is fine.
+            return Response(json.dumps({"RecoveryPoints": []}).encode(),
+                            content_type="application/x-amz-json-1.1")(environ, start_response)
+    # MSK ListNodes: moto 5.2.5 has no /v1/clusters/{arn}/nodes route.
+    # Serve broker IDs only for e2e-pro29m- clusters in the fixture region.
+    if (request.method == "GET"
+            and "/v1/clusters/" in request.path and request.path.rstrip("/").endswith("/nodes")
+            and f"/{fixture_region}/kafka/" in authorization):
+        arn_part = request.path.split("/v1/clusters/", 1)[1]
+        arn = unquote(arn_part[: -len("/nodes")])
+        cluster = kafka_backends[fixture_account][fixture_region].clusters.get(arn)
+        if cluster is not None and str(cluster.cluster_name).startswith("e2e-pro29m-"):
+            n = int(cluster.number_of_broker_nodes or 1)
+            nodes = [{"brokerNodeInfo": {"brokerId": float(i)}, "nodeType": "BROKER"}
+                     for i in range(1, n + 1)]
+            return Response(json.dumps({"nodeInfoList": nodes}), content_type="application/json")(
+                environ, start_response)
+    # MemoryDB Go SDK v1.43 speaks CBOR; moto only answers JSON 1.1 (AWS CLI).
+    # Bridge DescribeClusters for the scan when a pro29o fixture exists.
+    if (("AmazonMemoryDB" in request.path or request.path.startswith(mdb_path))
+            and (f"/{fixture_region}/memorydb/" in authorization
+                 or f"/{fixture_region}/memory-db/" in authorization)
+            and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"
+            and pro29o_fixture()):
+        operation = request.path.rsplit("/operation/", 1)[-1]
+        if operation == "DescribeClusters":
+            backend = memorydb_backends[fixture_account][fixture_region]
+            data = request.get_data()
+            if request.content_encoding == "gzip":
+                data = gzip.decompress(data)
+            params = cw_parser.parse_data_item(cw_parser.get_peekable_stream_from_bytes(data)) or {}
+            name = params.get("ClusterName")
+            show = params.get("ShowShardDetails")
+            clusters = backend.describe_clusters(cluster_name=name)
+            out = []
+            for cl in clusters:
+                doc = cl.to_desc_dict() if show else cl.to_dict()
+                if str(cl.cluster_name).startswith("e2e-pro29o-"):
+                    # Moto omits Engine; empty ⇒ Redis NodeUsage path in loadTailPrices.
+                    doc.setdefault("Engine", "redis")
+                    for shard in doc.get("Shards") or []:
+                        for node in shard.get("Nodes") or []:
+                            ct = node.get("CreateTime")
+                            if isinstance(ct, datetime) and ct.tzinfo is None:
+                                node["CreateTime"] = ct.replace(tzinfo=timezone.utc)
+                out.append(doc)
+            result = {"Clusters": out}
+            body = cw_serializer._serialize_body_params(
+                result, mdb_model.operation_model(operation).output_shape)
+            return Response(body, content_type="application/cbor",
+                            headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
     operation = request.path.removeprefix(cw_path)
-    if (request.path.startswith(cw_path) and operation in ("PutMetricData", "GetMetricData", "ListMetrics")
+    if (request.path.startswith(cw_path) and operation in ("PutMetricData", "GetMetricData", "ListMetrics", "DescribeAlarms")
             and f"/{fixture_region}/monitoring/" in authorization
             and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"):
         backend = cloudwatch_backends[fixture_account][fixture_region]
         data = request.get_data()
         if request.content_encoding == "gzip":
             data = gzip.decompress(data)
-        params = cw_parser.parse_data_item(cw_parser.get_peekable_stream_from_bytes(data))
+        params = cw_parser.parse_data_item(cw_parser.get_peekable_stream_from_bytes(data)) if data else {}
         if operation == "PutMetricData":
             for m in params["MetricData"]:
                 if "Timestamp" in m:
                     m["Timestamp"] = naive_utc(m["Timestamp"])
             backend.put_metric_data(params["Namespace"], params["MetricData"])
             body = b"\xa0"  # empty CBOR map
+            return Response(body, content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
+        if operation == "DescribeAlarms":
+            # Go SDK speaks CBOR; moto only answers Query. Serve alarms when
+            # pro29p fixtures exist (orphan-alarm). Backdate e2e-pro29p- ages.
+            if not pro29p_fixture():
+                return dispatch(self, environ, start_response)
+            old = naive_utc(datetime.now(timezone.utc) - timedelta(days=45))
+            metric_alarms = []
+            for a in backend.describe_alarms():
+                if a.rule is not None:
+                    continue
+                updated = naive_utc(a.state_updated_timestamp)
+                if str(a.name).startswith("e2e-pro29p-"):
+                    updated = old
+                metric_alarms.append({
+                    "AlarmName": a.name,
+                    "AlarmArn": a.alarm_arn,
+                    "MetricName": a.metric_name,
+                    "Namespace": a.namespace,
+                    "Statistic": a.statistic,
+                    "Period": int(a.period or 0),
+                    "EvaluationPeriods": int(a.evaluation_periods or 1),
+                    "Threshold": float(a.threshold or 0),
+                    "ComparisonOperator": a.comparison_operator,
+                    "StateValue": a.state_value,
+                    "StateUpdatedTimestamp": updated,
+                    "StateTransitionedTimestamp": updated,
+                    "Dimensions": [{"Name": d.name, "Value": d.value} for d in a.dimensions],
+                    "ActionsEnabled": bool(a.actions_enabled),
+                    "AlarmActions": list(a.alarm_actions or []),
+                    "OKActions": list(a.ok_actions or []),
+                    "InsufficientDataActions": list(a.insufficient_data_actions or []),
+                })
+            result = {"MetricAlarms": metric_alarms, "CompositeAlarms": []}
+            body = cw_serializer._serialize_body_params(result, cw_model.operation_model(operation).output_shape)
             return Response(body, content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
         if operation == "GetMetricData":
             for md in backend.get_all_metrics():
@@ -259,14 +651,72 @@ def fixture_dispatch(self, environ, start_response):
                 if (str(ms.get("Stat", "")).startswith("p")
                         and any(d.get("Name") == "FunctionName" and str(d.get("Value", "")).startswith("e2e-pro29j-") for d in dims)):
                     ms["Stat"] = "Maximum"
-            rows = backend.get_metric_data(params["MetricDataQueries"], naive_utc(params["StartTime"]), naive_utc(params["EndTime"]),
-                                           params.get("ScanBy", "TimestampDescending"))
-            result = {"MetricDataResults": [{"Id": row["id"], "Label": row["label"], "Values": row["values"],
-                                             "Timestamps": row["timestamps"], "StatusCode": row["status_code"]}
-                                            for row in rows]}
+            # pro 11-29r: ALWAYS_ON underused needs UserConnected=0 on ≥90% of
+            # five-minute slots over 14 days (~4k points). Moto GetMetricData
+            # rereads every stored point per period; synthesize zeros for the
+            # billing fixture WorkspaceId only and leave other queries to moto.
+            bill_ids = pro29r_billing_ws_ids() if pro29r_fixture() else set()
+            synth_rows, moto_queries = [], []
+            start_g = naive_utc(params["StartTime"])
+            end_g = naive_utc(params["EndTime"])
+            # Billing series WindowEnd = now.Truncate(24h) = today's midnight UTC.
+            midnight = end_g.replace(hour=0, minute=0, second=0, microsecond=0)
+            for q in params["MetricDataQueries"]:
+                ms = q.get("MetricStat") or {}
+                metric = ms.get("Metric") or {}
+                dims = {d.get("Name"): d.get("Value") for d in (metric.get("Dimensions") or [])}
+                wid = dims.get("WorkspaceId", "")
+                if (bill_ids and metric.get("Namespace") == "AWS/WorkSpaces"
+                        and metric.get("MetricName") == "UserConnected"
+                        and int(ms.get("Period") or 0) == 300
+                        and wid in bill_ids):
+                    stamps, values = [], []
+                    minute = start_g.minute - (start_g.minute % 5)
+                    t = start_g.replace(minute=minute, second=0, microsecond=0)
+                    while t < midnight:
+                        if t >= start_g:
+                            stamps.append(t)
+                            values.append(0.0)
+                        t = t + timedelta(minutes=5)
+                    synth_rows.append({
+                        "id": q.get("Id"), "label": "UserConnected",
+                        "values": values, "timestamps": stamps, "status_code": "Complete",
+                    })
+                else:
+                    moto_queries.append(q)
+            rows = []
+            if moto_queries:
+                rows = backend.get_metric_data(moto_queries, start_g, end_g,
+                                               params.get("ScanBy", "TimestampDescending"))
+            result = {"MetricDataResults": [
+                {"Id": row["id"], "Label": row["label"], "Values": row["values"],
+                 "Timestamps": row["timestamps"], "StatusCode": row["status_code"]}
+                for row in list(rows) + synth_rows
+            ]}
         else:
             token, metrics = backend.list_metrics(params.get("NextToken"), params.get("Namespace"),
                                                    params.get("MetricName"), params.get("Dimensions", []))
+            # vpn-tunnels-down invents VPNs from ListMetrics alone. Moto keeps TunnelState
+            # after delete-vpn-connection; hide series for deleted pro29k VPNs so the fix resolves.
+            if pro29k_fixture():
+                ec2 = ec2_backends[fixture_account][fixture_region]
+                kept = []
+                for m in metrics:
+                    if m.namespace == "AWS/VPN" and m.name == "TunnelState":
+                        vpn_id = next((d.value for d in m.dimensions if d.name == "VpnId"), "")
+                        vpn = ec2.vpn_connections.get(vpn_id)
+                        tags = ec2.tags.get(vpn_id, {})
+                        if (vpn is not None and vpn.state == "deleted"
+                                and (tags.get("e2e-fixture") == "pro29k"
+                                     or str(tags.get("Name", "")).startswith("e2e-pro29k-"))):
+                            continue
+                    kept.append(m)
+                metrics = kept
+            # custom-metrics (pro 11-29q): CloudWatch has no DeleteMetric. While
+            # control table e2e-pro29q-cm exists, ListMetrics returns the planted
+            # e2e-pro29q-app series; after delete-table the finding resolves.
+            if "e2e-pro29q-cm" not in dynamodb_backends[fixture_account][fixture_region].tables:
+                metrics = [m for m in metrics if m.namespace != "e2e-pro29q-app"]
             result = {"NextToken": token, "Metrics": [
                 {"Namespace": m.namespace, "MetricName": m.name,
                  "Dimensions": [{"Name": d.name, "Value": d.value} for d in m.dimensions]}
@@ -281,6 +731,53 @@ def fixture_dispatch(self, environ, start_response):
             and f"/{fixture_region}/network-firewall/" in authorization
             and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"):
         return Response(b"\xa0", content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
+
+    # Go SDK Comprehend v1.50 speaks Smithy RPC v2 CBOR (ListEndpoints →
+    # POST /service/Comprehend_20171127/operation/ListEndpoints). Moto has no
+    # such route (404). loadComprehend (comprehend_pro.go) only calls
+    # ListEndpoints; answer only e2e-pro29r- endpoints in the fixture region,
+    # while any pro29r fixture exists (an empty list once the endpoint is
+    # deleted, so the fixed scan reads it and books the fix instead of parking
+    # it). With no pro29r fixture, leave moto's 404 for other parts.
+    if (request.path.startswith(comprehend_cbor_path)
+            and f"/{fixture_region}/comprehend/" in authorization
+            and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"):
+        operation = request.path.removeprefix(comprehend_cbor_path)
+        if operation == "ListEndpoints":
+            fixture_eps = [
+                ep for ep in comprehend_backends[fixture_account][fixture_region].endpoints.values()
+                if str(ep.name).startswith("e2e-pro29r-")
+            ]
+            if not fixture_eps and not pro29r_fixture():
+                return dispatch(self, environ, start_response)
+            data = request.get_data()
+            if request.content_encoding == "gzip":
+                data = gzip.decompress(data)
+            params = cw_parser.parse_data_item(cw_parser.get_peekable_stream_from_bytes(data)) if data else {}
+            filt = params.get("Filter") or {}
+            old = naive_utc(datetime.now(timezone.utc) - timedelta(days=40))
+            listed = []
+            for ep in fixture_eps:
+                if filt.get("ModelArn") and ep.model_arn != filt["ModelArn"]:
+                    continue
+                if filt.get("Status") and ep.status != filt["Status"]:
+                    continue
+                units = int(ep.desired_inference_units or 1)
+                listed.append({
+                    "EndpointArn": ep.arn,
+                    "Status": ep.status,
+                    "ModelArn": ep.model_arn,
+                    "DesiredInferenceUnits": units,
+                    "CurrentInferenceUnits": units,
+                    "CreationTime": old,
+                    "LastModifiedTime": old,
+                })
+            # Paginator: no NextToken (single page). MaxResults unused for one fixture.
+            result = {"EndpointPropertiesList": listed}
+            body = cw_serializer._serialize_body_params(
+                result, comprehend_model.operation_model(operation).output_shape)
+            return Response(body, content_type="application/cbor",
+                            headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
 
     # Moto has no EKS ListCapabilities (404), and a cluster whose capabilities
     # can't be read isn't judged. The fixture clusters have none.
@@ -300,7 +797,8 @@ def fixture_dispatch(self, environ, start_response):
         resize = rds.databases.get("e2e-pro29d-resize")
         aurora = rds.clusters.get("e2e-pro29d-aurora")
         pro29i = pro29i_fixture()
-        if resize is not None or aurora is not None or pro29i:
+        pro29n = pro29n_fixture()
+        if resize is not None or aurora is not None or pro29i or pro29n:
             body = request.get_data()
             action = parse_qs(body.decode()).get("Action", [""])[0]
             # Leave Moto's own Query parser the original request body.
@@ -315,6 +813,11 @@ def fixture_dispatch(self, environ, start_response):
                         db.instance_create_time = db.created - timedelta(days=7)
                         # Moto gives every instance the same DbiResourceId; the ledger keys
                         # on it, so the idle DB and the replica would count as one saving.
+                        db.dbi_resource_id = "db-" + iid.upper()
+            if action == "DescribeDBInstances" and pro29n:
+                for iid, db in rds.databases.items():
+                    if iid.startswith("e2e-pro29n-"):
+                        # Same shared DbiResourceId trap as pro29i / e2e-gone.
                         db.dbi_resource_id = "db-" + iid.upper()
             if action == "DescribeDBClusters" and aurora is not None:
                 # The cluster must predate the full UTC day of planted data.
@@ -387,11 +890,42 @@ def fixture_dispatch(self, environ, start_response):
                                 "preInstalledSw": "NA", "usagetype": "BoxUsage:m7i.large"}, "Hrs", "0.1008"))
                 offers.append(({"regionCode": fixture_region, "productFamily": "CPU Credits",
                                 "usagetype": "CPUCredits:t3", "operation": "T3CPUCredits"}, "vCPU-Hours", "0.05"))
+            if pro29l_fixture():
+                # Live Price List us-east-1 BoxUsage:m5.xlarge, checked 2026-11-30 (same as pricing/ec2_table.go).
+                offers.append(({"regionCode": fixture_region, "instanceType": "m5.xlarge", "operation": "RunInstances",
+                                "tenancy": "Shared", "capacitystatus": "Used", "operatingSystem": "Linux",
+                                "preInstalledSw": "NA", "usagetype": "BoxUsage:m5.xlarge"}, "Hrs", "0.192"))
+            if pro29p_fixture():
+                # m5.large / m6g.large for ec2-graviton: live Price List us-east-1 BoxUsage,
+                # checked 2026-11-30 (same as pricing/ec2_table.go).
+                offers.append(({"regionCode": fixture_region, "instanceType": "m5.large", "operation": "RunInstances",
+                                "tenancy": "Shared", "capacitystatus": "Used", "operatingSystem": "Linux",
+                                "preInstalledSw": "NA", "usagetype": "BoxUsage:m5.large"}, "Hrs", "0.096"))
+                offers.append(({"regionCode": fixture_region, "instanceType": "m6g.large", "operation": "RunInstances",
+                                "tenancy": "Shared", "capacitystatus": "Used", "operatingSystem": "Linux",
+                                "preInstalledSw": "NA", "usagetype": "BoxUsage:m6g.large"}, "Hrs", "0.077"))
             prices = []
             for attrs, unit, rate in offers:
                 if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
                     prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
                         "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": rate}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # AmazonECS Fargate Linux On-Demand for pro 11-29l (same rates as ecs_idle_pro.go
+        # FargateRates fallback; offer 20261111234623, verified 2026-11-23).
+        if (pro29l_fixture() and params["ServiceCode"] == "AmazonECS"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "usagetype": "USE1-Fargate-vCPU-Hours:perCPU"}, "Hrs", "0.04048"),
+                ({"regionCode": fixture_region, "usagetype": "USE1-Fargate-GB-Hours"}, "Hrs", "0.004445"),
+                ({"regionCode": fixture_region, "usagetype": "USE1-Fargate-ARM-vCPU-Hours:perCPU"}, "Hrs", "0.03238"),
+                ({"regionCode": fixture_region, "usagetype": "USE1-Fargate-ARM-GB-Hours"}, "Hrs", "0.00356"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
                     }}}))
             return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
         # The us-east-1 AmazonS3 rows the S3 Standard and Intelligent-Tiering
@@ -418,7 +952,7 @@ def fixture_dispatch(self, environ, start_response):
             return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
         # Regional On-Demand rows from the AmazonRDS us-east-1 catalog
         # published 2026-11-27. Enable them once the pro29d fixtures exist.
-        if ((pro29d or pro29i) and params["ServiceCode"] == "AmazonRDS"
+        if ((pro29d or pro29i or pro29n_fixture()) and params["ServiceCode"] == "AmazonRDS"
                 and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
             offers = []
             for engine, deployment, cls, usage, vcpu, memory, usd in (
@@ -433,6 +967,17 @@ def fixture_dispatch(self, environ, start_response):
                          "databaseEngine": engine, "licenseModel": "No license required", "deploymentOption": deployment,
                          "instanceType": cls, "usagetype": usage, "vcpu": vcpu, "memory": memory, "currentGeneration": "Yes"}
                 offers.append((attrs, "Hrs", usd))
+            if pro29n_fixture():
+                # AmazonRDS RDS:ProxyUsage + MySQL db.t4g.medium vCPU for pro 11-29n.
+                # ProxyUsage $0.015/vCPU-hour (live us-east-1 list, checked 2026-11-30).
+                # MySQL row mirrors the PostgreSQL db.t4g.medium vcpu=2 figure already above.
+                offers.append(({"regionCode": fixture_region, "productFamily": "RDSProxy",
+                                "usagetype": "USE1-RDS:ProxyUsage"}, "Hrs", "0.015"))
+                offers.append(({"regionCode": fixture_region, "productFamily": "Database Instance",
+                                "databaseEngine": "MySQL", "licenseModel": "No license required",
+                                "deploymentOption": "Single-AZ", "instanceType": "db.t4g.medium",
+                                "usagetype": "InstanceUsage:db.t4g.medium", "vcpu": "2",
+                                "memory": "4 GiB", "currentGeneration": "Yes"}, "Hrs", "0.065"))
             if pro29i:
                 # Live AmazonRDS us-east-1 instance rows, checked 2026-11-29, for pro 11-29i.
                 for engine, deployment, cls, usage, vcpu, memory, usd in (
@@ -554,6 +1099,232 @@ def fixture_dispatch(self, environ, start_response):
                         "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
                     }}}))
             return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # AmazonRoute53 Resolver ENI hours for pro 11-29k idle-resolver-endpoint.
+        # Live Price List us-east-1 ResolverNetworkInterface, checked 2026-11-30: $0.125 per interface-hour.
+        if (pro29k_fixture() and params["ServiceCode"] == "AmazonRoute53"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "usagetype": "USE1-ResolverNetworkInterface"}, "Hours", "0.125"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # AmazonMQ / AmazonMSK / AmazonDAX / AmazonRedshift snapshot rows for pro 11-29m.
+        # Prices checked against the live us-east-1 Price List on 2026-11-30.
+        if (pro29m_fixture() and params["ServiceCode"] == "AmazonMQ"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            # RabbitMQ Single-AZ m7g.large: $0.2734 an hour (live list 2026-11-30).
+            offers = [
+                ({"regionCode": fixture_region, "operation": "CreateBroker:0001",
+                  "brokerEngine": "RabbitMQ", "deploymentOption": "Single-AZ",
+                  "instanceType": "m7g.large", "usagetype": "USE1-RabbitMQ-Single-InstanceUsage:mq.m7g.large"}, "Hrs", "0.2734"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        if (pro29m_fixture() and params["ServiceCode"] == "AmazonMSK"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            # Kafka.m5.large $0.21 a broker-hour + Storage.GP2 $0.10 a GB-month (live list 2026-11-30).
+            offers = [
+                ({"regionCode": fixture_region, "usagetype": "USE1-Kafka.m5.large"}, "Hrs", "0.21"),
+                ({"regionCode": fixture_region, "usagetype": "USE1-Kafka.Storage.GP2"}, "GB-Mo", "0.10"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        if (pro29m_fixture() and params["ServiceCode"] == "AmazonDAX"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            # NodeUsage:dax.r5.large: $0.255 a node-hour (live list 2026-11-30).
+            offers = [
+                ({"regionCode": fixture_region, "usagetype": "USE1-NodeUsage:dax.r5.large"}, "Hrs", "0.255"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        if ((pro29m_fixture() or pro29o_fixture()) and params["ServiceCode"] == "AmazonRedshift"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            # Redshift:PaidSnapshots tiers 0.023 / 0.022 / 0.021 a GB-month (live list 2026-11-30).
+            offers = []
+            if any(f["Field"] == "productFamily" and f["Value"] == "Storage Snapshot" for f in filters):
+                attrs = {"regionCode": fixture_region, "productFamily": "Storage Snapshot",
+                         "usagetype": "USE1-Redshift:PaidSnapshots"}
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    offers.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {
+                            "first": {"beginRange": "0", "endRange": "51200", "unit": "GB-Mo",
+                                      "pricePerUnit": {"USD": "0.023"}},
+                            "second": {"beginRange": "51200", "endRange": "512000", "unit": "GB-Mo",
+                                       "pricePerUnit": {"USD": "0.022"}},
+                            "third": {"beginRange": "512000", "endRange": "Inf", "unit": "GB-Mo",
+                                      "pricePerUnit": {"USD": "0.021"}},
+                        }}
+                    }}}))
+            # pro 11-29o Node:ra3.xlplus: $1.086 a node-hour (live us-east-1 list, checked 2026-11-30).
+            if pro29o_fixture():
+                attrs = {"regionCode": fixture_region, "instanceType": "ra3.xlplus",
+                         "operation": "RunComputeNode:0001", "usagetype": "Node:ra3.xlplus"}
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    offers.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": "Hrs", "pricePerUnit": {"USD": "1.086"}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": offers}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # AWSTransfer ProtocolHours SFTP:S3 for pro 11-29n idle-transfer-server.
+        # Live us-east-1 ProtocolHours SFTP:S3, checked 2026-11-30: $0.30/hour
+        # (same figure as migration_usage_pro_test.go).
+        if (pro29n_fixture() and params["ServiceCode"] == "AWSTransfer"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "operation": "SFTP:S3",
+                  "usagetype": "USE1-ProtocolHours"}, "Hourly", "0.30"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # awswaf WebACLV2 / RuleV2 for pro 11-29n waf-unused-web-acl.
+        # Live us-east-1 WebACLV2 $5/mo and RuleV2 $1/mo, checked 2026-11-30
+        # (same figures as round_p_pro_test.go).
+        if (pro29n_fixture() and params["ServiceCode"] == "awswaf"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "usagetype": "USE1-WebACLV2"}, "Month", "5"),
+                ({"regionCode": fixture_region, "usagetype": "USE1-RuleV2"}, "Month", "1"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # pro 11-29o: MemoryDB / OpenSearch sizing / Redshift sizing prices.
+        if (pro29o_fixture() and params["ServiceCode"] == "AmazonMemoryDB"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            # AmazonMemoryDB NodeUsage:db.t4g.small (Redis OSS): $0.048 a node-hour (live us-east-1 list, checked 2026-11-30).
+            offers = [
+                ({"regionCode": fixture_region, "instanceType": "db.t4g.small",
+                  "usagetype": "USE1-NodeUsage:db.t4g.small"}, "Hrs", "0.048"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        if (pro29o_fixture() and params["ServiceCode"] == "AmazonES"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            # Live us-east-1 list, checked 2026-11-30: m6g.xlarge.search $0.256, m6g.large.search $0.128 an hour.
+            offers = [
+                ({"regionCode": fixture_region, "instanceType": "m6g.xlarge.search",
+                  "usagetype": "ESInstance:m6g.xlarge"}, "Hrs", "0.256"),
+                ({"regionCode": fixture_region, "instanceType": "m6g.large.search",
+                  "usagetype": "ESInstance:m6g.large"}, "Hrs", "0.128"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # AmazonFSx OpenZFS Single-AZ for pro 11-29p idle-fsx.
+        # Live Price List us-east-1, checked 2026-11-30: USE1-Storage.SAZ:SSD $0.09/GB-Mo,
+        # USE1-ThroughputCapacity.SAZ $0.26/MiBps-Mo (filters from loadFSxPrices).
+        if (pro29p_fixture() and params["ServiceCode"] == "AmazonFSx"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "fileSystemType": "OpenZFS", "deploymentOption": "Single-AZ",
+                  "storageType": "SSD", "productFamily": "Storage"}, "GB-Mo", "0.09"),
+                ({"regionCode": fixture_region, "fileSystemType": "OpenZFS", "deploymentOption": "Single-AZ",
+                  "productFamily": "Provisioned Throughput"}, "MiBps-Mo", "0.26"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # AmazonWorkSpaces / AWSGlue / comprehend for pro 11-29r.
+        # WorkSpaces usagetypes + prices checked live 2026-11-30 (us-east-1).
+        # Glue USE1-GlueInteractiveSession-DPU-Hour $0.44 checked live 2026-11-30.
+        # comprehend USE1-Endpoint-Time $0.0005 checked live 2026-11-30.
+        if (pro29r_fixture() and params["ServiceCode"] == "AmazonWorkSpaces"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "productFamily": "Enterprise Applications",
+                  "resourceType": "Hardware", "group": "User", "bundleGroup": "Value",
+                  "operatingSystem": "Windows", "license": "Included", "runningMode": "AlwaysOn",
+                  "rootvolume": "80 GB", "uservolume": "10 GB",
+                  "usagetype": "USE1-AW-HW-5"}, "Month", "25"),
+                ({"regionCode": fixture_region, "productFamily": "Enterprise Applications",
+                  "resourceType": "Hardware", "group": "User", "bundleGroup": "Standard",
+                  "operatingSystem": "Windows", "license": "Included", "runningMode": "AlwaysOn",
+                  "rootvolume": "80 GB", "uservolume": "50 GB",
+                  "usagetype": "USE1-AW-HW-1"}, "Month", "35"),
+                ({"regionCode": fixture_region, "productFamily": "Enterprise Applications",
+                  "resourceType": "Hardware", "group": "User", "bundleGroup": "Standard",
+                  "operatingSystem": "Windows", "license": "Included", "runningMode": "AutoStop",
+                  "rootvolume": "80 GB", "uservolume": "50 GB",
+                  "usagetype": "USE1-AW-HW-1-AutoStop-User"}, "Month", "9.75"),
+                ({"regionCode": fixture_region, "productFamily": "Enterprise Applications",
+                  "resourceType": "Hardware", "group": "Usage", "bundleGroup": "Standard",
+                  "operatingSystem": "Windows", "license": "Included", "runningMode": "AutoStop",
+                  "rootvolume": "80 GB", "uservolume": "50 GB",
+                  "usagetype": "USE1-AW-HW-1-AutoStop-Usage"}, "Hour", "0.30"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        if (pro29r_fixture() and params["ServiceCode"] == "AWSGlue"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "usagetype": "USE1-GlueInteractiveSession-DPU-Hour"},
+                 "DPU-Hour", "0.44"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        if (pro29r_fixture() and params["ServiceCode"] == "comprehend"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
+            offers = [
+                ({"regionCode": fixture_region, "usagetype": "USE1-Endpoint-Time"}, "Unit", "0.0005"),
+            ]
+            prices = []
+            for attrs, unit, usd in offers:
+                if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                    prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                        "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
+                    }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
         # Other services in the fixture region have no test offer: answer "no
         # offer" (as AWS does for an unknown product) instead of moto's error,
         # so checks use their built-in list prices and the ledger doesn't take
@@ -585,6 +1356,94 @@ def fixture_dispatch(self, environ, start_response):
                 return Response(body, content_type="application/xml")(environ, start_response)
 
     amz = request.headers.get("X-Amz-Target", "")
+    # Moto 5.2.5 WorkSpaces lacks DescribeWorkspacesConnectionStatus,
+    # DescribeWorkspaceBundles and ModifyWorkspaceProperties. Answer only for
+    # pro 11-29r fixture WorkSpaces / bundle wsb-e2e29r001.
+    if (f"/{fixture_region}/workspaces/" in authorization and amz.endswith((
+            "DescribeWorkspacesConnectionStatus",
+            "DescribeWorkspaceBundles",
+            "DescribeWorkspaceImages",
+            "ModifyWorkspaceProperties",
+    ))):
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        params = json.loads(body or b"{}")
+        ws_be = workspaces_backends[fixture_account][fixture_region]
+        action = amz.rsplit(".", 1)[-1]
+        if action == "DescribeWorkspacesConnectionStatus":
+            statuses = []
+            now_ts = datetime.now(timezone.utc).timestamp()
+            for wid in params.get("WorkspaceIds") or []:
+                ws = ws_be.workspaces.get(wid)
+                if ws is None or pro29r_ws_tags(ws).get("e2e-fixture") != "pro29r":
+                    continue
+                role = pro29r_ws_tags(ws).get("e2e-role", "")
+                # unused: LastSignIn 40d ago; billing: 5d ago so unused yields.
+                age_days = 40 if role == "unused" else 5
+                last = (datetime.now(timezone.utc) - timedelta(days=age_days)).timestamp()
+                statuses.append({
+                    "WorkspaceId": wid,
+                    "ConnectionState": "DISCONNECTED",
+                    "ConnectionStateCheckTimestamp": now_ts,
+                    "LastKnownUserConnectionTimestamp": last,
+                })
+            if statuses:
+                return Response(json.dumps({"WorkspacesConnectionStatus": statuses}),
+                                content_type="application/x-amz-json-1.1")(environ, start_response)
+        elif action == "DescribeWorkspaceBundles":
+            want = [b for b in (params.get("BundleIds") or []) if b == "wsb-e2e29r001"]
+            if want:
+                return Response(json.dumps({"Bundles": [{
+                    "BundleId": "wsb-e2e29r001",
+                    "ImageId": "wsi-e2e29r001",
+                    "Name": "e2e-pro29r-bundle",
+                    "Owner": "Amazon",
+                    "State": "AVAILABLE",
+                }]}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        elif action == "DescribeWorkspaceImages":
+            want = [i for i in (params.get("ImageIds") or []) if i == "wsi-e2e29r001"]
+            if want:
+                return Response(json.dumps({"Images": [{
+                    "ImageId": "wsi-e2e29r001",
+                    "Name": "e2e-pro29r-image",
+                    "State": "AVAILABLE",
+                    "RequiredTenancy": "DEFAULT",
+                }]}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        elif action == "ModifyWorkspaceProperties":
+            wid = params.get("WorkspaceId", "")
+            ws = ws_be.workspaces.get(wid)
+            if ws is not None and pro29r_ws_tags(ws).get("e2e-fixture") == "pro29r":
+                props = dict(ws.workspace_properties or {})
+                incoming = params.get("WorkspaceProperties") or {}
+                for k, v in incoming.items():
+                    if v is not None and v != "":
+                        props[k] = v
+                ws.workspace_properties = props
+                return Response("{}", content_type="application/x-amz-json-1.1")(
+                    environ, start_response)
+    # Moto 5.2.5 has no ListResourcesForWebACL; unused REGIONAL web ACLs need an
+    # empty association list or loadWebACLs marks them Unjudged (pro 11-29n).
+    if (amz == "AWSWAF_20190729.ListResourcesForWebACL"
+            and f"/{fixture_region}/wafv2/" in authorization):
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        if "/webacl/e2e-pro29n-" in json.loads(body or b"{}").get("WebACLArn", ""):
+            return Response(json.dumps({"ResourceArns": []}), content_type="application/x-amz-json-1.1")(
+                environ, start_response)
+    # Moto 5.2.5's Transfer Family can create users but has no ListUsers (500); the
+    # loader counts a SERVICE_MANAGED server's users before it judges it idle. Answer
+    # for pro 11-29n's servers only (the base part keeps ListUsers as a moto gap).
+    if amz == "TransferService.ListUsers" and f"/{fixture_region}/transfer/" in authorization:
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        sid = json.loads(body or b"{}").get("ServerId", "")
+        srv = transfer_backends[fixture_account][fixture_region].servers.get(sid)
+        if srv is not None and {"Key": "e2e-fixture", "Value": "pro29n"} in srv.tags:
+            users = [{"Arn": u.arn, "UserName": u.user_name, "Role": u.role,
+                      "HomeDirectory": u.home_directory, "HomeDirectoryType": u.home_directory_type,
+                      "SshPublicKeyCount": len(u.ssh_public_keys)} for u in srv._users]
+            return Response(json.dumps({"ServerId": sid, "Users": users}),
+                            content_type="application/x-amz-json-1.1")(environ, start_response)
     # Moto 5.2.5 accepts UpdateTable's TableClass and drops it; pro 11-29e's
     # fix needs it kept, so remember it (DescribeTable below reports it).
     if amz == "DynamoDB_20120810.UpdateTable" and f"/{fixture_region}/dynamodb/" in authorization:
@@ -601,8 +1460,16 @@ def fixture_dispatch(self, environ, start_response):
         environ["wsgi.input"] = BytesIO(body)
         params = json.loads(body)
         name = params.get("TableName", "")
-        sizes = {"e2e-pro29e-archive": 500 * (1 << 30), "e2e-pro29e-stale": 10 * (1 << 30)}
-        if name.startswith("e2e-pro29e-"):
+        sizes = {
+            "e2e-pro29e-archive": 500 * (1 << 30),
+            "e2e-pro29e-stale": 10 * (1 << 30),
+            "e2e-pro29q-stale": 10 * (1 << 30),
+        }
+        # pro 11-29l: moto omits IndexSizeBytes and brand-new tables fail the 90-day age gate.
+        # pro 11-29q: only floor/stale need age (control table e2e-pro29q-cm stays young).
+        pro29l_ddb = name.startswith("e2e-pro29l-")
+        pro29q_ddb = name in ("e2e-pro29q-floor", "e2e-pro29q-stale")
+        if name.startswith("e2e-pro29e-") or pro29l_ddb or pro29q_ddb:
             old_created = (datetime.now(timezone.utc) - timedelta(days=400)).timestamp()
             status_chunks, header_chunks, body_holder = [], [], []
 
@@ -622,6 +1489,13 @@ def fixture_dispatch(self, environ, start_response):
                 if name in ddb_table_class:
                     cls, at = ddb_table_class[name]
                     table["TableClassSummary"] = {"TableClass": cls, "LastUpdateDateTime": at}
+                if pro29l_ddb:
+                    # Table body 5 GiB + GSI 30 GiB (free-tier math in the part's assertion).
+                    table["TableSizeBytes"] = 5 * (1 << 30)
+                    for gsi in table.get("GlobalSecondaryIndexes") or []:
+                        if str(gsi.get("IndexName", "")).startswith("e2e-pro29l-"):
+                            gsi["IndexSizeBytes"] = 30 * (1 << 30)
+                            gsi["IndexStatus"] = gsi.get("IndexStatus") or "ACTIVE"
                 doc["Table"] = table
                 return Response(
                     json.dumps(doc).encode(),
@@ -629,15 +1503,34 @@ def fixture_dispatch(self, environ, start_response):
                     content_type="application/x-amz-json-1.0",
                 )(environ, start_response)
 
-    # Brand-new moto instances and volumes fail age gates for pro 11-29f; patch
-    # Describe* only for resources tagged e2e-fixture=pro29f.
+    # Brand-new moto instances and volumes fail age gates for pro 11-29f / 11-29q;
+    # patch Describe* only for resources tagged e2e-fixture=pro29f or pro29q.
+    # pro 11-29n: moto sets association.ipOwnerId to the account for every public
+    # IP (auto-assigned and EIP); real AWS uses "amazon" for auto-assigned, which
+    # public-ipv4-in-use requires. Rewrite only pro29n-attached ENIs with a public
+    # IP and no allocationId.
+    # pro 11-29p: Linux On-Demand billing fields for ec2-graviton (same as 29f).
     if (seeded and request.path == "/" and request.method == "POST"
             and f"/{fixture_region}/ec2/" in authorization
             and request.mimetype == "application/x-www-form-urlencoded"):
         body = request.get_data()
         environ["wsgi.input"] = BytesIO(body)
         action = parse_qs(body.decode()).get("Action", [""])[0]
-        if action in ("DescribeInstances", "DescribeVolumes"):
+        # Moto has no DescribeInstanceTypeOfferings; ec2-graviton needs Offered.
+        if action == "DescribeInstanceTypeOfferings" and pro29p_fixture():
+            # Offer m6g.large (m5.large twin) in us-east-1a for the graviton fixture.
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<DescribeInstanceTypeOfferingsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">'
+                "<instanceTypeOfferingSet>"
+                "<item><instanceType>m6g.large</instanceType>"
+                f"<location>{fixture_region}a</location>"
+                "<locationType>availability-zone</locationType></item>"
+                "</instanceTypeOfferingSet>"
+                "</DescribeInstanceTypeOfferingsResponse>")
+            return Response(xml, content_type="text/xml; charset=utf-8")(environ, start_response)
+        if action in ("DescribeInstances", "DescribeVolumes") or (
+                action == "DescribeNetworkInterfaces" and pro29n_fixture()):
             old_created = (datetime.now(timezone.utc) - timedelta(days=30)).replace(microsecond=0)
             status_chunks, header_chunks, body_holder = [], [], []
 
@@ -658,10 +1551,10 @@ def fixture_dispatch(self, environ, start_response):
                     ET.register_namespace("", ns)
                 stamp = old_created.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
-                def is_pro29f(item):
+                def fixture_tag(item, value):
                     tag_set = item.find(q("tagSet"))
                     return tag_set is not None and any(
-                        t.findtext(q("key")) == "e2e-fixture" and t.findtext(q("value")) == "pro29f"
+                        t.findtext(q("key")) == "e2e-fixture" and t.findtext(q("value")) == value
                         for t in tag_set.findall(q("item")))
 
                 def set_child(item, name, text):
@@ -670,16 +1563,33 @@ def fixture_dispatch(self, environ, start_response):
                         el = ET.SubElement(item, q(name))
                     el.text = text
 
+                ec2 = ec2_backends[fixture_account][fixture_region]
                 for item in root.iter(q("item")):
-                    if not is_pro29f(item):
+                    if action == "DescribeNetworkInterfaces" and item.find(q("networkInterfaceId")) is not None:
+                        assoc = item.find(q("association"))
+                        if assoc is None or not (assoc.findtext(q("publicIp")) or ""):
+                            continue
+                        if assoc.findtext(q("allocationId")):
+                            continue  # Elastic IP: leave account-owned
+                        att = item.find(q("attachment"))
+                        iid = att.findtext(q("instanceId")) if att is not None else ""
+                        if not iid or ec2.tags.get(iid, {}).get("e2e-fixture") != "pro29n":
+                            continue
+                        set_child(assoc, "ipOwnerId", "amazon")
                         continue
                     if action == "DescribeInstances" and item.find(q("instanceId")) is not None:
-                        set_child(item, "launchTime", stamp)
-                        # Moto sends no billing code; a Linux On-Demand instance has these.
-                        set_child(item, "usageOperation", "RunInstances")
-                        set_child(item, "platformDetails", "Linux/UNIX")
-                    elif action == "DescribeVolumes" and item.find(q("volumeId")) is not None:
-                        set_child(item, "createTime", stamp)
+                        # pro29q: backdate age gates too (EBS perf needs >=14d).
+                        if fixture_tag(item, "pro29f") or fixture_tag(item, "pro29p") or fixture_tag(item, "pro29q"):
+                            set_child(item, "launchTime", stamp)
+                            # Moto sends no billing code; a Linux On-Demand instance has these.
+                            set_child(item, "usageOperation", "RunInstances")
+                            set_child(item, "platformDetails", "Linux/UNIX")
+                            if fixture_tag(item, "pro29p"):
+                                set_child(item, "architecture", "x86_64")
+                        continue
+                    if action == "DescribeVolumes" and item.find(q("volumeId")) is not None:
+                        if fixture_tag(item, "pro29f") or fixture_tag(item, "pro29q"):
+                            set_child(item, "createTime", stamp)
                 patched = ET.tostring(root, encoding="unicode").encode()
                 return Response(
                     patched,
@@ -825,6 +1735,78 @@ def fixture_dispatch(self, environ, start_response):
                 pro29j_pc.pop((fn, qual), None)
                 return Response("", status=204)(environ, start_response)
 
+    # pro 11-29o: EMR Get/PutAutoTerminationPolicy (moto 5.2.5: 500). When the
+    # fixture exists, answer for every cluster in the fixture region so a skip
+    # on the base e2e-emr cluster does not make emr-no-auto-termination unread
+    # for the whole region (Meta Sources include GetAutoTerminationPolicy).
+    if (pro29o_fixture() and f"/{fixture_region}/elasticmapreduce/" in authorization
+            and request.method == "POST"):
+        amz = request.headers.get("X-Amz-Target", "")
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        if amz.endswith("GetAutoTerminationPolicy") or amz.endswith("PutAutoTerminationPolicy"):
+            params = json.loads(body or b"{}")
+            cid = params.get("ClusterId", "")
+            emr = emr_backends[fixture_account][fixture_region]
+            # Every cluster in the fixture region (the base e2e-emr one too): this
+            # stores each cluster's policy as AWS does, and a 500 on any cluster
+            # would make the check unread for the region, so the fix would never
+            # resolve in the full suite (narrowing it to e2e-pro29o- broke that).
+            if cid in emr.clusters:
+                if amz.endswith("PutAutoTerminationPolicy"):
+                    pol = params.get("AutoTerminationPolicy") or {}
+                    pro29o_emr_auto_term[cid] = pol
+                    return Response("{}", content_type="application/x-amz-json-1.1")(
+                        environ, start_response)
+                # Get: empty object when no policy (AWS omits AutoTerminationPolicy).
+                if cid in pro29o_emr_auto_term and pro29o_emr_auto_term[cid]:
+                    return Response(json.dumps({"AutoTerminationPolicy": pro29o_emr_auto_term[cid]}),
+                                    content_type="application/x-amz-json-1.1")(environ, start_response)
+                return Response("{}", content_type="application/x-amz-json-1.1")(
+                    environ, start_response)
+
+    # pro 11-29o: OpenSearch DescribeReservedInstances (moto has none). Empty list
+    # so reserved() is not unread and sizing stays priced.
+    if (pro29o_fixture() and request.method == "GET"
+            and request.path.rstrip("/").endswith("/2021-01-01/opensearch/reservedInstances")
+            and f"/{fixture_region}/es/" in authorization):
+        return Response(json.dumps({"ReservedInstances": []}), content_type="application/json")(
+            environ, start_response)
+
+    # pro 11-29o: Redshift DescribeNodeConfigurationOptions (moto has none) and
+    # DescribeReservedNodes (empty success so sizing is priced).
+    if (pro29o_fixture() and request.path == "/" and request.method == "POST"
+            and f"/{fixture_region}/redshift/" in authorization
+            and request.mimetype == "application/x-www-form-urlencoded"):
+        body = request.get_data()
+        environ["wsgi.input"] = BytesIO(body)
+        qs = parse_qs(body.decode())
+        action = qs.get("Action", [""])[0]
+        if action == "DescribeReservedNodes":
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<DescribeReservedNodesResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">'
+                "<DescribeReservedNodesResult><ReservedNodes/></DescribeReservedNodesResult>"
+                "<ResponseMetadata><RequestId>e2e-pro29o-rs-ri</RequestId></ResponseMetadata>"
+                "</DescribeReservedNodesResponse>")
+            return Response(xml, content_type="application/xml")(environ, start_response)
+        if action == "DescribeNodeConfigurationOptions":
+            cid = qs.get("ClusterIdentifier", [""])[0]
+            if cid.startswith("e2e-pro29o-"):
+                # 4×ra3.xlplus → 3×ra3.xlplus with disk headroom (sizing loader).
+                xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<DescribeNodeConfigurationOptionsResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">'
+                    "<DescribeNodeConfigurationOptionsResult><NodeConfigurationOptionList>"
+                    "<NodeConfigurationOption><NodeType>ra3.xlplus</NodeType>"
+                    "<NumberOfNodes>3</NumberOfNodes>"
+                    "<EstimatedDiskUtilizationPercent>30.0</EstimatedDiskUtilizationPercent>"
+                    "</NodeConfigurationOption>"
+                    "</NodeConfigurationOptionList></DescribeNodeConfigurationOptionsResult>"
+                    "<ResponseMetadata><RequestId>e2e-pro29o-rs-opts</RequestId></ResponseMetadata>"
+                    "</DescribeNodeConfigurationOptionsResponse>")
+                return Response(xml, content_type="application/xml")(environ, start_response)
+
     return dispatch(self, environ, start_response)
 
 DomainDispatcherApplication.__call__ = fixture_dispatch
@@ -877,6 +1859,120 @@ def init_pro29h_cache_cluster(self, *args, **kwargs):
     if getattr(self, "cache_cluster_id", "").startswith("e2e-pro29h-"):
         self.cache_cluster_create_time = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=40)
 CacheCluster.__init__ = init_pro29h_cache_cluster
+
+# Brand-new moto Resolver endpoints fail the 30-day idle window for pro 11-29k.
+init_resolver = ResolverEndpoint.__init__
+def init_pro29k_resolver(self, *args, **kwargs):
+    init_resolver(self, *args, **kwargs)
+    if getattr(self, "name", "").startswith("e2e-pro29k-"):
+        self.creation_time = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+ResolverEndpoint.__init__ = init_pro29k_resolver
+
+# pro 11-29m: MQ brokers need Created before the 14-day idle window.
+init_mq_broker = Broker.__init__
+def init_pro29m_mq(self, *args, **kwargs):
+    init_mq_broker(self, *args, **kwargs)
+    if str(getattr(self, "name", "")).startswith("e2e-pro29m-"):
+        self.created = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=40)
+        # ListBrokers shape names BrokerState; keep a snake alias next to state.
+        self.broker_state = self.state
+        self.broker_id = self.id
+        self.broker_name = self.name
+        self.broker_arn = self.arn
+Broker.__init__ = init_pro29m_mq
+
+# pro 11-29m: moto MSK stays CREATING and ListClusters omits BrokerNodeGroupInfo.
+create_msk = KafkaBackend.create_cluster
+def create_pro29m_msk(self, *args, **kwargs):
+    arn, name, state = create_msk(self, *args, **kwargs)
+    if name.startswith("e2e-pro29m-"):
+        c = self.clusters[arn]
+        c.state = "ACTIVE"
+        c.creation_time = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+        bg = dict(c.broker_node_group_info or {})
+        # Normalize to the camelCase ListClusters ClusterInfo shape the Go SDK reads.
+        if "InstanceType" in bg and "instanceType" not in bg:
+            bg["instanceType"] = bg["InstanceType"]
+        if "ClientSubnets" in bg and "clientSubnets" not in bg:
+            bg["clientSubnets"] = bg["ClientSubnets"]
+        storage = bg.get("storageInfo") or bg.get("StorageInfo")
+        if storage and "StorageInfo" in bg and "storageInfo" not in bg:
+            ebs = storage.get("ebsStorageInfo") or storage.get("EbsStorageInfo") or {}
+            if "VolumeSize" in ebs and "volumeSize" not in ebs:
+                ebs = {**ebs, "volumeSize": ebs["VolumeSize"]}
+            bg["storageInfo"] = {"ebsStorageInfo": ebs}
+        if not (bg.get("storageInfo") or bg.get("StorageInfo")):
+            bg["storageInfo"] = {"ebsStorageInfo": {"volumeSize": 100}}
+        c.broker_node_group_info = bg
+        return arn, name, "ACTIVE"
+    return arn, name, state
+KafkaBackend.create_cluster = create_pro29m_msk
+
+list_msk = KafkaBackend.list_clusters
+def list_pro29m_msk(self, cluster_name_filter=None):
+    out = []
+    for cluster in self.clusters.values():
+        if cluster_name_filter and not cluster.cluster_name.startswith(cluster_name_filter):
+            continue
+        if cluster.cluster_name.startswith("e2e-pro29m-"):
+            out.append(self.describe_cluster(cluster.arn))
+        else:
+            out.append({
+                "clusterArn": cluster.arn,
+                "clusterName": cluster.cluster_name,
+                "state": cluster.state,
+                "creationTime": cluster.creation_time,
+                "clusterType": cluster.cluster_type,
+            })
+    return out
+KafkaBackend.list_clusters = list_pro29m_msk
+
+# pro 11-29m: moto Snapshot lacks OwnerAccount / incremental size / old create time.
+init_rs_snap = Snapshot.__init__
+def init_pro29m_rs_snap(self, *args, **kwargs):
+    init_rs_snap(self, *args, **kwargs)
+    if str(getattr(self, "snapshot_identifier", "")).startswith("e2e-pro29m-"):
+        self.create_time = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=40)
+        self.snapshot_create_time = self.create_time
+        self.actual_incremental_backup_size_in_mega_bytes = 10240.0
+        self.owner_account = fixture_account
+        self.snapshot_arn = (
+            f"arn:aws:redshift:{self.region}:{self.account_id}:snapshot:"
+            f"{self.cluster_identifier}/{self.snapshot_identifier}"
+        )
+Snapshot.__init__ = init_pro29m_rs_snap
+
+# pro 11-29n: brand-new RDS proxies fail the Created-before-window gate.
+init_db_proxy = DBProxy.__init__
+def init_pro29n_proxy(self, *args, **kwargs):
+    init_db_proxy(self, *args, **kwargs)
+    if str(getattr(self, "db_proxy_name", "")).startswith("e2e-pro29n-"):
+        self.created_date = datetime.now(timezone.utc) - timedelta(days=40)
+DBProxy.__init__ = init_pro29n_proxy
+
+# pro 11-29o: redshift-oversized skips clusters Created after the metrics window
+# start (yesterday 00:00 UTC with -usage-days 0). Backdate e2e-pro29o- only.
+init_rs_cluster = RedshiftCluster.__init__
+def init_pro29o_rs(self, *args, **kwargs):
+    init_rs_cluster(self, *args, **kwargs)
+    if str(getattr(self, "cluster_identifier", "")).startswith("e2e-pro29o-"):
+        self.create_time = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=40)
+RedshiftCluster.__init__ = init_pro29o_rs
+
+# pro 11-29o: moto's MemoryDBCluster does `num_replicas_per_shard or 1`, so an
+# explicit 0 (single-node shard) becomes 1. Restore 0 for e2e-pro29o- only.
+init_mdb_cluster = MemoryDBCluster.__init__
+def init_pro29o_mdb(self, *args, **kwargs):
+    want_zero = kwargs.get("num_replicas_per_shard") == 0
+    if want_zero:
+        kwargs = {**kwargs, "num_replicas_per_shard": 1}
+    init_mdb_cluster(self, *args, **kwargs)
+    name = str(getattr(self, "cluster_name", "") or "")
+    if name.startswith("e2e-pro29o-") and want_zero:
+        self.num_replicas_per_shard = 0
+        self.shards = self.get_shard_details()
+        self.availability_mode = "SingleAZ"
+MemoryDBCluster.__init__ = init_pro29o_mdb
 
 main(["-H", "127.0.0.1", "-p", sys.argv[1]])
 PYMOTO
@@ -1542,4 +2638,12 @@ PY
   . scripts/e2e-pro29h.sh
   . scripts/e2e-pro29i.sh
   . scripts/e2e-pro29j.sh
+  . scripts/e2e-pro29k.sh
+  . scripts/e2e-pro29l.sh
+  . scripts/e2e-pro29m.sh
+  . scripts/e2e-pro29n.sh
+  . scripts/e2e-pro29o.sh
+  . scripts/e2e-pro29p.sh
+  . scripts/e2e-pro29q.sh
+  . scripts/e2e-pro29r.sh
 fi

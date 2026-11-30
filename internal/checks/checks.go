@@ -188,6 +188,7 @@ var All = []Check{
 	{"tgw-vpc-peering", "Transit Gateways that only join two VPCs", nil, license.PlanPro},
 	{"endpoint-extra-zones", "Interface endpoints in zones nothing in the VPC runs in", nil, license.PlanPro},
 	{"nat-share-nonprod", "Non-production NAT gateways cheaper to share with another zone", nil, license.PlanPro},
+	{"data-transfer-spend", "Data-transfer charges by kind and region, from your bill", nil, license.PlanPro},
 	{"quiet-load-balancer", "Load balancers with targets but no traffic", nil, license.PlanPro},
 	{"eks-extended-support", "EKS clusters paying for extended support", nil, license.PlanPro},
 	{"rds-extended-support", "RDS and Aurora on engine versions past standard support", nil, license.PlanPro},

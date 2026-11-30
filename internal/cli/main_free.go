@@ -114,6 +114,7 @@ func recordAuroraStorageTypes(*inventory.Region, map[string]map[string]string)  
 func recordCacheGroupEngines(*inventory.Region, map[string]map[string]string)                 {}
 func recordS3BucketTiering(*inventory.Region, map[string]map[string]report.S3BucketTiering)   {}
 func recordNATShareAssets(*inventory.Region, map[string]report.NATShareAssets)                {}
+func recordNATTraffic(*inventory.Region, map[string]inventory.NATTraffic)                     {}
 func recordDynamoDBBilling(*inventory.Region, map[string]map[string]string)                   {}
 func recordFlowLogIDs(*inventory.Region, map[string]map[string]bool)                          {}
 func recordECSClusterCounts(*inventory.Region, map[string]map[string]int)                     {}
@@ -128,7 +129,7 @@ func loadPaid(context.Context, aws.Config, *inventory.Region, checks.Options, st
 }
 
 // paidAccount: source builds have no account-wide paid findings.
-func paidAccount(_ context.Context, _ aws.Config, _ settings, _ string, _ []string, findings []checks.Finding, cliffs []checks.Cliff, skipped []inventory.Skip, _ map[string]map[string]string) ([]checks.Finding, []checks.Cliff, []inventory.Skip, []string, int, map[string]string) {
+func paidAccount(_ context.Context, _ aws.Config, _ settings, _ string, _ []string, findings []checks.Finding, cliffs []checks.Cliff, skipped []inventory.Skip, _ map[string]map[string]string, _ map[string]inventory.NATTraffic) ([]checks.Finding, []checks.Cliff, []inventory.Skip, []string, int, map[string]string) {
 	return findings, cliffs, skipped, nil, 0, nil
 }
 

@@ -241,6 +241,7 @@ Resources:
                   - es:DescribeReservedInstances
                   - redshift:DescribeReservedNodes
                   - savingsplans:DescribeSavingsPlans
+                  - ce:GetCostAndUsage
                   - ce:GetReservationUtilization
                   - ce:GetSavingsPlansUtilizationDetails
                   - elasticmapreduce:ListClusters

@@ -156,7 +156,7 @@ func runDefault(args []string) int {
 	minLogGiB := fs.Float64("min-log-gib", 1, "list never-expiring log groups this big one by one (smaller ones are grouped)")
 	usageDays := fs.Int("usage-days", 14, "Pro: days of CloudWatch usage to judge a resource by (and its minimum age)")
 	minIngest := fs.Float64("min-ingest-gib", 10, "Pro: list log groups ingesting at least this many GiB a month")
-	noCostExplorer := fs.Bool("no-cost-explorer", false, "Pro: skip Cost Explorer utilization reads for underused commitments (~$0.01 per request)")
+	noCostExplorer := fs.Bool("no-cost-explorer", false, "Pro: skip the Cost Explorer reads (underused commitments, data-transfer spend; ~$0.01 per request)")
 	concurrency := fs.Int("concurrency", 6, "regions scanned at the same time")
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up after this long")
 	licenseFlag := fs.String("license", "", "Pro/Team license key, or a file holding it (default: $"+license.EnvVar+", then <config dir>/costhound/license)")
@@ -478,7 +478,7 @@ func loadBuckets(ctx context.Context, cfg aws.Config, regions []string) bucketsB
 	return out
 }
 
-func scan(ctx context.Context, cfg aws.Config, account string, regions []string, o checks.Options, workers int, buckets bucketsByRegion, owners owner.Keys, natShareAssets map[string]report.NATShareAssets, rdsDeployments map[string]map[string]report.RDSDeployment, eksNodes map[string]map[string]int, offHoursASGs map[string]map[string]report.OffHoursASGState) ([]checks.Finding, []checks.Cliff, []checks.Option, []inventory.Skip, map[string]string, []string, []string, []string, map[string]map[string]string, map[string]inventory.NodeGroup, map[string]inventory.Warehouse, map[string]map[string]report.EC2SQLServerInstance, map[string]map[string]report.EBSVolumePerformance, map[string]map[string]string, map[string]map[string]int, map[string]map[string]string, map[string]map[string]string, map[string]int, map[string]map[string]string, map[string]report.EKSNodeGroupLists, map[string]map[string]bool, map[string]map[string]report.S3BucketTiering, map[string]map[string]bool) {
+func scan(ctx context.Context, cfg aws.Config, account string, regions []string, o checks.Options, workers int, buckets bucketsByRegion, owners owner.Keys, natShareAssets map[string]report.NATShareAssets, rdsDeployments map[string]map[string]report.RDSDeployment, eksNodes map[string]map[string]int, offHoursASGs map[string]map[string]report.OffHoursASGState, natTraffic map[string]inventory.NATTraffic) ([]checks.Finding, []checks.Cliff, []checks.Option, []inventory.Skip, map[string]string, []string, []string, []string, map[string]map[string]string, map[string]inventory.NodeGroup, map[string]inventory.Warehouse, map[string]map[string]report.EC2SQLServerInstance, map[string]map[string]report.EBSVolumePerformance, map[string]map[string]string, map[string]map[string]int, map[string]map[string]string, map[string]map[string]string, map[string]int, map[string]map[string]string, map[string]report.EKSNodeGroupLists, map[string]map[string]bool, map[string]map[string]report.S3BucketTiering, map[string]map[string]bool) {
 	var (
 		mu          sync.Mutex
 		findings    []checks.Finding
@@ -626,6 +626,7 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 				recordFlowLogIDs(inv, flowLogIDs)
 				recordS3BucketTiering(inv, s3Tiering)
 				recordNATShareAssets(inv, natShareAssets)
+				recordNATTraffic(inv, natTraffic)
 				recordRDSDeployments(inv, rdsDeployments)
 				recordECSClusterCounts(inv, ecsCounts)
 				recordEKSNodeGroups(inv, eksGroups)
@@ -754,7 +755,8 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	rdsDeployments := map[string]map[string]report.RDSDeployment{}
 	eksNodes := map[string]map[string]int{}                         // account/region → EKS cluster → running nodes
 	offHoursASGs := map[string]map[string]report.OffHoursASGState{} // account/region → Auto Scaling group → schedule, non-production tag
-	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, regions, st.o, st.concurrency, loadBuckets(ctx, cfg, regions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs)
+	natTraffic := map[string]inventory.NATTraffic{}                 // region → NAT gateway bytes CloudWatch measured (data-transfer-spend)
+	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, regions, st.o, st.concurrency, loadBuckets(ctx, cfg, regions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, natTraffic)
 	gf, gs, gu, g := globalFindings(ctx, cfg, st.o, st.owners)
 	// Orphan alarms a Route 53 health check reads are left out, now that the health checks are read.
 	var hcParked []string
@@ -764,7 +766,7 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	findings, skipped = append(findings, af...), append(skipped, as...)
 	paid := license.Rank(st.o.Plan) >= license.Rank(license.PlanPro)
 	var parked []string
-	findings, cliffs, skipped, parked, ceReq, activeCommitments := paidAccount(ctx, cfg, st, account, regions, findings, cliffs, skipped, asgMembers) // paid plans: the hub, commitments, Savings Plans
+	findings, cliffs, skipped, parked, ceReq, activeCommitments := paidAccount(ctx, cfg, st, account, regions, findings, cliffs, skipped, asgMembers, natTraffic) // paid plans: the hub, commitments, Savings Plans
 	if ceReq > 0 {
 		fmt.Fprintln(os.Stderr, inventory.CostExplorerNote(ceReq))
 	}

@@ -200,6 +200,7 @@ var noTagRef = map[string]string{
 	"rds-orphan-snapshot":          "a finding sums up the snapshots of a deleted database",
 	"backup-orphans":               "its resource is deleted",
 	"custom-metrics":               "a finding is about a metric namespace",
+	"data-transfer-spend":          "Cost Explorer rows come from the bill: a finding sums up a kind of transfer across a region",
 	"cost-hub":                     "Cost Optimization Hub findings come from outside the region scan",
 	"compute-optimizer":            "Compute Optimizer findings come from outside the region scan",
 	"commitment-underused":         "Cost Explorer utilization rows come from the bill, not a resource scan",
