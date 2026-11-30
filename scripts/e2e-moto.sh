@@ -828,10 +828,144 @@ def pro29v_dispatch(request, authorization):
         return Response(data, content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})
     return Response(json.dumps(result, default=lambda value: value.timestamp()), content_type=content_type)
 
+def pro29x_instance(name):
+    ec2 = ec2_backends[fixture_account][fixture_region]
+    return next((ec2.get_instance_by_id(ident) for ident, tags in ec2.tags.items()
+                 if tags.get("e2e-fixture") == "pro29x" and tags.get("Name") == f"e2e-pro29x-{name}"), None)
+
+
+pro29x_co_model = get_session().get_service_model("compute-optimizer")
+pro29x_co_path = "/service/ComputeOptimizerService/operation/"
+pro29x_co_lists = {
+    "GetIdleRecommendations": "idleRecommendations",
+    "GetAutoScalingGroupRecommendations": "autoScalingGroupRecommendations",
+    "GetEC2InstanceRecommendations": "instanceRecommendations",
+    "GetEBSVolumeRecommendations": "volumeRecommendations",
+    "GetLambdaFunctionRecommendations": "lambdaFunctionRecommendations",
+    "GetRDSDatabaseRecommendations": "rdsDBRecommendations",
+    "GetECSServiceRecommendations": "ecsServiceRecommendations",
+}
+pro29x_hub_rec = "e2e-pro29x-rightsize"
+pro29x_hub_current = "m7g.xlarge"
+pro29x_hub_target = "c7g.large"
+
+
+def pro29x_dispatch(request, authorization):
+    # These APIs are account-wide. Gate them on the suite's dummy AWS
+    # account and us-east-1 plus the exact name/tag of a moto EC2 marker.
+    # The Hub marker turns enrollment on. Resizing keeps the markers and
+    # the reads live, so fixed scans see an empty list instead of a skip.
+    scope = authorization.split(",", 1)[0].split("/")
+    if (request.method != "POST" or len(scope) != 5 or not scope[0].endswith(" Credential=test")
+            or scope[2] != fixture_region or scope[4] != "aws4_request"):
+        return None
+    service = scope[3]
+    if service not in ("compute-optimizer", "cost-optimization-hub", "savingsplans", "ce"):
+        return None
+    compute = pro29x_instance("compute")
+    hub = pro29x_instance("hub")
+    if compute is None and hub is None:
+        return None
+
+    if (service == "compute-optimizer" and request.path.startswith(pro29x_co_path)
+            and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"):
+        # The pinned Go SDK uses Smithy RPC v2 CBOR (see request_snapshot).
+        op = request.path.removeprefix(pro29x_co_path)
+        if op == "GetEnrollmentStatus":
+            result = {"status": "Active"}
+        elif op in pro29x_co_lists:
+            rows = []
+            if (op == "GetEC2InstanceRecommendations" and compute is not None
+                    and compute.is_running() and compute.instance_type == "t4g.medium"):
+                arn = pro29v_arn("ec2", f"instance/{compute.id}")
+                rows.append({
+                    "instanceArn": arn, "accountId": fixture_account, "finding": "Overprovisioned",
+                    "currentInstanceType": compute.instance_type, "lookBackPeriodInDays": 14.0,
+                    "recommendationOptions": [{
+                        "rank": 1, "instanceType": "t4g.small", "performanceRisk": 0.5,
+                        "savingsOpportunity": {"estimatedMonthlySavings": {"currency": "USD", "value": 12.26}},
+                        "savingsOpportunityAfterDiscounts": {
+                            "estimatedMonthlySavings": {"currency": "USD", "value": 10.25}},
+                    }],
+                })
+            result = {pro29x_co_lists[op]: rows}
+        else:
+            return None
+        shape = pro29x_co_model.operation_model(op).output_shape
+        body = cw_serializer._serialize_body_params(result, shape)
+        return Response(body, content_type="application/cbor", headers={"Smithy-Protocol": "rpc-v2-cbor"})
+
+    target = request.headers.get("X-Amz-Target", "")
+    if service == "cost-optimization-hub" and request.path == "/":
+        content_type = "application/x-amz-json-1.0"
+        if target == "CostOptimizationHubService.ListRecommendations" and hub is None:
+            return Response(json.dumps({"__type": "AccessDeniedException", "message": "Account is not enrolled"}),
+                            status=403, content_type=content_type)
+        rec = None
+        if hub is not None and hub.is_running() and hub.instance_type == pro29x_hub_current:
+            arn = pro29v_arn("ec2", f"instance/{hub.id}")
+            rec = {
+                "recommendationId": pro29x_hub_rec, "region": fixture_region, "accountId": fixture_account,
+                "resourceId": arn, "resourceArn": arn, "currentResourceType": "Ec2Instance",
+                "recommendedResourceType": "Ec2Instance", "actionType": "Rightsize",
+                "estimatedMonthlySavings": 55.25, "estimatedMonthlyCost": 100.0, "currencyCode": "USD",
+                "implementationEffort": "Low", "source": "ComputeOptimizer", "restartNeeded": True,
+                "rollbackPossible": True, "recommendationLookbackPeriodInDays": 14,
+            }
+        if target == "CostOptimizationHubService.ListRecommendations":
+            rows = [] if rec is None else [dict(rec, currentResourceSummary=pro29x_hub_current,
+                                                recommendedResourceSummary=pro29x_hub_target)]
+            return Response(json.dumps({"items": rows}), content_type=content_type)
+        if target == "CostOptimizationHubService.GetRecommendation" and rec is not None:
+            body = request.get_data()
+            request.environ["wsgi.input"] = BytesIO(body)
+            if json.loads(body).get("recommendationId") == pro29x_hub_rec:
+                rec["recommendedResourceDetails"] = {
+                    "ec2Instance": {"configuration": {"instance": {"type": pro29x_hub_target}}},
+                }
+                return Response(json.dumps(rec), content_type=content_type)
+
+    if hub is not None:
+        # A one-year active plan joins by ARN. CE omits the plan type and
+        # hourly commitment so the finding has to read DescribeSavingsPlans.
+        start = hub.launch_time.replace(tzinfo=timezone.utc) - timedelta(days=60)
+        end = start + timedelta(days=365)
+        plan_id = "e2e-pro29x-plan"
+        arn = f"arn:aws:savingsplans::{fixture_account}:savingsplan/{plan_id}"
+        family = pro29x_hub_target.split(".")[0]
+        hourly = "0.05"
+        if service == "savingsplans" and request.path == "/DescribeSavingsPlans":
+            tags = ec2_backends[fixture_account][fixture_region].tags[hub.id]
+            plan = {
+                "savingsPlanArn": arn, "savingsPlanId": plan_id, "state": "active",
+                "savingsPlanType": "EC2Instance", "start": start.isoformat(), "end": end.isoformat(),
+                "region": fixture_region, "ec2InstanceFamily": family, "currency": "USD", "commitment": hourly,
+                "termDurationInSeconds": 365 * 86400, "tags": dict(tags, Name=plan_id),
+            }
+            return Response(json.dumps({"savingsPlans": [plan]}), content_type="application/json")
+        if service == "ce" and request.path == "/" and target == "AWSInsightsIndexService.GetSavingsPlansUtilizationDetails":
+            period = request.get_json(force=True)["TimePeriod"]
+            total = float(hourly) * 720
+            covered = hub.is_running() and hub.instance_type.split(".")[0] == family
+            used = total if covered else 0.0
+            row = {"SavingsPlanArn": arn, "Attributes": {"EndDateTime": end.isoformat()}, "Utilization": {
+                "TotalCommitment": f"{total:.2f}", "UsedCommitment": f"{used:.2f}",
+                "UnusedCommitment": f"{total - used:.2f}", "UtilizationPercentage": "100" if covered else "0",
+            }}
+            return Response(json.dumps({"TimePeriod": period, "SavingsPlansUtilizationDetails": [row]}),
+                            content_type="application/x-amz-json-1.1")
+    elif service == "savingsplans" and request.path == "/DescribeSavingsPlans":
+        return Response('{"savingsPlans": []}', content_type="application/json")
+    return None
+
+
 def fixture_dispatch(self, environ, start_response):
     request = Request(environ)
     authorization = request.headers.get("Authorization", "")
     result = pro29v_dispatch(request, authorization)
+    if result is not None:
+        return result(environ, start_response)
+    result = pro29x_dispatch(request, authorization)
     if result is not None:
         return result(environ, start_response)
     # CloudHSM V2 moto serves JSON 1.1, while Go DescribeClusters uses CBOR.
@@ -1204,7 +1338,8 @@ def fixture_dispatch(self, environ, start_response):
         aurora = rds.clusters.get("e2e-pro29d-aurora")
         pro29i = pro29i_fixture()
         pro29n = pro29n_fixture()
-        if resize is not None or aurora is not None or pro29i or pro29n:
+        pro29x = pro29x_instance("compute") is not None and "Credential=test/" in authorization
+        if resize is not None or aurora is not None or pro29i or pro29n or pro29x:
             body = request.get_data()
             action = parse_qs(body.decode()).get("Action", [""])[0]
             # Leave Moto's own Query parser the original request body.
@@ -1231,7 +1366,7 @@ def fixture_dispatch(self, environ, start_response):
             idle_cl = rds.clusters.get("e2e-pro29i-cluster")
             if action == "DescribeDBClusters" and idle_cl is not None:
                 idle_cl.cluster_create_time = idle_cl.created - timedelta(days=7)
-            if action == "DescribeReservedDBInstances" and (resize is not None or pro29i):
+            if action == "DescribeReservedDBInstances" and (resize is not None or pro29i or pro29x):
                 # Moto lacks this operation. The fixtures have no RI.
                 body = (
                     '<DescribeReservedDBInstancesResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/">'
@@ -2060,7 +2195,8 @@ def fixture_dispatch(self, environ, start_response):
         environ["wsgi.input"] = BytesIO(body)
         action = parse_qs(body.decode()).get("Action", [""])[0]
         ec = elasticache_backends[fixture_account][fixture_region]
-        if action == "DescribeReservedCacheNodes" and pro29h_fixture():
+        if action == "DescribeReservedCacheNodes" and (pro29h_fixture() or (
+                "Credential=test/" in authorization and pro29x_instance("compute") is not None)):
             body_xml = (
                 '<DescribeReservedCacheNodesResponse xmlns="http://elasticache.amazonaws.com/doc/2015-02-02/">'
                 "<DescribeReservedCacheNodesResult><ReservedCacheNodes/></DescribeReservedCacheNodesResult>"
@@ -2219,19 +2355,21 @@ def fixture_dispatch(self, environ, start_response):
                 return Response("{}", content_type="application/x-amz-json-1.1")(
                     environ, start_response)
 
-    # pro 11-29o: OpenSearch DescribeReservedInstances (moto has none). Empty list
-    # so reserved() is not unread and sizing stays priced.
-    if (pro29o_fixture() and request.method == "GET"
+    # OpenSearch DescribeReservedInstances (moto has none). Empty list so
+    # sizing stays priced and 29x can verify the Savings Plan independently of RIs.
+    if (request.method == "GET"
             and request.path.rstrip("/").endswith("/2021-01-01/opensearch/reservedInstances")
-            and f"/{fixture_region}/es/" in authorization):
+            and f"/{fixture_region}/es/" in authorization
+            and (pro29o_fixture() or ("Credential=test/" in authorization and pro29x_instance("compute") is not None))):
         return Response(json.dumps({"ReservedInstances": []}), content_type="application/json")(
             environ, start_response)
 
     # pro 11-29o: Redshift DescribeNodeConfigurationOptions (moto has none) and
     # DescribeReservedNodes (empty success so sizing is priced).
-    if (pro29o_fixture() and request.path == "/" and request.method == "POST"
+    if (request.path == "/" and request.method == "POST"
             and f"/{fixture_region}/redshift/" in authorization
-            and request.mimetype == "application/x-www-form-urlencoded"):
+            and request.mimetype == "application/x-www-form-urlencoded"
+            and (pro29o_fixture() or ("Credential=test/" in authorization and pro29x_instance("compute") is not None))):
         body = request.get_data()
         environ["wsgi.input"] = BytesIO(body)
         qs = parse_qs(body.decode())
@@ -2244,7 +2382,7 @@ def fixture_dispatch(self, environ, start_response):
                 "<ResponseMetadata><RequestId>e2e-pro29o-rs-ri</RequestId></ResponseMetadata>"
                 "</DescribeReservedNodesResponse>")
             return Response(xml, content_type="application/xml")(environ, start_response)
-        if action == "DescribeNodeConfigurationOptions":
+        if action == "DescribeNodeConfigurationOptions" and pro29o_fixture():
             cid = qs.get("ClusterIdentifier", [""])[0]
             if cid.startswith("e2e-pro29o-"):
                 # 4×ra3.xlplus → 3×ra3.xlplus with disk headroom (sizing loader).
@@ -3105,4 +3243,5 @@ PY
   . scripts/e2e-pro29s.sh
   . scripts/e2e-pro29u.sh
   . scripts/e2e-pro29v.sh
+  . scripts/e2e-pro29x.sh
 fi
