@@ -969,6 +969,337 @@ def pro29x_dispatch(request, authorization):
     return None
 
 
+# Moto 5.2.5 has no Lightsail or Global Accelerator backend, and no Client VPN
+# EC2 actions. Keep CLI writes and scanner reads on the same fixture records.
+# List/describe stay readable after the last delete so fixes resolve.
+pro29w_active = set()
+pro29w_tags = {}
+pro29w_lbs = {}
+pro29w_accelerators = {}
+pro29w_listeners = {}
+pro29w_groups = {}
+pro29w_cvpns = {}
+pro29w_assocs = {}
+
+def pro29w_mark(service, name, tags):
+    if not name.startswith("e2e-pro29w-") or tags.get("e2e-fixture") != "pro29w":
+        return False
+    pro29w_active.add(service)
+    return True
+
+def pro29w_lightsail(operation, params):
+    if operation == "CreateLoadBalancer":
+        name = params["loadBalancerName"]
+        tags = {t["key"]: t["value"] for t in params.get("tags", [])}
+        arn = f"arn:aws:lightsail:{fixture_region}:{fixture_account}:LoadBalancer/{name}"
+        if pro29w_mark("lightsail", name, tags):
+            record = {"name": name, "arn": arn, "state": "active", "instanceHealthSummary": [],
+                      "instancePort": params.get("instancePort", 80), "resourceType": "LoadBalancer",
+                      "tags": [{"key": k, "value": v} for k, v in tags.items()]}
+            pro29w_lbs[name] = record
+            pro29w_tags[arn] = tags
+            pro29w_tags[name] = tags
+            return {"operations": [{"id": uuid4().hex, "resourceName": name, "resourceType": "LoadBalancer",
+                                    "operationType": "CreateLoadBalancer", "status": "Succeeded", "isTerminal": True}]}
+    # Answer Get* for every scan once Lightsail has been touched (empty until create).
+    if "lightsail" in pro29w_active or operation in ("GetInstances", "GetStaticIps", "GetDisks", "GetLoadBalancers"):
+        if operation == "GetInstances":
+            pro29w_active.add("lightsail")
+            return {"instances": []}
+        if operation == "GetStaticIps":
+            pro29w_active.add("lightsail")
+            return {"staticIps": []}
+        if operation == "GetDisks":
+            pro29w_active.add("lightsail")
+            return {"disks": []}
+        if operation == "GetLoadBalancers":
+            pro29w_active.add("lightsail")
+            return {"loadBalancers": list(pro29w_lbs.values())}
+        if operation == "GetBundles":
+            return {"bundles": []}
+    record = pro29w_lbs.get(params.get("loadBalancerName") or params.get("resourceName"))
+    if operation == "DeleteLoadBalancer" and record is not None:
+        del pro29w_lbs[record["name"]]
+        pro29w_tags.pop(record["arn"], None)
+        pro29w_tags.pop(record["name"], None)
+        return {"operations": [{"id": uuid4().hex, "resourceName": record["name"], "resourceType": "LoadBalancer",
+                                "operationType": "DeleteLoadBalancer", "status": "Succeeded", "isTerminal": True}]}
+    if operation == "TagResource":
+        name = params.get("resourceName") or ""
+        arn = params.get("resourceArn") or ""
+        tags = {t["key"]: t["value"] for t in params.get("tags", [])}
+        target = name if name in pro29w_tags else (arn if arn in pro29w_tags else None)
+        if target is not None:
+            pro29w_tags[target].update(tags)
+            if name in pro29w_lbs:
+                pro29w_lbs[name]["tags"] = [{"key": k, "value": v} for k, v in pro29w_tags[name].items()]
+                pro29w_tags[pro29w_lbs[name]["arn"]] = dict(pro29w_tags[name])
+            return {"operations": [{"id": uuid4().hex, "resourceName": name, "operationType": "TagResource",
+                                    "status": "Succeeded", "isTerminal": True}]}
+
+def pro29w_ga(operation, params):
+    # ListAccelerators is answered for every scan (empty until create): with the
+    # us-west-2 endpoint, earlier parts must not skip globalaccelerator:ListAccelerators.
+    if operation == "ListAccelerators":
+        pro29w_active.add("globalaccelerator")
+        return {"Accelerators": [{k: v for k, v in a.items() if k != "Tags"} for a in pro29w_accelerators.values()]}
+    if operation == "CreateAccelerator":
+        name = params["Name"]
+        tags = {t["Key"]: t["Value"] for t in params.get("Tags", [])}
+        ident = uuid4().hex
+        arn = f"arn:aws:globalaccelerator::{fixture_account}:accelerator/{ident}"
+        if pro29w_mark("globalaccelerator", name, tags):
+            # Quiet needs Created older than the usage window (checks/accelerator_pro.go).
+            created = datetime.now(timezone.utc) - timedelta(days=30)
+            record = {"AcceleratorArn": arn, "Name": name, "Enabled": bool(params.get("Enabled", True)),
+                      "Status": "DEPLOYED", "IpAddressType": params.get("IpAddressType", "IPV4"),
+                      "CreatedTime": created,
+                      "IpSets": [{"IpAddressFamily": "IPv4", "IpAddresses": ["198.51.100.10", "198.51.100.11"]}],
+                      "Tags": tags}
+            pro29w_accelerators[arn] = record
+            pro29w_tags[arn] = tags
+            return {"Accelerator": {k: v for k, v in record.items() if k != "Tags"}}
+    record = pro29w_accelerators.get(params.get("AcceleratorArn"))
+    if operation == "CreateListener" and record is not None:
+        listener_arn = record["AcceleratorArn"] + "/listener/" + uuid4().hex[:8]
+        listener = {"ListenerArn": listener_arn, "Protocol": params.get("Protocol", "TCP"),
+                    "PortRanges": params.get("PortRanges", [{"FromPort": 80, "ToPort": 80}]),
+                    "ClientAffinity": params.get("ClientAffinity", "NONE"),
+                    "AcceleratorArn": record["AcceleratorArn"]}
+        pro29w_listeners[listener_arn] = listener
+        return {"Listener": {k: v for k, v in listener.items() if k != "AcceleratorArn"}}
+    if operation == "ListListeners":
+        arn = params.get("AcceleratorArn")
+        return {"Listeners": [{k: v for k, v in l.items() if k != "AcceleratorArn"}
+                              for l in pro29w_listeners.values() if l["AcceleratorArn"] == arn]}
+    listener = pro29w_listeners.get(params.get("ListenerArn"))
+    if operation == "CreateEndpointGroup" and listener is not None:
+        group_arn = listener["ListenerArn"] + "/endpoint-group/" + uuid4().hex[:8]
+        endpoints = [{"EndpointId": e.get("EndpointId"), "Weight": e.get("Weight", 100),
+                      "HealthState": "HEALTHY"} for e in params.get("EndpointConfigurations", [])]
+        group = {"EndpointGroupArn": group_arn, "EndpointGroupRegion": params.get("EndpointGroupRegion", fixture_region),
+                 "EndpointDescriptions": endpoints, "ListenerArn": listener["ListenerArn"],
+                 "TrafficDialPercentage": params.get("TrafficDialPercentage", 100.0)}
+        pro29w_groups[group_arn] = group
+        return {"EndpointGroup": {k: v for k, v in group.items() if k != "ListenerArn"}}
+    if operation == "ListEndpointGroups":
+        listener_arn = params.get("ListenerArn")
+        return {"EndpointGroups": [{k: v for k, v in g.items() if k != "ListenerArn"}
+                                   for g in pro29w_groups.values() if g["ListenerArn"] == listener_arn]}
+    if operation == "UpdateAccelerator" and record is not None:
+        if "Enabled" in params:
+            record["Enabled"] = bool(params["Enabled"])
+        return {"Accelerator": {k: v for k, v in record.items() if k != "Tags"}}
+    if operation == "DeleteEndpointGroup" and params.get("EndpointGroupArn") in pro29w_groups:
+        del pro29w_groups[params["EndpointGroupArn"]]
+        return {}
+    if operation == "DeleteListener" and params.get("ListenerArn") in pro29w_listeners:
+        listener_arn = params["ListenerArn"]
+        for g_arn, g in list(pro29w_groups.items()):
+            if g["ListenerArn"] == listener_arn:
+                del pro29w_groups[g_arn]
+        del pro29w_listeners[listener_arn]
+        return {}
+    if operation == "DeleteAccelerator" and record is not None:
+        arn = record["AcceleratorArn"]
+        for l_arn, l in list(pro29w_listeners.items()):
+            if l["AcceleratorArn"] == arn:
+                for g_arn, g in list(pro29w_groups.items()):
+                    if g["ListenerArn"] == l_arn:
+                        del pro29w_groups[g_arn]
+                del pro29w_listeners[l_arn]
+        del pro29w_accelerators[arn]
+        pro29w_tags.pop(arn, None)
+        return {}
+    if operation == "TagResource":
+        arn = params.get("ResourceArn", "")
+        if arn in pro29w_tags:
+            for t in params.get("Tags", []):
+                pro29w_tags[arn][t["Key"]] = t["Value"]
+            if arn in pro29w_accelerators:
+                pro29w_accelerators[arn]["Tags"] = dict(pro29w_tags[arn])
+            return {}
+    if operation == "ListTagsForResource":
+        arn = params.get("ResourceArn", "")
+        if arn in pro29w_tags:
+            return {"Tags": [{"Key": k, "Value": v} for k, v in pro29w_tags[arn].items()]}
+
+def pro29w_cvpn_xml(action, params):
+    ns = "http://ec2.amazonaws.com/doc/2016-11-15/"
+
+    def tag_xml(tags):
+        items = "".join(f"<item><key>{k}</key><value>{v}</value></item>" for k, v in tags.items())
+        return f"<tagSet>{items}</tagSet>"
+
+    def wrap(inner):
+        return (f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<{action}Response xmlns="{ns}"><requestId>{uuid4()}</requestId>'
+                f"{inner}</{action}Response>")
+
+    if action == "CreateClientVpnEndpoint":
+        # TagSpecification.N.Tag.M.Key / Value (EC2 query protocol).
+        tags = {}
+        i = 1
+        while True:
+            key = params.get(f"TagSpecification.1.Tag.{i}.Key", [None])[0]
+            val = params.get(f"TagSpecification.1.Tag.{i}.Value", [None])[0]
+            if key is None:
+                key = params.get(f"TagSpecifications.1.Tag.{i}.Key", [None])[0]
+                val = params.get(f"TagSpecifications.1.Tag.{i}.Value", [None])[0]
+            if key is None:
+                break
+            tags[key] = val or ""
+            i += 1
+        # Fallback when tag serialization differs: the part's ClientCidrBlock.
+        if tags.get("e2e-fixture") != "pro29w" and params.get("ClientCidrBlock", [""])[0] == "10.91.0.0/22":
+            tags = {"e2e-fixture": "pro29w", "Name": "e2e-pro29w-cvpn"}
+        name = tags.get("Name", "e2e-pro29w-cvpn")
+        if not pro29w_mark("clientvpn", name, tags):
+            return None
+        cvpn_id = "cvpn-endpoint-" + uuid4().hex[:17]
+        # Idle needs Created older than the usage window (checks/tail.go).
+        created = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+        pro29w_cvpns[cvpn_id] = {
+            "id": cvpn_id, "status": "available", "created": created, "tags": tags,
+            "vpc": params.get("VpcId", [""])[0], "sg": params.get("SecurityGroupId.1", [""])[0],
+        }
+        return wrap(
+            f"<clientVpnEndpointId>{cvpn_id}</clientVpnEndpointId>"
+            f"<status><code>pending-associate</code></status>"
+            f"<dnsName>{cvpn_id}.prod.clientvpn.{fixture_region}.amazonaws.com</dnsName>")
+    if action == "DescribeClientVpnEndpoints":
+        # Always answer (empty until create) so earlier scans gain no skip.
+        pro29w_active.add("clientvpn")
+        wanted = []
+        i = 1
+        while True:
+            eid = params.get(f"ClientVpnEndpointId.{i}", [None])[0]
+            if eid is None:
+                break
+            wanted.append(eid)
+            i += 1
+        items = []
+        for eid, ep in pro29w_cvpns.items():
+            if wanted and eid not in wanted:
+                continue
+            items.append(
+                f"<item><clientVpnEndpointId>{eid}</clientVpnEndpointId>"
+                f"<description>{ep['tags'].get('Name', '')}</description>"
+                f"<status><code>{ep['status']}</code></status>"
+                f"<creationTime>{ep['created']}</creationTime>"
+                f"{tag_xml(ep['tags'])}</item>")
+        # botocore: ClientVpnEndpoints -> EndpointSet locationName=clientVpnEndpoint, member=item
+        return wrap(f"<clientVpnEndpoint>{''.join(items)}</clientVpnEndpoint>")
+    if action == "AssociateClientVpnTargetNetwork":
+        cvpn_id = params.get("ClientVpnEndpointId", [""])[0]
+        subnet = params.get("SubnetId", [""])[0]
+        if cvpn_id not in pro29w_cvpns:
+            return None
+        assoc_id = "cvpn-assoc-" + uuid4().hex[:17]
+        pro29w_assocs[assoc_id] = {"id": assoc_id, "endpoint": cvpn_id, "subnet": subnet, "status": "associated"}
+        pro29w_cvpns[cvpn_id]["status"] = "available"
+        return wrap(
+            f"<associationId>{assoc_id}</associationId>"
+            f"<status><code>associated</code></status>")
+    if action == "DescribeClientVpnTargetNetworks":
+        cvpn_id = params.get("ClientVpnEndpointId", [""])[0]
+        if cvpn_id not in pro29w_cvpns and "clientvpn" not in pro29w_active:
+            return None
+        items = []
+        for a in pro29w_assocs.values():
+            if a["endpoint"] != cvpn_id:
+                continue
+            items.append(
+                f"<item><associationId>{a['id']}</associationId>"
+                f"<clientVpnEndpointId>{a['endpoint']}</clientVpnEndpointId>"
+                f"<subnetId>{a['subnet']}</subnetId>"
+                f"<status><code>{a['status']}</code></status></item>")
+        return wrap(f"<clientVpnTargetNetworks>{''.join(items)}</clientVpnTargetNetworks>")
+    if action == "DescribeClientVpnRoutes":
+        cvpn_id = params.get("ClientVpnEndpointId", [""])[0]
+        if cvpn_id not in pro29w_cvpns:
+            return None
+        # Fix line saves routes before disassociate; empty is fine for this fixture.
+        return wrap("<routes></routes>")
+    if action == "DisassociateClientVpnTargetNetwork":
+        cvpn_id = params.get("ClientVpnEndpointId", [""])[0]
+        assoc_id = params.get("AssociationId", [""])[0]
+        a = pro29w_assocs.get(assoc_id)
+        if a is None or a["endpoint"] != cvpn_id:
+            return None
+        del pro29w_assocs[assoc_id]
+        return wrap(
+            f"<associationId>{assoc_id}</associationId>"
+            f"<status><code>disassociated</code></status>")
+    if action == "CreateTags":
+        # Only rewrite tags for our Client VPN endpoints (moto lacks the resource).
+        resources, i = [], 1
+        while True:
+            rid = params.get(f"ResourceId.{i}", [None])[0]
+            if rid is None:
+                break
+            resources.append(rid)
+            i += 1
+        if not resources or not all(r in pro29w_cvpns for r in resources):
+            return None
+        tags, i = {}, 1
+        while True:
+            key = params.get(f"Tag.{i}.Key", [None])[0]
+            if key is None:
+                break
+            tags[key] = params.get(f"Tag.{i}.Value", [""])[0]
+            i += 1
+        for rid in resources:
+            pro29w_cvpns[rid]["tags"].update(tags)
+        return wrap("")
+
+def pro29w_dispatch(request, authorization):
+    # Client VPN is EC2 query/XML. Answer only Client VPN (+ CreateTags for our ids).
+    if (request.path == "/" and request.method == "POST"
+            and f"/{fixture_region}/ec2/" in authorization
+            and request.mimetype == "application/x-www-form-urlencoded"):
+        body = request.get_data()
+        request.environ["wsgi.input"] = BytesIO(body)
+        params = parse_qs(body.decode())
+        action = params.get("Action", [""])[0]
+        if action in ("CreateClientVpnEndpoint", "DescribeClientVpnEndpoints",
+                      "AssociateClientVpnTargetNetwork", "DescribeClientVpnTargetNetworks",
+                      "DescribeClientVpnRoutes", "DisassociateClientVpnTargetNetwork",
+                      "CreateTags"):
+            xml = pro29w_cvpn_xml(action, params)
+            if xml is not None:
+                return Response(xml, content_type="text/xml; charset=utf-8")
+        return None
+
+    target = request.headers.get("X-Amz-Target", "")
+    if request.method == "POST" and request.path == "/" and target.startswith("Lightsail_20161128."):
+        if f"/{fixture_region}/lightsail/" not in authorization:
+            return None
+        operation = target.split(".", 1)[1]
+        body = request.get_data()
+        request.environ["wsgi.input"] = BytesIO(body)
+        params = json.loads(body) if body else {}
+        result = pro29w_lightsail(operation, params)
+        if result is None:
+            return None
+        return Response(json.dumps(result, default=lambda value: value.timestamp()),
+                        content_type="application/x-amz-json-1.1")
+
+    # Global Accelerator API lives in us-west-2 (inventory/accelerators.go).
+    if request.method == "POST" and request.path == "/" and target.startswith("GlobalAccelerator_V20180706."):
+        if "/us-west-2/globalaccelerator/" not in authorization:
+            return None
+        operation = target.split(".", 1)[1]
+        body = request.get_data()
+        request.environ["wsgi.input"] = BytesIO(body)
+        params = json.loads(body) if body else {}
+        result = pro29w_ga(operation, params)
+        if result is None:
+            return None
+        return Response(json.dumps(result, default=lambda value: value.timestamp()),
+                        content_type="application/x-amz-json-1.1")
+    return None
+
 def fixture_dispatch(self, environ, start_response):
     request = Request(environ)
     authorization = request.headers.get("Authorization", "")
@@ -976,6 +1307,7 @@ def fixture_dispatch(self, environ, start_response):
     if result is not None:
         return result(environ, start_response)
     result = pro29x_dispatch(request, authorization)
+    result = pro29w_dispatch(request, authorization)
     if result is not None:
         return result(environ, start_response)
     # CloudHSM V2 moto serves JSON 1.1, while Go DescribeClusters uses CBOR.
@@ -1115,10 +1447,16 @@ def fixture_dispatch(self, environ, start_response):
             return Response(body, content_type="application/cbor",
                             headers={"Smithy-Protocol": "rpc-v2-cbor"})(environ, start_response)
     operation = request.path.removeprefix(cw_path)
+    # Quiet-accelerator reads CloudWatch in us-west-2 (LoadAcceleratorUsage).
+    cw_region = None
+    if f"/{fixture_region}/monitoring/" in authorization:
+        cw_region = fixture_region
+    elif "/us-west-2/monitoring/" in authorization:
+        cw_region = "us-west-2"
     if (request.path.startswith(cw_path) and operation in ("PutMetricData", "GetMetricData", "ListMetrics", "DescribeAlarms")
-            and f"/{fixture_region}/monitoring/" in authorization
+            and cw_region is not None
             and request.headers.get("Smithy-Protocol") == "rpc-v2-cbor"):
-        backend = cloudwatch_backends[fixture_account][fixture_region]
+        backend = cloudwatch_backends[fixture_account][cw_region]
         data = request.get_data()
         if request.content_encoding == "gzip":
             data = gzip.decompress(data)
@@ -1445,6 +1783,21 @@ def fixture_dispatch(self, environ, start_response):
                             "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
                         }}}))
                 return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
+        # Keep answering Client VPN prices after delete (fixed scan must not skip).
+        # Gate on operation=ClientVPNEndpoints so other AmazonVPC rows still fall through.
+        # ClientVPN-EndpointHours matches pricing.ClientVPNAssociationHour;
+        # Live Price List us-east-1, checked 2026-11-30: ClientVPN-EndpointHours $0.10.
+        if ("clientvpn" in pro29w_active and params["ServiceCode"] == "AmazonVPC"
+                and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)
+                and any(f["Field"] == "operation" and f["Value"] == "ClientVPNEndpoints" for f in filters)):
+            attrs = {"regionCode": fixture_region, "operation": "ClientVPNEndpoints",
+                     "usagetype": "USE1-ClientVPN-EndpointHours"}
+            prices = []
+            if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
+                prices.append(json.dumps({"product": {"attributes": attrs}, "terms": {"OnDemand": {
+                    "fixture": {"priceDimensions": {"fixture": {"unit": "Hrs", "pricePerUnit": {"USD": "0.10"}}}}
+                }}}))
+            return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
         pro29d = "e2e-pro29d-resize" in rds_backends[fixture_account][fixture_region].databases
         pro29i = pro29i_fixture()
         if (params["ServiceCode"] == "AmazonEC2"
@@ -3317,4 +3670,5 @@ PY
   . scripts/e2e-pro29v.sh
   . scripts/e2e-pro29x.sh
   . scripts/e2e-pro29t.sh
+  . scripts/e2e-pro29w.sh
 fi
