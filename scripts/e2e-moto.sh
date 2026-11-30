@@ -76,7 +76,12 @@ from moto.emr.models import emr_backends
 from moto.opensearch.models import opensearch_backends
 from moto.wafv2.models import wafv2_backends
 from moto.backup.models import backup_backends
+from moto.ce.responses import CostExplorerResponse
+from moto.eks.models import eks_backends
 from moto.fsx.models import FileSystem, fsx_backends
+from moto.logs.models import LogGroup
+from moto.logs.responses import LogsResponse
+from moto.s3.models import s3_backends
 from moto.workspaces.models import WorkSpacesBackend, workspaces_backends
 from moto.glue.models import FakeSession, glue_backends
 from moto.comprehend.models import Endpoint, comprehend_backends
@@ -556,6 +561,60 @@ def pro29h_modify_clusters(backend, body):
         if params.get("EngineVersion"):
             cl.engine_version = params["EngineVersion"][0]
 
+# Moto accepts seeded CE results but does not derive bills from resources.
+# Its queue also caches the first result for a request body. Refresh only the
+# account's transfer query from the tagged fixture's S3 replication state.
+get_cost_and_usage = CostExplorerResponse.get_cost_and_usage
+def pro29u_get_cost_and_usage(self):
+    if self.region == fixture_region and self.current_account == fixture_account:
+        bucket_name = "e2e-pro29u-transfer-source"
+        s3 = s3_backends[fixture_account]["aws"]
+        bucket = s3.buckets.get(bucket_name)
+        if (bucket is not None and bucket.region_name == fixture_region
+                and s3.tagger.get_tag_dict_for_resource(bucket.arn).get("e2e-fixture") == "pro29u"):
+            params = json.loads(self.body)
+            groups = [{"Type": "DIMENSION", "Key": name} for name in ("USAGE_TYPE", "SERVICE")]
+            scope = {"And": [{"Dimensions": {"Key": name, "Values": [value]}}
+                             for name, value in (("RECORD_TYPE", "Usage"), ("LINKED_ACCOUNT", fixture_account))]}
+            if (params.get("GroupBy") == groups and params.get("Filter") == scope
+                    and params.get("Granularity") == "MONTHLY"
+                    and params.get("Metrics") == ["UnblendedCost", "UsageQuantity"]):
+                def charge(usage, dollars, quantity, unit):
+                    return {"Keys": [usage, "Amazon Simple Storage Service"], "Metrics": {
+                        "UnblendedCost": {"Amount": dollars, "Unit": "USD"},
+                        "UsageQuantity": {"Amount": quantity, "Unit": unit},
+                    }}
+
+                rows = [charge("USE1-TimedStorage-ByteHrs", "60", "1000", "GB-Mo")]
+                replication = s3.get_bucket_replication(bucket_name) or {}
+                if any(rule.get("Status") == "Enabled" for rule in replication.get("Rule", [])):
+                    rows.append(charge("USE1-USE2-AWS-Out-Bytes", "40", "400", "GB"))
+                self.ce_backend.cost_usage_results[self.body] = {"ResultsByTime": [{
+                    "TimePeriod": params["TimePeriod"], "Estimated": False, "Groups": rows,
+                }]}
+    return get_cost_and_usage(self)
+CostExplorerResponse.get_cost_and_usage = pro29u_get_cost_and_usage
+
+# Moto drops CreateLogGroup's logGroupClass and omits it on DescribeLogGroups.
+create_log_group = LogsResponse.create_log_group
+def pro29u_create_log_group(self):
+    result = create_log_group(self)
+    name = self._get_param("logGroupName")
+    tags = self._get_param("tags") or {}
+    if (self.region == fixture_region and self.current_account == fixture_account
+            and name.startswith("e2e-pro29u-") and tags.get("e2e-fixture") == "pro29u"):
+        self.logs_backend.groups[name].pro29u_class = self._get_param("logGroupClass", "STANDARD")
+    return result
+LogsResponse.create_log_group = pro29u_create_log_group
+
+describe_log_group = LogGroup.to_describe_dict
+def pro29u_describe_log_group(self):
+    result = describe_log_group(self)
+    if hasattr(self, "pro29u_class"):
+        result["logGroupClass"] = self.pro29u_class
+    return result
+LogGroup.to_describe_dict = pro29u_describe_log_group
+
 def fixture_dispatch(self, environ, start_response):
     request = Request(environ)
     authorization = request.headers.get("Authorization", "")
@@ -892,6 +951,30 @@ def fixture_dispatch(self, environ, start_response):
     if (request.method == "GET" and len(parts) == 4 and parts[1] == "clusters" and parts[3] == "capabilities"
             and f"/{fixture_region}/eks/" in authorization):
         return Response('{"capabilities": []}', content_type="application/json")(environ, start_response)
+
+    # Moto lacks DescribeClusterVersions and UpdateClusterVersion. EKS lists
+    # versions region-wide, so serve the synthetic lifecycle only with our
+    # tagged cluster present. Updates change moto's own DescribeCluster data.
+    if f"/{fixture_region}/eks/" in authorization:
+        cluster = eks_backends[fixture_account][fixture_region].clusters.get("e2e-pro29u-eks")
+        if cluster is not None and cluster.tags.get("e2e-fixture") == "pro29u":
+            if (request.method == "GET" and request.path == "/cluster-versions"
+                    and request.args.get("includeAll") == "true"):
+                versions = [
+                    {"clusterVersion": "1.33", "status": "extended-support", "versionStatus": "EXTENDED_SUPPORT",
+                     "endOfStandardSupportDate": (datetime.now(timezone.utc) - timedelta(days=120)).timestamp()},
+                    {"clusterVersion": "1.34", "status": "standard-support", "versionStatus": "STANDARD_SUPPORT",
+                     "endOfStandardSupportDate": (datetime.now(timezone.utc) + timedelta(days=240)).timestamp()},
+                ]
+                return Response(json.dumps({"clusterVersions": versions}), content_type="application/json")(environ, start_response)
+            if request.method == "POST" and request.path == f"/clusters/{cluster.name}/updates":
+                body = request.get_data()
+                if cluster.version == "1.33" and json.loads(body).get("version") == "1.34":
+                    cluster.version = "1.34"
+                    update = {"id": "e2e-pro29u-upgrade", "type": "VersionUpdate", "status": "Successful",
+                              "params": [{"type": "Version", "value": cluster.version}]}
+                    return Response(json.dumps({"update": update}), content_type="application/json")(environ, start_response)
+                environ["wsgi.input"] = BytesIO(body)
 
     # Moto has no Savings Plans service. The fixture account has no plans.
     seeded = cloudwatch_backends[fixture_account][fixture_region].metric_data
@@ -2773,4 +2856,5 @@ PY
   . scripts/e2e-pro29q.sh
   . scripts/e2e-pro29r.sh
   . scripts/e2e-pro29s.sh
+  . scripts/e2e-pro29u.sh
 fi
