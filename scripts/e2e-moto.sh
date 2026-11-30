@@ -330,6 +330,20 @@ def pro30b_fixture():
         pro30b_seen = True
     return pro30b_seen
 
+pro30c_seen = False
+
+def pro30c_fixture():
+    # Sticky once any pro30c EC2 tag / Redshift name exists so Price List and
+    # DescribeReservedNodes keep answering after stop / pause / delete.
+    global pro30c_seen
+    rs = redshift_backends[fixture_account][fixture_region]
+    if (any(n.startswith("e2e-pro30c-") for n in rs.clusters)
+            or any(n.startswith("e2e-pro30c-") for n in rs.subnet_groups)
+            or any(t.get("e2e-fixture") == "pro30c"
+                   for t in ec2_backends[fixture_account][fixture_region].tags.values())):
+        pro30c_seen = True
+    return pro30c_seen
+
 def pro29j_fixture():
     lam = lambda_backends[fixture_account][fixture_region]
     return any(name.startswith("e2e-pro29j-") for name in lam._lambdas._functions)
@@ -2560,7 +2574,7 @@ def fixture_dispatch(self, environ, start_response):
                         "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": usd}}}}
                     }}}))
             return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
-        if ((pro29m_fixture() or pro29o_fixture()) and params["ServiceCode"] == "AmazonRedshift"
+        if ((pro29m_fixture() or pro29o_fixture() or pro30c_fixture()) and params["ServiceCode"] == "AmazonRedshift"
                 and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
             # Redshift:PaidSnapshots tiers 0.023 / 0.022 / 0.021 a GB-month (live list 2026-11-30).
             offers = []
@@ -2578,8 +2592,9 @@ def fixture_dispatch(self, environ, start_response):
                                       "pricePerUnit": {"USD": "0.021"}},
                         }}
                     }}}))
-            # pro 11-29o Node:ra3.xlplus: $1.086 a node-hour (live us-east-1 list, checked 2026-11-30).
-            if pro29o_fixture():
+            # pro 11-29o / 11-30c Node:ra3.xlplus: $1.086 a node-hour (live us-east-1 list,
+            # checked 2026-11-30; TO VERIFY again for pro30c). Sticky after fixture exists.
+            if pro29o_fixture() or pro30c_fixture():
                 attrs = {"regionCode": fixture_region, "instanceType": "ra3.xlplus",
                          "operation": "RunComputeNode:0001", "usagetype": "Node:ra3.xlplus"}
                 if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
@@ -3023,8 +3038,12 @@ def fixture_dispatch(self, environ, start_response):
                         # pro29q: backdate age gates too (EBS perf needs >=14d).
                         # pro29y: UsageOperation required for EC2Hour pricing of EKS nodes.
                         if (fixture_tag(item, "pro29f") or fixture_tag(item, "pro29p")
-                                or fixture_tag(item, "pro29q") or fixture_tag(item, "pro29y")):
-                            set_child(item, "launchTime", stamp)
+                                or fixture_tag(item, "pro29q") or fixture_tag(item, "pro29y")
+                                or fixture_tag(item, "pro30c")):
+                            # pro30c needs billing fields only (off-hours has no age gate at
+                            # -usage-days 0); older parts still backdate launchTime.
+                            if not fixture_tag(item, "pro30c"):
+                                set_child(item, "launchTime", stamp)
                             # Moto sends no billing code; a Linux On-Demand instance has these.
                             set_child(item, "usageOperation", "RunInstances")
                             set_child(item, "platformDetails", "Linux/UNIX")
@@ -3265,40 +3284,48 @@ def fixture_dispatch(self, environ, start_response):
         return Response(json.dumps({"ReservedInstances": []}), content_type="application/json")(
             environ, start_response)
 
-    # pro 11-29o: Redshift DescribeNodeConfigurationOptions (moto has none) and
-    # DescribeReservedNodes (empty success so sizing is priced).
+    # pro 11-29o / 11-30c: Redshift DescribeNodeConfigurationOptions (moto has none) and
+    # DescribeReservedNodes (empty success so sizing / off-hours are priced).
+    # Moto Cluster has no VpcId; redshiftPausable needs one (tail.go). Inject from
+    # the subnet group for pro30c fixtures only, then fall through to moto.
     if (request.path == "/" and request.method == "POST"
             and f"/{fixture_region}/redshift/" in authorization
-            and request.mimetype == "application/x-www-form-urlencoded"
-            and (pro29o_fixture() or fixture_reservation_lists(authorization))):
+            and request.mimetype == "application/x-www-form-urlencoded"):
         body = request.get_data()
         environ["wsgi.input"] = BytesIO(body)
-        qs = parse_qs(body.decode())
-        action = qs.get("Action", [""])[0]
-        if action == "DescribeReservedNodes":
-            xml = (
-                '<?xml version="1.0" encoding="UTF-8"?>'
-                '<DescribeReservedNodesResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">'
-                "<DescribeReservedNodesResult><ReservedNodes/></DescribeReservedNodesResult>"
-                "<ResponseMetadata><RequestId>e2e-pro29o-rs-ri</RequestId></ResponseMetadata>"
-                "</DescribeReservedNodesResponse>")
-            return Response(xml, content_type="application/xml")(environ, start_response)
-        if action == "DescribeNodeConfigurationOptions" and pro29o_fixture():
-            cid = qs.get("ClusterIdentifier", [""])[0]
-            if cid.startswith("e2e-pro29o-"):
-                # 4×ra3.xlplus → 3×ra3.xlplus with disk headroom (sizing loader).
+        rs_backend = redshift_backends[fixture_account][fixture_region]
+        for cid, cl in rs_backend.clusters.items():
+            if cid.startswith("e2e-pro30c-") and cl.cluster_subnet_group_name:
+                sg = rs_backend.subnet_groups.get(cl.cluster_subnet_group_name)
+                if sg is not None:
+                    cl.vpc_id = sg.vpc_id
+        if (pro29o_fixture() or fixture_reservation_lists(authorization) or pro30c_fixture()):
+            qs = parse_qs(body.decode())
+            action = qs.get("Action", [""])[0]
+            if action == "DescribeReservedNodes":
                 xml = (
                     '<?xml version="1.0" encoding="UTF-8"?>'
-                    '<DescribeNodeConfigurationOptionsResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">'
-                    "<DescribeNodeConfigurationOptionsResult><NodeConfigurationOptionList>"
-                    "<NodeConfigurationOption><NodeType>ra3.xlplus</NodeType>"
-                    "<NumberOfNodes>3</NumberOfNodes>"
-                    "<EstimatedDiskUtilizationPercent>30.0</EstimatedDiskUtilizationPercent>"
-                    "</NodeConfigurationOption>"
-                    "</NodeConfigurationOptionList></DescribeNodeConfigurationOptionsResult>"
-                    "<ResponseMetadata><RequestId>e2e-pro29o-rs-opts</RequestId></ResponseMetadata>"
-                    "</DescribeNodeConfigurationOptionsResponse>")
+                    '<DescribeReservedNodesResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">'
+                    "<DescribeReservedNodesResult><ReservedNodes/></DescribeReservedNodesResult>"
+                    "<ResponseMetadata><RequestId>e2e-pro29o-rs-ri</RequestId></ResponseMetadata>"
+                    "</DescribeReservedNodesResponse>")
                 return Response(xml, content_type="application/xml")(environ, start_response)
+            if action == "DescribeNodeConfigurationOptions" and pro29o_fixture():
+                cid = qs.get("ClusterIdentifier", [""])[0]
+                if cid.startswith("e2e-pro29o-"):
+                    # 4×ra3.xlplus → 3×ra3.xlplus with disk headroom (sizing loader).
+                    xml = (
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<DescribeNodeConfigurationOptionsResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">'
+                        "<DescribeNodeConfigurationOptionsResult><NodeConfigurationOptionList>"
+                        "<NodeConfigurationOption><NodeType>ra3.xlplus</NodeType>"
+                        "<NumberOfNodes>3</NumberOfNodes>"
+                        "<EstimatedDiskUtilizationPercent>30.0</EstimatedDiskUtilizationPercent>"
+                        "</NodeConfigurationOption>"
+                        "</NodeConfigurationOptionList></DescribeNodeConfigurationOptionsResult>"
+                        "<ResponseMetadata><RequestId>e2e-pro29o-rs-opts</RequestId></ResponseMetadata>"
+                        "</DescribeNodeConfigurationOptionsResponse>")
+                    return Response(xml, content_type="application/xml")(environ, start_response)
 
     return dispatch(self, environ, start_response)
 
@@ -4160,4 +4187,5 @@ PY
   . scripts/e2e-pro29z.sh
   . scripts/e2e-pro30a.sh
   . scripts/e2e-pro30b.sh
+  . scripts/e2e-pro30c.sh
 fi
