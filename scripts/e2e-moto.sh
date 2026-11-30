@@ -1117,10 +1117,15 @@ pro29w_cvpns = {}
 pro29w_assocs = {}
 
 def pro29w_mark(service, name, tags):
-    if not name.startswith("e2e-pro29w-") or tags.get("e2e-fixture") != "pro29w":
-        return False
-    pro29w_active.add(service)
-    return True
+    fixture = tags.get("e2e-fixture")
+    if fixture == "pro29w" and name.startswith("e2e-pro29w-"):
+        pro29w_active.add(service)
+        return True
+    # pro 11-30a idle-accelerator reuses this GA fake (no listeners → idle only).
+    if fixture == "pro30a" and name.startswith("e2e-pro30a-") and service == "globalaccelerator":
+        pro29w_active.add(service)
+        return True
+    return False
 
 def pro29w_lightsail(operation, params):
     if operation == "CreateLoadBalancer":
@@ -1435,6 +1440,246 @@ def pro29w_dispatch(request, authorization):
                         content_type="application/x-amz-json-1.1")
     return None
 
+# pro 11-30a: moto 5.2.5 has no Fast Snapshot Restore or Capacity Reservation
+# APIs (Describe* answers 500). Serve them for the fixture region only.
+pro30a_active = set()
+pro30a_fsr = {}  # (snapshot_id, az) -> record
+pro30a_crs = {}  # cr_id -> record
+
+def pro30a_fixture():
+    return bool(pro30a_active) or bool(pro30a_fsr) or bool(pro30a_crs)
+
+def pro30a_parse_tags(params):
+    tags = {}
+    i = 1
+    while True:
+        key = params.get(f"TagSpecification.1.Tag.{i}.Key", [None])[0]
+        val = params.get(f"TagSpecification.1.Tag.{i}.Value", [None])[0]
+        if key is None:
+            key = params.get(f"TagSpecifications.1.Tag.{i}.Key", [None])[0]
+            val = params.get(f"TagSpecifications.1.Tag.{i}.Value", [None])[0]
+        if key is None:
+            break
+        tags[key] = val or ""
+        i += 1
+    return tags
+
+def pro30a_tag_xml(tags):
+    items = "".join(f"<item><key>{k}</key><value>{v}</value></item>" for k, v in tags.items())
+    return f"<tagSet>{items}</tagSet>"
+
+def pro30a_wrap(action, inner):
+    ns = "http://ec2.amazonaws.com/doc/2016-11-15/"
+    return (f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<{action}Response xmlns="{ns}"><requestId>{uuid4()}</requestId>'
+            f"{inner}</{action}Response>")
+
+def pro30a_fsr_item(rec):
+    return (
+        f"<item><snapshotId>{rec['snapshot']}</snapshotId>"
+        f"<availabilityZone>{rec['az']}</availabilityZone>"
+        f"<state>{rec['state']}</state>"
+        f"<ownerId>{fixture_account}</ownerId>"
+        f"<enabledTime>{rec['enabled']}</enabledTime></item>")
+
+def pro30a_cr_body(rec):
+    return (
+        f"<capacityReservationId>{rec['id']}</capacityReservationId>"
+        f"<instanceType>{rec['type']}</instanceType>"
+        f"<instancePlatform>{rec['platform']}</instancePlatform>"
+        f"<availabilityZone>{rec['az']}</availabilityZone>"
+        f"<tenancy>{rec['tenancy']}</tenancy>"
+        f"<totalInstanceCount>{rec['total']}</totalInstanceCount>"
+        f"<availableInstanceCount>{rec['available']}</availableInstanceCount>"
+        f"<instanceMatchCriteria>{rec['match']}</instanceMatchCriteria>"
+        f"<state>{rec['state']}</state>"
+        f"<reservationType>{rec['kind']}</reservationType>"
+        f"<startDate>{rec['start']}</startDate>"
+        f"<endDateType>unlimited</endDateType>"
+        f"<ownerId>{fixture_account}</ownerId>"
+        f"<unusedReservationBillingOwnerId>{fixture_account}</unusedReservationBillingOwnerId>"
+        f"{pro30a_tag_xml(rec['tags'])}")
+
+def pro30a_cr_item(rec):
+    return f"<item>{pro30a_cr_body(rec)}</item>"
+
+def pro30a_ec2_xml(action, params):
+    # Always answer Describe* (empty until create) so earlier scans gain no skip.
+    if action == "DescribeFastSnapshotRestores":
+        pro30a_active.add("fsr")
+        items = "".join(pro30a_fsr_item(r) for r in pro30a_fsr.values()
+                        if r["state"] in ("enabling", "optimizing", "enabled"))
+        return pro30a_wrap(action, f"<fastSnapshotRestoreSet>{items}</fastSnapshotRestoreSet>")
+    if action == "DescribeCapacityReservations":
+        pro30a_active.add("capacity")
+        wanted = []
+        i = 1
+        while True:
+            cid = params.get(f"CapacityReservationId.{i}", [None])[0]
+            if cid is None:
+                break
+            wanted.append(cid)
+            i += 1
+        items = []
+        for cid, rec in pro30a_crs.items():
+            if wanted and cid not in wanted:
+                continue
+            items.append(pro30a_cr_item(rec))
+        return pro30a_wrap(action, f"<capacityReservationSet>{''.join(items)}</capacityReservationSet>")
+
+    if action == "EnableFastSnapshotRestores":
+        snaps, azs, i = [], [], 1
+        while True:
+            sid = params.get(f"SourceSnapshotId.{i}", [None])[0]
+            if sid is None:
+                break
+            snaps.append(sid)
+            i += 1
+        i = 1
+        while True:
+            az = params.get(f"AvailabilityZone.{i}", [None])[0]
+            if az is None:
+                break
+            azs.append(az)
+            i += 1
+        ec2 = ec2_backends[fixture_account][fixture_region]
+        ok = []
+        for sid in snaps:
+            tags = ec2.tags.get(sid, {})
+            # TagSpecification on create-snapshot, or Name/description from the part.
+            snap = None
+            try:
+                snap = ec2.get_snapshot(sid) if hasattr(ec2, "get_snapshot") else ec2.snapshots.get(sid)
+            except Exception:
+                snap = getattr(ec2, "snapshots", {}).get(sid)
+            desc = str(getattr(snap, "description", "") or "") if snap is not None else ""
+            if (tags.get("e2e-fixture") != "pro30a"
+                    and not str(tags.get("Name", "")).startswith("e2e-pro30a-")
+                    and "e2e-pro30a" not in desc):
+                continue
+            for az in azs:
+                enabled = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                rec = {"snapshot": sid, "az": az, "state": "enabled", "enabled": enabled}
+                pro30a_fsr[(sid, az)] = rec
+                ok.append(rec)
+        if not ok:
+            return None
+        pro30a_active.add("fsr")
+        return pro30a_wrap(action, f"<successful>{''.join(pro30a_fsr_item(r) for r in ok)}</successful><unsuccessful/>")
+
+    if action == "DisableFastSnapshotRestores":
+        snaps, azs, i = [], [], 1
+        while True:
+            sid = params.get(f"SourceSnapshotId.{i}", [None])[0]
+            if sid is None:
+                break
+            snaps.append(sid)
+            i += 1
+        i = 1
+        while True:
+            az = params.get(f"AvailabilityZone.{i}", [None])[0]
+            if az is None:
+                break
+            azs.append(az)
+            i += 1
+        ok = []
+        for sid in snaps:
+            for az in azs:
+                rec = pro30a_fsr.pop((sid, az), None)
+                if rec is None:
+                    continue
+                rec = dict(rec)
+                rec["state"] = "disabled"
+                ok.append(rec)
+        if not ok and not any(s.startswith("snap-") and
+                              ec2_backends[fixture_account][fixture_region].tags.get(s, {}).get("e2e-fixture") == "pro30a"
+                              for s in snaps):
+            return None
+        return pro30a_wrap(action, f"<successful>{''.join(pro30a_fsr_item(r) for r in ok)}</successful><unsuccessful/>")
+
+    if action == "CreateCapacityReservation":
+        tags = pro30a_parse_tags(params)
+        name = tags.get("Name", "")
+        if tags.get("e2e-fixture") != "pro30a" or not name.startswith("e2e-pro30a-"):
+            return None
+        cr_id = "cr-" + uuid4().hex[:17]
+        # Age >= usage-days 14 for proof (capacity_pro.go crUsage).
+        start = (datetime.now(timezone.utc) - timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        total = int(params.get("InstanceCount", ["1"])[0])
+        rec = {
+            "id": cr_id,
+            "type": params.get("InstanceType", ["m5.large"])[0],
+            "platform": params.get("InstancePlatform", ["Linux/UNIX"])[0],
+            "az": params.get("AvailabilityZone", [f"{fixture_region}a"])[0],
+            "tenancy": params.get("Tenancy", ["default"])[0],
+            "total": total, "available": total,
+            "match": params.get("InstanceMatchCriteria", ["targeted"])[0],
+            "state": "active", "kind": "default", "start": start, "tags": tags,
+        }
+        pro30a_crs[cr_id] = rec
+        pro30a_active.add("capacity")
+        return pro30a_wrap(action, f"<capacityReservation>{pro30a_cr_body(rec)}</capacityReservation>")
+
+    if action == "CancelCapacityReservation":
+        cr_id = params.get("CapacityReservationId", [""])[0]
+        rec = pro30a_crs.get(cr_id)
+        if rec is None or rec["tags"].get("e2e-fixture") != "pro30a":
+            return None
+        rec["state"] = "cancelled"
+        rec["available"] = 0
+        return pro30a_wrap(action, "<return>true</return>")
+
+    if action == "ModifyCapacityReservation":
+        cr_id = params.get("CapacityReservationId", [""])[0]
+        rec = pro30a_crs.get(cr_id)
+        if rec is None or rec["tags"].get("e2e-fixture") != "pro30a":
+            return None
+        if "InstanceCount" in params:
+            n = int(params["InstanceCount"][0])
+            used = rec["total"] - rec["available"]
+            rec["total"] = n
+            rec["available"] = max(0, n - used)
+        return pro30a_wrap(action, "<return>true</return>")
+
+    if action == "CreateTags":
+        resources, i = [], 1
+        while True:
+            rid = params.get(f"ResourceId.{i}", [None])[0]
+            if rid is None:
+                break
+            resources.append(rid)
+            i += 1
+        if not resources or not all(r in pro30a_crs for r in resources):
+            return None
+        tags, i = {}, 1
+        while True:
+            key = params.get(f"Tag.{i}.Key", [None])[0]
+            if key is None:
+                break
+            tags[key] = params.get(f"Tag.{i}.Value", [""])[0]
+            i += 1
+        for rid in resources:
+            pro30a_crs[rid]["tags"].update(tags)
+        return pro30a_wrap(action, "")
+    return None
+
+def pro30a_dispatch(request, authorization):
+    if (request.path == "/" and request.method == "POST"
+            and f"/{fixture_region}/ec2/" in authorization
+            and request.mimetype == "application/x-www-form-urlencoded"):
+        body = request.get_data()
+        request.environ["wsgi.input"] = BytesIO(body)
+        params = parse_qs(body.decode())
+        action = params.get("Action", [""])[0]
+        if action in ("DescribeFastSnapshotRestores", "EnableFastSnapshotRestores",
+                      "DisableFastSnapshotRestores", "CreateCapacityReservation",
+                      "DescribeCapacityReservations", "CancelCapacityReservation",
+                      "ModifyCapacityReservation", "CreateTags"):
+            xml = pro30a_ec2_xml(action, params)
+            if xml is not None:
+                return Response(xml, content_type="text/xml; charset=utf-8")
+    return None
+
 def fixture_dispatch(self, environ, start_response):
     request = Request(environ)
     authorization = request.headers.get("Authorization", "")
@@ -1442,6 +1687,9 @@ def fixture_dispatch(self, environ, start_response):
     if result is not None:
         return result(environ, start_response)
     result = pro29w_dispatch(request, authorization)
+    if result is not None:
+        return result(environ, start_response)
+    result = pro30a_dispatch(request, authorization)
     if result is not None:
         return result(environ, start_response)
     result = pro29x_dispatch(request, authorization)
@@ -2029,6 +2277,15 @@ def fixture_dispatch(self, environ, start_response):
                                 "operation": "RunInstances:0006", "tenancy": "Shared",
                                 "capacitystatus": "Used", "usagetype": "BoxUsage:m5.12xlarge",
                                 "vcpu": "48"}, "Hrs", "10.272"))
+            if pro30a_fixture():
+                # unused-capacity-reservation: capacitystatus UnusedCapacityReservation,
+                # usagetype UnusedBox:m5.large (inventory/tail.go loadCapacityPrices).
+                # TO VERIFY vs live us-east-1 Price List; 0.096 matches pricing/ec2_table.go
+                # BoxUsage:m5.large and the prior unused-capacity ledger fixture ($70.08).
+                offers.append(({"regionCode": fixture_region, "instanceType": "m5.large",
+                                "operation": "RunInstances", "tenancy": "Shared",
+                                "capacitystatus": "UnusedCapacityReservation",
+                                "usagetype": "UnusedBox:m5.large"}, "Hrs", "0.096"))
             prices = []
             for attrs, unit, rate in offers:
                 if all(f["Type"] == "TERM_MATCH" and attrs.get(f["Field"]) == f["Value"] for f in filters):
@@ -3880,4 +4137,5 @@ PY
   . scripts/e2e-pro29x.sh
   . scripts/e2e-pro29y.sh
   . scripts/e2e-pro29z.sh
+  . scripts/e2e-pro30a.sh
 fi
