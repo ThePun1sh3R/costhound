@@ -36,11 +36,12 @@
     --query 'Instances[0].InstanceId')
 
   # --- off-hours kind redshift (offhours.go offHoursRedshiftPlan): available,
-  # Pausable (RA3/RG/DC2, in a VPC, automated snapshots on, no HSM). Same
-  # weekly shape via DatabaseConnections Maximum, Period 3600, AWS/Redshift,
-  # dims ClusterIdentifier (loadOffHours). Idle all week is idle-redshift's.
-  # Neighbours: busy daytime connections keep idle-redshift silent; no CPU/
-  # disk sizing metrics so redshift-oversized stays silent.
+  # Pausable (RA3/RG/DC2, in a VPC, automated snapshots on, no HSM).
+  # DatabaseConnections Maximum, Period 3600, AWS/Redshift, dimension
+  # ClusterIdentifier (loadOffHours). Idle all week is idle-redshift's.
+  # A busy hour on each weekend day keeps idle-redshift silent in its
+  # one-day lookback (-usage-days 0, inventory/usage.go:257-269 and
+  # checks/offhours.go:87-89). No CPU/disk metrics for redshift-oversized.
   rs_vpc=$(p29 ec2 create-vpc --cidr-block 10.99.0.0/16 \
     --tag-specifications "ResourceType=vpc,Tags=[{Key=Name,Value=e2e-pro30c-rs-vpc},{Key=e2e-fixture,Value=pro30c}]" \
     --query Vpc.VpcId)
@@ -61,8 +62,8 @@
 # start = end - 4 weeks, Period 3600. EC2: CPUUtilization Maximum (+ optional
 # NetworkIn/Out Sum; plant nothing for net → 0). Redshift: DatabaseConnections
 # Maximum. Plant one point per hour from 4 weeks + 3 hours before now to 3
-# hours after now. Busy Mon-Fri 08:00-19:59 UTC; idle every other hour. An
-# hour with no point is dark, not idle.
+# hours after now. Busy Mon-Fri 08:00-19:59 UTC for both, plus 12:00 UTC
+# on weekends for Redshift. An hour with no point is dark.
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
@@ -92,7 +93,8 @@ while at <= last:
     busy = at.weekday() < 5 and 8 <= at.hour < 20
     # EC2: busy CPU above the ≤10% idle bound; idle still needs a datapoint.
     ec2_points.append(point("CPUUtilization", 40 if busy else 1, at, InstanceId=inst))
-    rs_points.append(point("DatabaseConnections", 5 if busy else 0, at, ClusterIdentifier=rs))
+    rs_busy = busy or (at.weekday() >= 5 and at.hour == 12)
+    rs_points.append(point("DatabaseConnections", 5 if rs_busy else 0, at, ClusterIdentifier=rs))
     at += timedelta(hours=1)
 write_batches("offhours-ec2", ec2_points)
 write_batches("offhours-rs", rs_points)
@@ -128,9 +130,9 @@ PY
   # EC2: stop the instance. offHoursEC2s skips a non-running instance without
   # an Unjudged entry (offhours_ec2.go:33-34), so the prior finding resolves
   # and books (keepOffHoursParked drops it; Compare books).
-  # Redshift: moto 5.2.5 has pause_cluster; a paused cluster is Status !=
-  # available so offHoursRedshiftPlan fails and Unjudged is added
-  # (offhours.go:72-73) → parks in pending_off_hours.
+  # Redshift: the paused cluster still gets hourly reads (inventory/offhours.go:170-180).
+  # The seeded hours stay present, so newlyScheduled sees no six-hour gap.
+  # The paused cluster is unjudged and parks (checks/offhours.go:64-84,122-139).
   p29 ec2 stop-instances --instance-ids "$inst" > /dev/null
   p29 redshift pause-cluster --cluster-identifier "$rs" > /dev/null
   ec2_state=$(p29 ec2 describe-instances --instance-ids "$inst" \
@@ -207,13 +209,15 @@ def one(run, check, resource):
 
 # Independent expected idle stretches from the same UTC pattern the planter uses
 # (offhours.go offHoursPlan / OffHoursMinRun=6 / OffHoursMargin=2).
-def expected_off_plan(now):
+def expected_off_plan(now, kind):
     end = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
     start = end - timedelta(hours=4 * 168)
     idle = []
     for s in range(168):
         t = start + timedelta(hours=s)
         busy = t.weekday() < 5 and 8 <= t.hour < 20
+        if kind == "redshift" and t.weekday() >= 5 and t.hour == 12:
+            busy = True
         idle.append(not busy)
     start_busy = next((i for i, v in enumerate(idle) if not v), None)
     if start_busy is None:
@@ -264,7 +268,9 @@ for run in (before, partial, fixed, deleted):
     calls = (run.get("run") or {}).get("calls") or []
     for service, op in (("CloudWatch", "GetMetricData"), ("Pricing", "GetProducts"),
                         ("EC2", "DescribeInstances"), ("Redshift", "DescribeClusters")):
-        if (run is fixed or run is deleted) and service in ("CloudWatch", "Pricing"):
+        # A paused, pausable warehouse still gets hourly CloudWatch reads.
+        if ((run is deleted and service in ("CloudWatch", "Pricing"))
+                or (run is fixed and service == "Pricing")):
             continue
         reads = [c for c in calls if (c.get("service"), c.get("operation"), c.get("region")) == (service, op, region)]
         if not reads and service in ("CloudWatch", "Pricing"):
@@ -285,9 +291,10 @@ if rs_status != "paused":
     fail(f"fixture fix state: redshift={rs_status!r}", fixed)
 
 now = datetime.now(timezone.utc)
-idle_hours, saved_hours, windows = expected_off_plan(now)
-ec2_amount = ec2_hour * saved_hours * hours / 168
-rs_amount = rs_node_hour * rs_nodes * saved_hours * hours / 168
+ec2_idle, ec2_saved, ec2_windows = expected_off_plan(now, "ec2")
+rs_idle, rs_saved, rs_windows = expected_off_plan(now, "redshift")
+ec2_amount = ec2_hour * ec2_saved * hours / 168
+rs_amount = rs_node_hour * rs_nodes * rs_saved * hours / 168
 ec2_resource = f"ec2/{inst}"
 rs_resource = f"redshift/{rs}"
 ec2_label = f"{inst} ({ec2_name})"
@@ -298,14 +305,14 @@ priced = {
     "ec2": (
         ec2_resource, ec2_label, ec2_amount,
         {"kind": "ec2", "instance": inst, "instance_type": "t4g.medium",
-         "platform": "Linux/UNIX", "weeks": "4", "idle_hours": str(idle_hours),
-         "saved_hours": str(saved_hours), "windows": windows, "nonprod_tags": "env=dev"},
+         "platform": "Linux/UNIX", "weeks": "4", "idle_hours": str(ec2_idle),
+         "saved_hours": str(ec2_saved), "windows": ec2_windows, "nonprod_tags": "env=dev"},
     ),
     "redshift": (
         rs_resource, rs, rs_amount,
         {"kind": "redshift", "cluster": rs, "node_type": "ra3.xlplus", "nodes": "2",
-         "weeks": "4", "idle_hours": str(idle_hours),
-         "saved_hours": str(saved_hours), "windows": windows},
+         "weeks": "4", "idle_hours": str(rs_idle),
+         "saved_hours": str(rs_saved), "windows": rs_windows},
     ),
 }
 originals = {}
@@ -383,10 +390,10 @@ booked = [e for e in entries if e.get("id") == ec2_id]
 if len(booked) != 1 or any(booked[0].get(field) != ec2_orig.get(field) for field in fields):
     fail(f"ec2: expected one matching ledger entry after stop, got {booked}", fixed)
 
-# Redshift paused: parks, nothing books (offhours.go:72-73 Unjudged when plan fails).
+# Redshift paused with all hours present: parks until deletion.
 rs_key = originals[rs_id][1].get("key")
 if any(f.get("id") == rs_id for f in resolved):
-    fail("redshift: a pause must park, not resolve", fixed)
+    fail("redshift: a pause with all hourly points present must park", fixed)
 if any(e.get("id") == rs_id for e in entries):
     fail("redshift: a pause must not book", fixed)
 if not any(rs_key in p for p in parked):
