@@ -1,6 +1,25 @@
 # costhound
 
 costhound runs read-only on your machine, finds AWS resources you pay for and don't use, and estimates the waste in dollars. Pro adds Azure and Google Cloud.
+<div align="center">
+
+| | Checks | Plans |
+|---|---|---|
+| **AWS** | 43 free, 103 more on Pro, 3 more on Team | Free, Pro, Team |
+| **Azure** (preview) | 108 | Pro, Team |
+| **Google Cloud** (preview) | 82 | Pro, Team |
+| **Total** | 339 | |
+
+</div>
+
+<p align="center">
+  <a href="https://costhound.dev"><b>Website</b></a> &nbsp;·&nbsp;
+  <a href="https://costhound.dev/demo.html"><b>Demo report</b></a> &nbsp;·&nbsp;
+  <a href="#install"><b>Install</b></a> &nbsp;·&nbsp;
+  <a href="#give-it-access-read-only"><b>Give it access</b></a> &nbsp;·&nbsp;
+  <a href="#plans"><b>Plans</b></a> &nbsp;·&nbsp;
+  <a href="docs/checks.md"><b>Every check</b></a>
+</p>
 
 <p align="center">
   <picture>
@@ -14,6 +33,88 @@ costhound runs read-only on your machine, finds AWS resources you pay for and do
 - **Linux or macOS** (also AWS CloudShell). Run `curl -fsSL https://raw.githubusercontent.com/ThePun1sh3R/costhound/main/install.sh | sh`.
 - **Windows**. Download the `.exe` from [Releases](https://github.com/ThePun1sh3R/costhound/releases).
 - **Go**. Run `go install github.com/ThePun1sh3R/costhound@latest` for the free build.
+Linux, macOS, and AWS CloudShell:
+
+```
+curl -fsSL https://raw.githubusercontent.com/ThePun1sh3R/costhound/main/install.sh | sh
+```
+
+Pin a version with `COSTHOUND_VERSION` (for example `v0.3.0`):
+
+```
+curl -fsSL https://raw.githubusercontent.com/ThePun1sh3R/costhound/main/install.sh | COSTHOUND_VERSION=v0.3.0 sh
+```
+
+Or download the binary and `SHA256SUMS` from the [Releases](https://github.com/ThePun1sh3R/costhound/releases) page and check:
+
+```
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+## Give it access (read-only)
+
+costhound uses the credentials already on your machine and sends only read calls: the binary refuses anything else, whatever your role allows. A permission you leave out skips that one check, and the report lists it under "Couldn't check". Nothing gets installed in your account, and no vendor gets a role in it.
+
+### AWS
+
+Fastest: open **AWS CloudShell** in the AWS console, run the install line above, then `costhound`. It uses your console login.
+
+On your own machine, give it a read-only policy of its own:
+
+```
+curl -fsSLO https://raw.githubusercontent.com/ThePun1sh3R/costhound/main/iam-policy.json
+aws iam create-policy --policy-name costhound-readonly --policy-document file://iam-policy.json
+aws iam attach-role-policy --role-name <your-role> --policy-arn arn:aws:iam::<account-id>:policy/costhound-readonly
+costhound -check -profile <your-profile>
+costhound -profile <your-profile>
+```
+
+`-check` reads one thing per service and prints OK, NOTE or FIX for each, with no findings and no license needed; a FIX line names the policy file to add.
+
+- An IAM user instead of a role: `aws iam attach-user-policy --user-name <user> --policy-arn …`. With IAM Identity Center (SSO): add `iam-policy.json` as the inline policy of a permission set, then `aws sso login --profile <your-profile>`.
+- Pro: also attach [`iam-policy-pro-services.json`](iam-policy-pro-services.json). AWS caps one policy at 6,144 characters, so some Pro reads live in this second one.
+- A whole AWS Organization (Team): deploy [`deploy/costhound-readonly-role.yaml`](deploy/costhound-readonly-role.yaml) to every account with one CloudFormation StackSet, then run `costhound -org` from the management account or a delegated administrator account.
+- What each permission is for, and a stricter policy: [Permissions](#permissions).
+
+### Azure (Pro and Team)
+
+```
+az login
+az account show --query "{tenant:tenantId, subscription:id}" -o table
+costhound azure -check -auth cli -tenant <tenant-id> -subscriptions <subscription-id>
+costhound azure -auth cli -tenant <tenant-id> -subscriptions <subscription-id>
+```
+
+You need the built-in **Reader** role on each subscription (Owner and Contributor include it). When `-check` prints FIX, it names the role or command, for example `az role assignment create --assignee <you@example.com> --role Reader --scope /subscriptions/<subscription-id>`. Several subscriptions go comma-separated; every subscription you can see: `-subscriptions $(az account list --query "[].id" -o tsv | paste -sd, -)`. Team can also scan with a service principal (`-auth service-principal`). `-check` is free and needs no license.
+
+### Google Cloud (Pro and Team)
+
+```
+gcloud auth application-default login
+costhound gcp -check -projects <project-id> -quota-project <project-id>
+costhound gcp -projects <project-id> -quota-project <project-id>
+```
+
+You need **Viewer** (`roles/viewer`) and **Recommender Viewer** (`roles/recommender.viewer`) on each project. When `-check` prints FIX, it names the role, for example `gcloud projects add-iam-policy-binding <project-id> --member=user:<you@example.com> --role=roles/recommender.viewer`. `-quota-project` is the project Google counts the API calls against (any of your projects). Several projects go comma-separated; every project you can see: `-projects $(gcloud projects list --format="value(projectId)" | paste -sd, -)`. Pro uses your own login; Team can also use a service account. `-check` is free and needs no license.
+
+## Plans
+
+| | Free | Pro | Team |
+|---|---|---|---|
+| **For** | anyone | one person: up to 3 slots (AWS accounts, Azure subscriptions or GCP projects) | a company: every account |
+| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (108 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
+| **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
+| **Proves** | | ✓ verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | ✓ summed across the Organization |
+| **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
+| **Automation** | | | Slack summary, CI gate |
+| **Dashboard** | | | `costhound serve`: waste over time, new and fixed since the last run (localhost only) |
+| **Source** | MIT, on GitHub | official binary + license key | official binary + license key |
+
+A license key is checked offline and is tied to the AWS accounts (or AWS Organization), Azure subscriptions (or a Team tenant) and GCP projects it was bought for. Keys are sold at https://costhound.dev (USDC on Base today; card payments are coming).
+
+In the official release, a free scan ends with an invite. `costhound -pro-preview` runs the free scan unchanged, then the Pro checks on the same account, and prints only one line: how many more findings Pro would find and about how much they are worth per month, or "at least" when a Pro read was denied or skipped. It shows no Pro finding details and saves nothing. The Pro checks read CloudWatch metrics, which can cost a few cents. It does nothing on a Pro or Team key, nor in builds from source, and `-org` scans ignore it.
+
+The verified-savings ledger also feeds a monthly report. A finding held back because a read failed, and fixed while that read still fails, is not booked: costhound cannot verify it.
 
 The installer checks the SHA-256 sum before installing. If `costhound` isn't found, add `~/.local/bin` to your PATH ([details](docs/install.md)).
 
@@ -230,6 +331,307 @@ costhound -html report.html
 Open `report.html` to sort and filter findings and see what each fix could save. [Live demo](https://costhound.dev/demo.html).
 
 ## Plans
+## Acknowledging findings: .costhound.yaml
+
+Keep a `.costhound.yaml` in git for the waste you've decided to keep. Those
+findings move out of the total, Slack and the CI gate, but are still listed.
+When `until` passes, they come back. Rules that match nothing are reported so
+the file stays clean.
+
+```yaml
+ignore:
+  - id: ch_8f3a1c90d2           # one finding
+    reason: kept for the yearly audit
+    owner: platform-team
+    until: 2027-03-01
+  - check: lambda-x86           # a whole check
+    reason: arm64 migration planned for Q2
+  - check: unattached-ebs       # a pattern, optionally per account/region
+    resource: "vol-0abc*"
+    region: eu-west-1
+    reason: restore drills
+```
+
+## Permissions
+
+costhound needs read-only access. Use the minimal policy in [`iam-policy.json`](iam-policy.json). It grants no API whose job is to return object data, secret values, VPN tunnel keys, Direct Connect BGP keys, user data or log contents. Its last statement works only through EC2's AMI reference check (`aws:CalledVia ec2-images.amazonaws.com`): EC2 can look at launch templates, SSM parameters and Image Builder recipes for costhound, but costhound can't read them itself. costhound reads Route 53 records only to match health checks, and keeps only the health check IDs. To create it:
+
+```
+aws iam create-policy --policy-name costhound-readonly --policy-document file://iam-policy.json
+```
+
+For the Pro checks covering underused Savings Plans and Reserved Instances and data-transfer charges (Cost Explorer), non-production Spot candidates, Comprehend endpoints, EMR previous-generation instances, EMR Serverless, Neptune Analytics, Keyspaces, RDS Proxies, DAX, Redshift snapshots and WAFv2 web ACLs, attach [`iam-policy-pro-services.json`](iam-policy-pro-services.json) alongside the base policy. AWS limits each managed policy to 6,144 characters. Keyspaces listings use `cassandra:Select` scoped to AWS system keyspaces. Spot pricing uses `ec2:DescribeSpotPriceHistory`, and EKS node group capacity and tags use `eks:DescribeNodegroup`.
+
+```sh
+aws iam create-policy --policy-name costhound-pro-services --policy-document file://iam-policy-pro-services.json
+```
+
+To keep even settings that can hold secrets away from costhound (see Safety), use [`iam-policy-strict.json`](iam-policy-strict.json) instead of the base policy. It omits `lambda:ListFunctions`, `lambda:ListEventSourceMappings`, `elasticmapreduce:DescribeCluster`, `elasticmapreduce:ListSteps`, `emr-serverless:GetApplication`, `ecs:DescribeServices`, `ecs:DescribeTaskDefinition`, `bedrock:GetKnowledgeBase`, `transfer:DescribeServer`, `dms:DescribeReplicationInstances`, `dms:DescribeReplicationTasks`, `dms:DescribeReplicationConfigs`, `dms:DescribeReplications`, `elasticloadbalancing:DescribeListeners`, `elasticloadbalancing:DescribeRules`, `ec2:DescribeSpotFleetRequests`, `apprunner:DescribeService` and API Gateway's stage reads. The Lambda x86, Lambda errors, Lambda timeouts, API Gateway cache, idle EMR, idle ECS services, Fargate sizing, Transfer and DMS checks then list what they couldn't read; Lambda provisioned concurrency may miss idle configs and goes unpriced; an Application Load Balancer with no targets is medium, since its listeners can't be read; orphan alarms on Lambda functions aren't reported; a Spot Fleet's detailed-monitoring finding stays unresolved while that call is denied; idle OpenSearch Serverless collections don't name their Bedrock knowledge base, and idle App Runner services can be reported without a price.
+
+For the supplemental Pro permissions in strict mode, attach [`iam-policy-strict-pro-services.json`](iam-policy-strict-pro-services.json). The EMR Serverless check needs the application configuration omitted in strict mode.
+
+```sh
+aws iam create-policy --policy-name costhound-readonly-strict --policy-document file://iam-policy-strict.json
+aws iam create-policy --policy-name costhound-pro-services-strict --policy-document file://iam-policy-strict-pro-services.json
+```
+
+For `-creators` (Pro), also attach [`iam-policy-creators.json`](iam-policy-creators.json). Its one permission, `cloudtrail:LookupEvents`, reads your account's audit log, so it lives in its own policy.
+
+For an AWS Organization, deploy [`deploy/costhound-readonly-role.yaml`](deploy/costhound-readonly-role.yaml) to every account with one CloudFormation StackSet (instructions inside), then run `costhound -org` from the management account or a delegated administrator account. Cost Optimization Hub's advice for every account needs the management account or the hub's own delegated administrator.
+
+If a permission is missing, costhound skips only that check and lists what it couldn't read at the end of the report. Without `tag:GetResources`, findings outside EC2, Secrets Manager, API Gateway stages, Global Accelerator, EMR Serverless and Neptune Analytics show no owner, and don't count as unowned.
+
+## Safety
+
+- **Read-only, enforced.** costhound calls only read APIs (`Describe`, `List`, `Get`, `Head`, `BatchGet`, `Lookup` and `Search`, plus `sts:AssumeRole` for `-org` scans), and refuses any other call inside the binary before it is sent. It also refuses the reads that return secret values or data (`GetSecretValue`, `GetObject`, `GetLogEvents`, `GetParameter`, `DescribeVpnConnections`, `DescribeVirtualInterfaces` and the like), whatever your permissions allow.
+- **Settings that can hold secrets are dropped on arrival.** A few describe calls the checks need also answer with settings where people sometimes paste passwords: Lambda `ListFunctions` (environment variables, and a container image's command), API Gateway `GetStages` (stage variables), EC2 `DescribeSpotFleetRequests` (a Spot Fleet launch specification's user data; costhound keeps only the request ID and state), and on Pro plans EMR `DescribeCluster` (configurations) and `ListSteps` (step arguments), Lambda `ListEventSourceMappings` (event filters), ECS `DescribeServices` (a Service Connect log driver's options, such as a Splunk token), `DescribeTaskDefinition` (container environment variables) and Bedrock `GetKnowledgeBase` (a vector store's connection string and database user; costhound keeps only the knowledge base's ID, name and OpenSearch Serverless collection). DMS reads can include Kerberos configuration, replication settings and failure messages. Load balancer `DescribeListeners` and `DescribeRules` answer with OIDC login settings and fixed response bodies: costhound keeps only each action's type. Transfer `DescribeServer` can include custom identity provider URLs and login banners. EMR Serverless `GetApplication` returns runtime configuration, which costhound discards. App Runner `DescribeService` can include runtime environment variables and build configuration. Costhound keeps only the instance memory and auto scaling configuration ARN. costhound drops those settings as each answer arrives: they are never stored, printed, logged or sent, and tests plant a secret in each to prove it. With `iam-policy-strict.json`, AWS refuses those calls, so nothing comes back at all.
+- **CloudTrail only when you ask.** With `-creators` (Pro), costhound reads CloudTrail's event history, your account's audit log, for findings with no owner tag, to name who created each resource, and for empty hosted zones, to leave out the ones made in the last 24 hours (CreateHostedZone, zone IDs only). It keeps the creating event's name, date and caller, and drops the rest of each event as it arrives (request parameters, source IP addresses, access keys). The creator sits next to "no owner tag" and never counts as an owner. Without the flag, costhound refuses `LookupEvents` itself. With `-creators`, saved runs hold people's names; `-redact` hides them.
+- **Every run says what it did.** The report lists each AWS call it made (`run` in `-json`), and its run ID is in every request's user agent, so your own CloudTrail can confirm it: the text report gives the `aws cloudtrail lookup-events` command, which should print `[]`.
+- **The fix commands, and the Pro fix bundles, are for you to review and run** (or pick in `costhound apply`, which lists them and asks twice before running any script). Where AWS allows a backup, a destructive fix starts with one (a snapshot before deleting a volume, an AMI before terminating an instance, a 30-day recovery window before deleting a secret). Commands never overwrite existing lifecycle rules.
+- **It only reports what's yours.** Snapshots and AMIs are read with the owner set to your own account, and costhound drops anything another account owns.
+- **It knows what's in use.** It never reports snapshots behind any of your AMIs (including deprecated and disabled ones), or snapshots managed by AWS Backup or Data Lifecycle Manager.
+- **Nothing leaves your machine.** No telemetry, no account, no server. The only network call outside AWS is the Slack webhook, and only when you pass one.
+
+## How the prices are estimated
+
+On the free plan, prices are us-east-1 on-demand list prices built into the tool; most other regions cost the same or up to about 20% more. Pro and Team read each scanned region's prices from the AWS Price List where they can, and use the built-in ones for the rest. Cost Optimization Hub findings use AWS's own estimate at your real prices. Snapshot storage is incremental, so a group of snapshots is priced only when every snapshot of that volume can be deleted. Use the numbers to rank where your money goes; your bill will differ.
+
+The Pro Spot check looks at tagged non-production Auto Scaling groups and EKS node groups. It compares each instance’s regional On-Demand rate with the highest Spot rate for its type and Availability Zone in the last seven days. That gives a savings floor for those seven days. Rates can change, and EC2 can interrupt Spot capacity with a two-minute notice.
+
+## Azure (preview)
+
+Pro and Team can run 108 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). First-time setup is in [docs/azure.md](docs/azure.md).
+
+### What it scans
+
+<details>
+<summary><b>Show the 108 Azure checks</b></summary>
+
+| Check | What it finds |
+|---|---|
+| Unattached managed disks | Disks in diskState Unattached, billed for capacity until deleted |
+| Stopped-but-allocated VMs | VMs in PowerState/stopped that still incur compute; deallocate stops that charge (disks stay billed) |
+| Disks kept on deallocated VMs | Managed disks still attached to a PowerState/deallocated VM |
+| Premium SSD disks that fit Standard SSD | Premium_LRS/ZRS disks on running VMs whose composite IOPS and throughput peaks fit the same-size Standard SSD tier (50% headroom); prices capacity gap minus Standard SSD transactions |
+| Busy Premium SSD data disks cheaper as Premium SSD v2 | Premium_LRS data disks on zonal running VMs (P15+) whose peaks fit Premium SSD v2 at provisioned IOPS and MB/s with 50% headroom; prices Premium tier capacity minus v2 capacity and billable performance |
+| Premium SSD v2 or Ultra disks over-provisioned | PremiumV2_LRS or UltraSSD_LRS disks on running VMs whose provisioned IOPS and MB/s exceed composite disk peaks (50% headroom); prices billable provisioned performance |
+| Idle running VMs | Running VMs with covered low CPU, network and disk ops over the metric window; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set |
+| Idle Uniform virtual machine scale sets | Uniform scale sets with capacity and covered low CPU, network and disk ops on the set resource |
+| Non-production scale set or AKS node pool without Spot | Uniform scale sets or AKS user node pools tagged non-production that still run regular-priority VMs; priced at today's Spot list-price delta; does not read tenant reservations or savings plans |
+| Non-production VMs idle at the same hours every week | Running non-production VMs idle on the same weekly schedule for at least two weeks (hourly CPU and network from Azure Monitor); priced at pay-as-you-go for the deallocated hours unless an active tenant savings plan or a same-region VM reservation for that series covers them; auto-shutdown fix comments only |
+| Non-production scale sets idle at the same hours every week | Uniform non-production scale sets (not AKS or other service-owned) idle on the same weekly schedule for at least two weeks (hourly busiest-instance CPU and network from Azure Monitor); priced at pay-as-you-go for the instance-hours at capacity 0 unless an active tenant savings plan or a matching reservation may cover them; skipped when an autoscale schedule already targets the set |
+| Azure ML clusters with idle minimum nodes | Azure Machine Learning compute clusters whose minimum keeps dedicated nodes running that no job used in 14 days; prices the unused nodes at the VM list rate |
+| Azure VM backups still billed after the VM was deleted | Recovery Services vault VM backup items whose source VM is gone, last recovery point at least 7 days old; prices protected-instance and vault storage when the vault holds only those orphans |
+| Reservations and savings plans paid for but not used | Tenant-wide reservations and savings plans with low 30-day utilization; priced VM reservations and USD hourly savings plans |
+| Compute savings plans Azure Cost Management recommends buying | Subscription-scoped Compute savings plan purchase advice from Cost Management benefit recommendations (30-day lookback); not waste, not in the total or ledger |
+| Reservations Azure Cost Management recommends buying | VM, SQL, Cosmos DB and App Service reservation purchase advice from Consumption reservation recommendations (30-day lookback, Single scope); not waste, not in the total or ledger |
+| Managed HSM pools nobody uses | Pools awaiting activation for at least 7 days or with zero service API hits across 14 full UTC days. |
+| Deleted Managed HSM pools still billed until purge | Soft-deleted pools that can be purged early. Estimates the charges through the scheduled purge date, capped at 730 hours. |
+| Azure scale set one size too big | Every instance in a Uniform scale set has enough CPU, memory, disk and network headroom to move one size down in the same family. Skips idle sets and sets with autoscale. |
+| AMD sibling for Intel D/E scale sets | Uniform scale sets on Intel D- and E-series sizes whose AMD sibling costs less per instance with the same gates on every instance; skips sets flagged idle, oversized or Spot-candidate in the same scan |
+| Oversized running VMs | Running VMs whose peaks fit the next smaller available size in the same Azure SKU family; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set |
+| AMD sibling for Intel D/E VMs | Running Intel D- and E-series VMs whose AMD sibling with the same vCPUs and memory costs at least $10 and 3% less at pay-as-you-go; prices before Monitor; skips VMs flagged idle, oversized, stopped-allocated, previous-generation or off-hours in the same scan |
+| Previous-generation running VMs | Standalone running VMs on v1–v3 sizes Microsoft has announced for retirement when a cheaper D/E v5 size in the same region has at least the same vCPUs and memory; skips Ultra or ephemeral OS disks and VMs flagged idle, oversized or stopped-allocated in the same scan |
+| Unused Standard static public IPv4 | Standard static public IPv4 addresses with no IP configuration or NAT gateway |
+| Idle NAT gateways | Standard NAT gateways with no subnets, or with covered zero ByteCount |
+| Empty Standard load balancers | Standard regional internal or public LBs with billable rules and empty backends |
+| Idle Application Gateway v2 | Standard_v2 / WAF_v2 gateways with covered zero requests and bytes |
+| VPN gateways with no connections | VPN gateways with zero connections and no point-to-site pool |
+| Idle Basic Bastion | Basic Bastion hosts with covered zero sessions |
+| Empty paid Linux App Service plans | Paid dedicated Linux plans with a complete empty site list |
+| Empty Azure Functions Premium plans | Elastic Premium (EP1–EP3) plans with no apps; always-on instance billing continues |
+| Idle paid Linux App Service plans | Paid dedicated Linux plans whose sites show covered idle traffic and low plan CPU |
+| Idle DTU SQL databases | Basic, Standard and Premium single databases with covered low DTU usage, no sessions and zero successful connections |
+| Oversized DTU SQL databases | Standard and Premium single databases whose usage peaks and configured size fit the next smaller size in the same tier |
+| Empty Standard DTU SQL elastic pools | Active Standard DTU pools with a complete empty database list |
+| Idle Standard DTU SQL elastic pools | Active Standard DTU pools with databases listed but covered low pool DTU, no pool sessions and zero successful connections on every database |
+| Oversized Gen5 vCore SQL elastic pools | General Purpose or Business Critical Gen5 elastic pools whose pool-level metric peaks fit one vCore size down in the same tier |
+| Unused Azure Hybrid Benefit (`azure-hybrid-benefit-unused`) | Windows VMs and Uniform scale sets paying Windows Server rates, plus SQL VMs, provisioned vCore single databases, vCore elastic pools and SQL Managed Instances paying the SQL license meter. Savings require eligible licenses. |
+| Idle Standard/Premium Azure Firewalls | Standard or Premium Firewalls with covered zero DataProcessed |
+| Premium Azure Firewalls on Standard fit | Premium firewalls with a policy chain showing no TLS inspection, IDPS or URL filtering and busiest-hour DataProcessed under Standard headroom; prices Premium minus Standard deployment hours |
+| Idle PostgreSQL/MySQL flexible servers | Running flexible servers with covered low CPU and zero active connections |
+| Non-production PostgreSQL and MySQL flexible servers idle at the same hours every week | Running non-production flexible servers idle on the same weekly schedule for at least two weeks (hourly CPU and connections from Azure Monitor); priced at compute for the stopped hours; stop/start fix comments only |
+| Oversized PostgreSQL/MySQL flexible servers | General Purpose and Memory Optimized servers whose covered CPU, memory, I/O and connection peaks fit the next smaller SKU in the same series |
+| High availability on non-production PostgreSQL/MySQL flexible servers | Running General Purpose or Memory Optimized flexible servers with zone-redundant or same-zone HA and common dev/staging tags; prices the standby compute (and notes standby storage) |
+| Idle Azure Cache for Redis | Caches with covered zero clients and commands processed |
+| Oversized Azure Cache for Redis | Standard C2–C6 and Premium P2–P5 caches whose per-shard memory, server load and connection peaks fit one size down in the same tier |
+| Empty AKS Standard clusters | AKS Standard clusters with every node pool at zero nodes and no autoscaling growth |
+| Idle AKS clusters | Running VMSS-backed AKS clusters with no ready pods outside system namespaces over the covered idle window |
+| AKS nodes the autoscaler marks unneeded held by pool minimums | Autoscaled pools at their minimum while cluster autoscaler unneeded-node counts stay positive over the metric window |
+| AKS node pools on retiring VM sizes | Running VMSS node pools on sizes Microsoft announced for retirement when a cheaper same-shape v5 size fits; pool move is review-only |
+| AKS node pools with billable managed OS disks | Running VMSS pools on Managed OS disks when the node size fits the same ephemeral OS size on cache or temp disk |
+| Manually scaled AKS node pools with low CPU and memory use | Running VMSS pools with the autoscaler off whose 14-day node metrics show fewer nodes could carry peak use; savings are removable nodes at retail VM rates; review-only (requests not visible) |
+| Non-production AKS user node pools idle at the same hours every week | Four weeks of node CPU peaks show recurring idle stretches in non-production user pools. Estimates VM compute savings from scaling to zero on a schedule. |
+| Non-production AKS clusters on the paid Standard tier | Standard Base-tier clusters with non-production cluster tags and 1–9 running nodes; prices the Standard versus Free tier management gap |
+| Idle Event Hubs Premium namespaces | Premium Event Hubs namespaces with covered zero incoming and outgoing messages |
+| Oversized Event Hubs Premium namespaces | Premium namespaces with two or more processing units whose covered CPU and memory peaks fit one step down |
+| Idle Service Bus Premium namespaces | Premium Service Bus namespaces with covered zero incoming and outgoing messages |
+| Oversized Service Bus Premium namespaces | Premium namespaces with two or more messaging units (non-partitioned) whose covered CPU and memory peaks fit one step down |
+| Premium Container Registry on Standard fit | Premium registries with no Premium-only ARM settings whose hourly Transactions and StorageUsed fit Standard; prices tier gap minus extra Standard storage |
+| Unused Standard public IP prefixes | Standard public IP prefixes with no allocated addresses |
+| Old managed-disk snapshots | Snapshots older than `-snapshot-age` days; unpriced (Azure bills used size, which ARM does not expose) |
+| Premium managed-disk snapshots | Non-incremental Premium_LRS / Premium_ZRS snapshots younger than `-snapshot-age` days; unpriced (rate gap in evidence; Azure bills used size) |
+| Idle provisioned Gen5 vCore SQL databases | Single General Purpose / Business Critical Gen5 databases with covered low CPU, no sessions and zero successful connections |
+| Oversized provisioned Gen5 vCore SQL databases | Single General Purpose / Business Critical Gen5 databases whose covered metric peaks fit one vCore size down in the same tier |
+| Business Critical SQL databases for General Purpose | Single Business Critical Gen5 databases whose 30-day IO, log and in-memory peaks fit General Purpose at the same vCores; skips databases flagged idle or oversized |
+| Provisioned General Purpose SQL databases for serverless | Single Gen5 General Purpose databases idle enough over 4 weeks of hourly metrics that serverless auto-pause would cost less; skips auto-pause blockers and databases flagged idle |
+| Single General Purpose SQL databases for elastic pool | Two or more Gen5 General Purpose singles on one server (same licence type and zone redundancy) whose summed hourly peaks fit a smaller vCore elastic pool; skips databases flagged idle, oversized or serverless |
+| Idle SQL Managed Instances | Ready instances with 14 covered days of low peak CPU and at most 1 GiB of writes |
+| Oversized Gen5 SQL Managed Instances | Instances whose 30-day CPU peak and reserved storage fit the next smaller vCore size |
+| Empty paid Windows App Service plans | Paid dedicated Windows plans with a complete empty site list |
+| Idle paid Windows App Service plans | Paid dedicated Windows plans whose sites show covered idle traffic and low plan CPU |
+| Oversized paid App Service plans | Paid dedicated Linux or Windows plans with three or more workers whose covered CPU and memory peaks fit fewer workers |
+| Empty App Service Environments v3 | Succeeded ASEv3 with no App Service plans (the full plan list read), billed as one Windows I1v2 instance. Zone-redundant ASEs and ASEs on dedicated hosts are skipped |
+| App Service plans on Premium v2 | Paid dedicated Linux or Windows Premium v2 plans (P1v2–P3v2) priced against the same-shape Premium v3 worker rate in the region |
+| Idle ExpressRoute circuits | Provisioned service-provider circuits with covered zero BitsIn/BitsOut; prices the monthly circuit fee from the peering location's Retail Prices zone |
+| Unprovisioned ExpressRoute circuits still billing | Service-provider circuits the provider has not provisioned; bills from service-key issue until delete; priced on the circuit monthly fee |
+| Large Hot storage without lifecycle | Storage accounts with ≥1 TiB Hot blob data and no lifecycle policy; cost-only (shows Hot spend, does not guess Cool/Cold savings) |
+| Hot blob data with no reads for 30 days | StorageV2 accounts with a Hot default tier, no lifecycle policy and no data-reading blob API calls for 30 days (metadata calls and writes don't count): priced as the Hot bill minus the Cool bill for the data that would move, with smart tier on zone-redundant accounts or a last-access lifecycle rule otherwise; from $5 a month |
+| Geo-redundant storage on a non-production account | StorageV2 accounts tagged as non-production. Estimates block blob savings from dropping the copy in the paired region while keeping the current local or zone redundancy. |
+| Premium v1 file shares over-provisioned | Premium_LRS/ZRS FileStorage shares whose provisioned quota exceeds data and baseline IOPS/throughput need (30-day PT1H metrics); priced on provisioned GiB; ledger books when quota is at or under the target |
+| Idle Front Door Standard/Premium | Standard_AzureFrontDoor / Premium_AzureFrontDoor profiles with covered zero RequestCount; prices the monthly base fee only |
+| Idle API Management | GA-tier services (Developer/Basic/Standard/Premium and GA v2) with covered zero Requests; prices capacity units |
+| Idle Azure AI Search | Paid dedicated services with covered zero SearchQueriesPerSecond and DocumentsProcessedCount; prices SU hours for basic/S1/S2/S3 |
+| Idle Synapse dedicated SQL pools | Online Synapse (and standalone DataWarehouse) pools with covered zero activity; prices DWU-hours; pause stops compute (storage keeps billing) |
+| Idle Container Instances | Running container groups with covered near-zero CPU and zero network; prices Linux Standard/Spot vCPU+memory hours |
+| Idle Azure-SSIS integration runtimes | Started Azure-SSIS runtimes in Data Factory with 14 days of zero package runs, zero starts and CPU at or under 5%; prices every node at the SSIS list rate (SSISDB on Azure SQL bills separately) |
+| Idle Azure OpenAI provisioned throughput deployments | Global, Data Zone and Regional provisioned OpenAI deployments with zero requests on all 14 days. Prices PTU hours and flags the effect of prepaid reservations. |
+| Azure OpenAI provisioned throughput deployments whose 30-day peak utilization fits on fewer PTUs | Provisioned deployments whose daily peak AzureOpenAIProvisionedManagedUtilizationV2 fits a smaller supported PTU count with peak under 80%; prices removable PTU-hours. |
+| Idle Consumption Container Apps with minimum replicas | Apps with ingress and HTTP-only scaling that kept replicas warm with zero requests on all 30 days. Prices idle CPU and memory before the free grant. |
+| Unused DDoS Network Protection plans | DDoS Network Protection plans with no associated VNets (or public IPs) visible; prices the Network Protection Plan meter |
+| Unused private endpoints | Private endpoints with no Approved private link connection |
+| Unused private DNS zones | Private DNS zones with no virtual network links and only the SOA record; priced at the marginal Zone 1 tier (0.50 first 25 zones, then 0.10) |
+| Empty public DNS zones | Public zones with only their SOA and NS records ($0.50 a month each for the first 25 zones). Medium confidence: a zone may be waiting for delegation |
+| Empty Standard virtual WAN hubs | Standard Virtual WAN hubs with no VNet connection, gateway, firewall, NVA or BGP peer; Route Server and Basic hubs skipped; prices the Standard Hub Unit hourly meter |
+| Empty dedicated hosts | Available dedicated hosts with no virtualMachines listed; prices the host SKU Dedicated Host meter (VMSS placement UNCONFIRMED → medium confidence) |
+| Unused capacity reservations | On-demand capacity reservations with unused units (sku.capacity minus allocated); skips Block, future-dated and shared groups; prices unused units at Linux PAYG |
+| NetApp capacity pools with unallocated space | Auto-QoS pools whose size is well above volume quotas; prices the shrink down to max(min pool, volume sum rounded to 4 TiB); Flexible/StandardZRS unpriced |
+| ExpressRoute gateways with no connections | ExpressRoute virtual network gateways with an empty connections list; prices by gateway SKU; deleting does not touch the circuit |
+| Idle Stream Analytics jobs | Running Cloud jobs with covered zero InputEvents (and heartbeat); prices SU × Standard / Standard V2 tier-0; stop loses window state |
+| Idle Azure Data Explorer clusters | Running clusters with covered zero queries and ingestion; unpriced (markup per-vCore UNCONFIRMED) |
+| Cosmos DB overprovisioned throughput | Manual RU/s far above peak NormalizedRUConsumption; prices the shrink to max(minimumThroughput, peak×1.3); skips serverless/autoscale/free |
+| Cosmos DB throughput billing mode | Manual or autoscale SQL throughput when 30 days of hourly metrics show the other mode saves ≥15% at list price; skips resources overprovisioned already flags |
+| Non-production Cosmos DB extra regions | Tagged dev/test/staging and replicated to multiple regions; prices removing extra regions' provisioned throughput (lower bound) |
+| Idle Analysis Services servers | Running (Succeeded) servers with covered idle metrics; prices by SKU; pausing stops compute (model persistence UNCONFIRMED) |
+| Azure Advisor Cost recommendations nothing else covers | Advisor's own cost recommendations for resources no other check reports, priced from Advisor's own estimate |
+| Log Analytics workspaces on the wrong pricing tier | Pay-as-you-go or commitment-tier workspaces whose last 31 days of Analytics ingestion fit a cheaper tier or pay-as-you-go |
+| Log Analytics tables paying for interactive retention | Analytics tables keeping data past the free retention window when long-term retention is cheaper |
+| Big Log Analytics tables that could use Basic | Analytics tables on the fixed Basic list (ContainerLogV2, AppTraces, StorageBlobLogs, StorageFileLogs, AKSAudit, AKSControlPlane) on pay-as-you-go |
+
+</details>
+
+Azure Advisor Cost recommendations are read too. When one matches a costhound finding on the same resource and charge, costhound's finding wins and shows Advisor's advice; otherwise they appear as `azure-advisor` findings priced from Advisor savings fields when monthly vs annual is unambiguous (never booked as fixes); subscription-scoped reservation and savings-plan advice stays purchase advice outside the waste total. `azure-savings-plan-to-buy` reads the same savings-plan estimates from Cost Management benefit recommendations and supersedes Advisor's duplicate savings-plan purchase advice when that read succeeds. `azure-reservation-to-buy` adds subscription-scoped VM, SQL, Cosmos DB and App Service reservation estimates from Consumption reservation recommendations; Advisor reservation advice is kept.
+
+App Service plan regions are stored as ARM names (for example `westeurope`, not `west europe`), so each App Service finding gets a new ID once after upgrading past that change.
+
+### Check your setup
+
+Before the first scan, verify access (read-only; no findings). Works on every plan, including free and no license:
+
+```
+costhound azure -check -auth cli -tenant <tenant-guid> -subscriptions <sub-guid>[,…]
+costhound azure -check -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -json
+```
+
+Exit 0 when access is ready (a NOTE may say your key does not cover the subscription), 1 when any line is FIX (each FIX names the role or command to run).
+
+### How to run
+
+After `az login` (Pro or Team):
+
+```
+costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid>[,…]
+costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -json
+costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -html report.html
+costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -out fixes
+```
+
+Team, with a service principal (`AZURE_CLIENT_SECRET` in the environment):
+
+```
+costhound azure -auth service-principal -tenant <tenant-guid> -subscriptions <sub-guid> -client-id <app-guid>
+costhound azure … -slack-webhook https://hooks.slack.com/...   # or $COSTHOUND_SLACK_WEBHOOK
+costhound azure … -fail-over 500                               # exit 3 when waste is >= $500/mo
+costhound azure … -fail-on-new                                 # exit 3 when priced waste is new since the last run
+costhound azure … -fail-on-unowned 200                         # exit 3 when unowned waste is >= $200/mo
+costhound azure … -tf-state infra/                             # mark findings managed in Terraform/OpenTofu state
+costhound azure … -tf-state prod.tfstate -fail-scope terraform # CI gates count only waste in those state files
+```
+
+<details>
+<summary><b>Show every Azure flag</b></summary>
+
+| Flag | Default | What it does |
+|---|---|---|
+| `-check` | off | verify access only (no findings); works on every plan, including free and no license |
+| `-html` | | Pro: write the interactive HTML report to this file |
+| `-slack-webhook` | | Team: post a summary to this webhook (also `$COSTHOUND_SLACK_WEBHOOK`) |
+| `-fail-over` | | Team: exit with code 3 when waste is at least this many $/month |
+| `-fail-on-new` | off | Team: exit with code 3 when there is new priced waste since the last run |
+| `-fail-on-unowned` | | Team: exit with code 3 when waste on resources with no owner tag is at least this many $/month |
+| `-fail-scope` | all | Team, with `-tf-state`: the CI gates count only the waste in those state files (`terraform`) or in none of them (`outside`) |
+| `-tf-state` | | Team: a Terraform/OpenTofu state file, or a folder of them, to mark what is managed in code (repeat for more) |
+| `-ignore-file` | `./.costhound.yaml` | acknowledged findings (same file format as AWS; Azure finding IDs work in it); `none` turns it off |
+| `-min-usd` | 0.50 | hide priced findings under this many dollars a month (the report says how many it hid, by check) |
+| `-no-fix` | off | hide the fix commands |
+| `-redact` | off | Pro: print a shareable copy (tenant, subscription, resource group, ARM IDs, names, addresses and owners become keyed tokens; fix commands are left out) |
+| `-redact-full` | | Pro: with `-redact`, also save the full JSON report to a new file; the redacted copy holds its SHA-256 |
+| `-redact-key` | your config folder | Pro: the key `-redact` uses, made on first use |
+| `-redact-map` | | Pro: with `-redact`, also write token → original to this file |
+| `-sign` | | Pro: also write the JSON report to this file, and its signature to `<file>.sig` |
+| `-sign-key` | your config folder | Pro: the signing key for `-sign` (make it with `costhound keygen`) |
+| `-snapshot-age` | 90 | report managed-disk snapshots older than this many days (must be at least 1) |
+| `-out` | | write a fix bundle to this new or empty folder |
+| `-concurrency` | 4 | subscriptions scanned at the same time |
+| `-no-history` | off | don't save this run or compare it with the last one |
+| `-history-dir` | | where runs are saved (default: `<config dir>/costhound/runs`) |
+
+</details>
+
+A failed Slack post warns and does not change the exit code. `-fail-on-new` with `-no-history` or no previous run fails nothing and prints why. Ignored findings leave the totals, the CI gates and Slack, as on AWS.
+
+### Plans
+
+Pro covers up to 3 slots shared by AWS account IDs, Azure subscription IDs and GCP project IDs, and scans Azure only with interactive `az login` (`-auth cli`). Team covers a whole Azure tenant or listed subscriptions, and service-principal scans. The key must name the subscriptions or the tenant.
+
+### Permissions
+
+The built-in Reader role on each scanned subscription. costhound only sends GET requests to Azure Resource Manager, from a fixed allowlist, and never reads data inside resources.
+
+### Prices
+
+From the public Azure Retail Prices API, USD list prices. A missing or ambiguous meter leaves a finding unpriced.
+Azure PAYG VM pricing looks up Linux and Windows rates by region and VM size. Resize suggestions use the regional Azure SKU catalog. Burstable, GPU, HPC, confidential, SAP/M-series and constrained-vCPU sizes are never suggested (they need a person's judgment).
+
+### Fix bundles
+
+`-out` writes `apply.sh` and `rollback.sh` for ten kinds of finding; costhound runs none of them unless you pick them in `costhound apply -from <folder>`, which asks twice. Every apply.sh re-checks the resource live (it still exists and is still stopped, unattached, unused, empty, Ready, Online or Running, with the reported size or SKU and the same tags), asks first, and changes nothing if anything differs:
+
+- stopped-but-allocated VMs: deallocate; rollback starts the VM.
+- unattached managed disks: an incremental snapshot first (re-checking the disk's uniqueId, and after the snapshot that lastOwnershipUpdateTime and Unattached are unchanged), and the delete only once it has succeeded; rollback makes the disk again from the snapshot with the same name, SKU, size, zone and tags. A disk with a customer-managed key, Azure Disk Encryption, a Trusted Launch or confidential VM security type, or private-link-only access needs a decision (exit 4); Ultra Disk, Premium SSD v2 and shared disks (maxShares > 1) stay review steps.
+- unused Standard public IPs: delete. The address can't be got back: rollback makes a new Standard static IP with the same name, zones and tags, and a different address.
+- empty App Service plans (Linux and Windows): delete; rollback makes the plan again, empty, with the same SKU, worker count, OS and tags, always passing `--is-linux true` or `--is-linux false`, then confirming `properties.reserved` matches.
+- empty Functions Premium plans (EP1–EP3): delete; rollback recreates the empty plan with the same SKU, minimum instances, OS and tags.
+- idle PostgreSQL/MySQL flexible servers (not replicas, HA off): stop; rollback starts the server. Azure starts a stopped flexible server again automatically after 7 days, so the stop only saves compute until then; storage stays billed.
+- idle Synapse dedicated SQL pools (workspace pools and standalone DataWarehouse databases): pause; rollback resumes. Storage keeps billing while paused.
+- idle Container Instances groups: stop; rollback starts. Stopping deallocates the containers (anything not on mounted storage is lost; the group's public IP may change on start).
+- idle Consumption Container Apps with minimum replicas: set minimum replicas to zero; rollback restores the scanned minimum.
+- unused Azure Hybrid Benefit on Windows VMs, Uniform scale sets, SQL VMs, provisioned vCore single databases, vCore elastic pools and SQL Managed Instances. The scripts re-check the billing flag before applying the benefit. For Azure SQL databases, pools and managed instances they set `BasePrice` and roll back to `LicenseIncluded`. Applying the benefit requires eligible licenses.
+
+Everything else is a review step, and the bundle's README says why for each: a disk kept by a deallocated VM (detaching it changes the VM), an empty load balancer (its frontends, probes and rules can't all be rebuilt the same) or an idle NAT gateway (its subnets would change, and a rebuild needs its public IPs still free), for example.
+
+### Limits
+
+Preview: each run is compared with the last scan of the same subscription set, and the verified-savings ledger records confirmed fixes (counted once, with what they have saved so far). `-no-history` skips both.
+
+## Google Cloud (preview)
+
+Pro and Team can run 82 Google Cloud preview checks. The report is labelled GCP (preview). See [first-time setup](docs/gcp.md).
+
+### What it scans
+
+<details>
+<summary><b>Show the 82 Google Cloud checks</b></summary>
 
 | Plan | What you get |
 |---|---|

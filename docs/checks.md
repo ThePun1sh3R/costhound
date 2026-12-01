@@ -153,6 +153,7 @@
 | azure | `azure-advisor` | pro (preview) | Azure Advisor Cost recommendations nothing else covers | provider estimate | no |
 | azure | `azure-aks-autoscaler-min-count` | pro (preview) | AKS nodes the autoscaler marks unneeded held by pool minimums | live list price | no |
 | azure | `azure-aks-nodepool-managed-os-disk` | pro (preview) | AKS node pools paying for managed OS disks where an ephemeral OS disk fits | live list price | no |
+| azure | `azure-aks-nodepool-off-hours` | pro (preview) | Non-production AKS user node pools idle at the same hours every week | live list price | no |
 | azure | `azure-aks-nodepool-previous-generation` | pro (preview) | AKS node pools on VM sizes Microsoft is retiring, priced above a current same-shape size | live list price | no |
 | azure | `azure-aks-nodepool-underused` | pro (preview) | Manually scaled AKS node pools whose nodes use a small part of their CPU and memory | live list price | no |
 | azure | `azure-aks-standard-tier-nonprod` | pro (preview) | Non-production AKS clusters on the paid Standard tier | live list price | no |
