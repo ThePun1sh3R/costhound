@@ -37,6 +37,7 @@ type Usage struct {
 	Days                   int
 	Reservations           []Reservation      // Commitments active, queued, or retired in the last 30 days
 	NatBytes               map[string]float64 // NAT gateway ID -> bytes sent out to destinations
+	NatIdleCovered         map[string]bool    // BytesOutToDestination reported on at least window-1 days (idle-nat)
 	NatProcessedBytes      map[string]float64 // NAT gateway ID -> bytes processed both ways over NatOptionDays whole days (Pro: nat-instance option)
 	NatPeak5mBytes         map[string]float64 // NAT gateway ID -> busiest 5 minutes, both directions added up
 	NatBytesCovered        map[string]bool    // NAT gateway had both byte metrics on every day of NatOptionDays
@@ -79,7 +80,9 @@ type Usage struct {
 
 	CacheExtendedPrices map[string]ExtendedPrice // ElastiCache node type -> extended-support $/node-hour (Price List)
 	TableActivity       map[string]float64       // DynamoDB table -> consumed read+write units over the window (table and indexes)
+	DDBIdleCovered      map[string]bool          // every TableActivity series for the table reported window-1 days (idle-dynamodb)
 	EFSConnections      map[string]float64       // EFS file system -> client connections over the window
+	EFSIdleCovered      map[string]bool          // ClientConnections reported on at least window-1 days (idle-efs)
 	StreamRecords       map[string]float64       // Kinesis stream -> records put + read over the window
 	CustomMetrics       map[string]int           // CloudWatch namespace (not AWS/*) -> metrics active in the last 3 hours
 	CustomMetricsCapped bool                     // listing stopped at the page cap: counts are a floor
