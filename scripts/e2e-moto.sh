@@ -1441,8 +1441,10 @@ def fixture_dispatch(self, environ, start_response):
     result = pro29v_dispatch(request, authorization)
     if result is not None:
         return result(environ, start_response)
-    result = pro29x_dispatch(request, authorization)
     result = pro29w_dispatch(request, authorization)
+    if result is not None:
+        return result(environ, start_response)
+    result = pro29x_dispatch(request, authorization)
     if result is not None:
         return result(environ, start_response)
     # CloudHSM V2 moto serves JSON 1.1, while Go DescribeClusters uses CBOR.
@@ -2939,9 +2941,6 @@ def fixture_dispatch(self, environ, start_response):
                 return Response("{}", content_type="application/x-amz-json-1.1")(
                     environ, start_response)
 
-    # OpenSearch DescribeReservedInstances (moto has none). Empty list so
-    # sizing stays priced and 29x/29z can read their own commitments in isolation.
-    if (request.method == "GET"
     # pro 11-29t: Shield UpdateSubscription (moto 5.2.5 has none) and
     # DescribeSubscription EndTime/StartTime as epoch seconds (moto emits
     # "dd/mm/YYYY, HH:MM:SS" strings the JSON 1.1 SDK cannot ReadTime).
@@ -2979,9 +2978,9 @@ def fixture_dispatch(self, environ, start_response):
                             content_type="application/x-amz-json-1.1")(
                 environ, start_response)
 
-    # pro 11-29o: OpenSearch DescribeReservedInstances (moto has none). Empty list
-    # so reserved() is not unread and sizing stays priced.
-    if (pro29o_fixture() and request.method == "GET"
+    # OpenSearch DescribeReservedInstances (moto has none). Empty list so
+    # sizing stays priced and 29x/29z can read their own commitments in isolation.
+    if (request.method == "GET"
             and request.path.rstrip("/").endswith("/2021-01-01/opensearch/reservedInstances")
             and f"/{fixture_region}/es/" in authorization
             and (pro29o_fixture() or fixture_reservation_lists(authorization))):
@@ -3874,11 +3873,11 @@ PY
   . scripts/e2e-pro29q.sh
   . scripts/e2e-pro29r.sh
   . scripts/e2e-pro29s.sh
+  . scripts/e2e-pro29t.sh
   . scripts/e2e-pro29u.sh
   . scripts/e2e-pro29v.sh
-  . scripts/e2e-pro29x.sh
-  . scripts/e2e-pro29t.sh
   . scripts/e2e-pro29w.sh
+  . scripts/e2e-pro29x.sh
   . scripts/e2e-pro29y.sh
   . scripts/e2e-pro29z.sh
 fi

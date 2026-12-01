@@ -35,6 +35,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/kinesis v1.58.0
 	github.com/aws/aws-sdk-go-v2/service/kms v1.63.0
 	github.com/aws/aws-sdk-go-v2/service/lambda v1.117.0
+	github.com/aws/aws-sdk-go-v2/service/lightsail v1.72.0
 	github.com/aws/aws-sdk-go-v2/service/memorydb v1.43.0
 	github.com/aws/aws-sdk-go-v2/service/networkfirewall v1.81.0
 	github.com/aws/aws-sdk-go-v2/service/opensearch v1.88.1
@@ -50,6 +51,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sagemaker v1.291.0
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.51.0
 	github.com/aws/aws-sdk-go-v2/service/sts v1.52.0
+	github.com/aws/aws-sdk-go-v2/service/wafv2 v1.88.0
 	github.com/aws/aws-sdk-go-v2/service/workspaces v1.83.3 // pinned: newer versions speak Smithy RPC v2 CBOR, which moto can't serve; AWS accepts JSON 1.1
 	github.com/aws/smithy-go v1.28.11
 	gopkg.in/yaml.v3 v3.0.1

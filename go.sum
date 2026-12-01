@@ -82,6 +82,8 @@ github.com/aws/aws-sdk-go-v2/service/kms v1.63.0 h1:Ovjb0ZSWfm+hPYFgU9BX0Oy7C/ob
 github.com/aws/aws-sdk-go-v2/service/kms v1.63.0/go.mod h1:VMuZyNobzmV/0SRCH5p+0dziD4U5AktOi3TzFMXq1rg=
 github.com/aws/aws-sdk-go-v2/service/lambda v1.117.0 h1:/0r/bWpqypusBKOSCl62WzJPbm1NLis72POikhFFbXc=
 github.com/aws/aws-sdk-go-v2/service/lambda v1.117.0/go.mod h1:Y/PfQ6QmryXcdj5kOOCMUYFYCiDvwuYpjCJJE76DEKs=
+github.com/aws/aws-sdk-go-v2/service/lightsail v1.72.0 h1:tJ1qMdfTikOK2SsblNkysaIkEHWDl/grN++zPObHVkI=
+github.com/aws/aws-sdk-go-v2/service/lightsail v1.72.0/go.mod h1:pddl4HGYMbaNCujFZmCTrH22RBuWAktNUrKrlneR+3U=
 github.com/aws/aws-sdk-go-v2/service/memorydb v1.43.0 h1:4Am1jCQlhgNCzLDF2PmF2luClO0/ZSCKJtiLflU5xwQ=
 github.com/aws/aws-sdk-go-v2/service/memorydb v1.43.0/go.mod h1:sfu05WR8SjVRTVEVYWA7fiTuPThuJb7taXe0cGojRmc=
 github.com/aws/aws-sdk-go-v2/service/networkfirewall v1.81.0 h1:o+ueUMDbNuEnUWJ3BaNoavIknXBLQv6xjARy/leZbWU=
@@ -118,6 +120,8 @@ github.com/aws/aws-sdk-go-v2/service/ssooidc v1.44.5 h1:uIOBLMhef4N16WguadoHKuBy
 github.com/aws/aws-sdk-go-v2/service/ssooidc v1.44.5/go.mod h1:NwWmkFLtsTVyXQpbzPOlYLwEoANkdCFjJRtrNcbg/vY=
 github.com/aws/aws-sdk-go-v2/service/sts v1.52.0 h1:IaBLmJWiIEtKkjXMgMbYGZk7WKXbYA8148wCMCXq9hU=
 github.com/aws/aws-sdk-go-v2/service/sts v1.52.0/go.mod h1:MG6N8U9+lY4LqchrlHPqCOSr7hyxw70XU0Et2YR3eNA=
+github.com/aws/aws-sdk-go-v2/service/wafv2 v1.88.0 h1:uiYyWlSZwDbkND1iji71nZweRO8TKn7FEY8UpINGTq4=
+github.com/aws/aws-sdk-go-v2/service/wafv2 v1.88.0/go.mod h1:IVG8m03w+OVMZFQ3unBy3/5BLdp1eo8aQqDkMpIMp38=
 github.com/aws/aws-sdk-go-v2/service/workspaces v1.83.3 h1:BGsqeNjK1Z8tF2Il5+1dUTllRa0Ju+cH5Gb2rlrQR+w=
 github.com/aws/aws-sdk-go-v2/service/workspaces v1.83.3/go.mod h1:Ra7vmqQtK4uvSfKxevnTqsRuNHA+OY0DrQhuwLiPJQo=
 github.com/aws/smithy-go v1.28.11 h1:2aArhkXe0dFld6IFMlaVy47SbSdU/ZGbDaE7X2DjZkI=
