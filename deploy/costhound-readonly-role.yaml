@@ -107,6 +107,7 @@ Resources:
                   - neptune-graph:GetGraph
                   - neptune-graph:ListTagsForResource
                   - application-autoscaling:DescribeScalableTargets
+                  - application-autoscaling:DescribeScheduledActions
                   - application-autoscaling:DescribeScalingPolicies
                   - ec2:DescribeFastSnapshotRestores
                   - backup:ListBackupVaults
@@ -261,6 +262,7 @@ Resources:
                   - ecs:ListContainerInstances
                   - ecs:DescribeContainerInstances
                   - ecs:DescribeCapacityProviders
+                  - ecs:DescribeClusters
                   - elasticloadbalancing:DescribeLoadBalancerAttributes
                   - elasticloadbalancing:DescribeTargetGroupAttributes
               # Keyspaces authorizes metadata listings on its system keyspaces.

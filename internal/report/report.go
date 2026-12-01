@@ -142,7 +142,10 @@ type Report struct {
 	// warm pool, ...), so a schedule added later still books it.
 	OffHoursASGs        map[string]map[string]OffHoursASGState `json:"off_hours_asgs,omitempty"`
 	PendingOffHoursASGs []checks.Finding                       `json:"pending_off_hours_asgs,omitempty"`
-	// PendingOffHours keeps an off-hours RDS, Aurora, Redshift or EC2 finding
+	// OffHoursECS maps account|region to every listed ECS service ARN and
+	// whether it has a recurring scale-to-zero action.
+	OffHoursECS map[string]map[string]bool `json:"off_hours_ecs,omitempty"`
+	// PendingOffHours keeps an off-hours RDS, Aurora, Redshift, EC2 or ECS finding
 	// that parked (Parked holds keys only) so a later delete or schedule still books.
 	PendingOffHours []checks.Finding `json:"pending_off_hours,omitempty"`
 	// NATShareAssets holds the current scan's billed assets by region.
@@ -668,7 +671,7 @@ func PriceNoteFor(sources map[string]string) string {
 // cheaper hour on the stopped ones, so the off-hours saving drops by the
 // largest such saving x saved hours / 168 (the stopped share of the month).
 // An RDS instance or Aurora cluster member a schedule stops may also get a
-// cheaper class (rds-oversized, rds-graviton, rds-old-class): the same trim.
+// cheaper class, and an ECS service may get a cheaper Fargate task.
 func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.Finding {
 	if !checks.BuildHasPro {
 		return findings
@@ -676,12 +679,18 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 	type instance struct{ account, region, id string }
 	other := map[instance]float64{}
 	dbOther := map[instance]float64{}
+	ecsOther := map[instance]float64{}
 	hidden := underMin(findings, minUSD)
 	for _, f := range findings {
 		if !f.Priced || hidden(f) {
 			continue
 		}
 		switch {
+		case f.Check == "fargate-oversized", f.Check == "fargate-x86":
+			if arn := f.Facts["arn"]; arn != "" {
+				k := instance{f.Account, f.Region, arn}
+				ecsOther[k] = max(ecsOther[k], f.MonthlyUSD)
+			}
 		case f.Check == "ec2-graviton", f.Check == "spot-candidate-nonprod", f.Check == "old-instance-type", f.Check == "ec2-sqlserver-overprovisioned",
 			f.Check == "compute-optimizer" && f.Facts["resource_type"] == "Ec2Instance":
 			for id, monthly := range f.EC2MemberSavings {
@@ -714,7 +723,7 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 			groupOther[k] = max(groupOther[k], f.MonthlyUSD)
 		}
 	}
-	if len(other) == 0 && len(groupOther) == 0 && len(dbOther) == 0 {
+	if len(other) == 0 && len(groupOther) == 0 && len(dbOther) == 0 && len(ecsOther) == 0 {
 		return findings
 	}
 	for i := range findings {
@@ -727,6 +736,14 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 			continue
 		}
 		switch f.Facts["kind"] {
+		case "ecs":
+			o := ecsOther[instance{f.Account, f.Region, f.Facts["arn"]}]
+			if o <= 0 {
+				continue
+			}
+			overlap := min(f.MonthlyUSD, o*float64(saved)/168)
+			f.MonthlyUSD -= overlap
+			f.Evidence = append(f.Evidence, fmt.Sprintf("Another finding lowers this service's Fargate task cost: this report counts %s/mo for the schedule after %s/mo already saved in the stopped hours.", Money(f.MonthlyUSD), Money(overlap)))
 		case "ec2":
 			o := other[instance{f.Account, f.Region, f.Facts["instance"]}]
 			if o <= 0 {

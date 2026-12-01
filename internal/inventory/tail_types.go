@@ -139,7 +139,7 @@ type Tail struct {
 	PCFnInvocations                                                       map[string]float64      // function -> calls on provisioned concurrency, any version or alias
 	PCPrice                                                               map[string]float64      // architecture (x86_64, arm64) -> the region's provisioned concurrency $/GB-second (Price List)
 	PCSeries                                                              map[string][]string     // function -> the Resource of each ProvisionedConcurrentExecutions series CloudWatch lists (2 weeks); nil: unread
-	OffHours                                                              map[string]*Hourly      // Team plans: "rds:<id>", "redshift:<id>" or "ec2:<id>" -> its hours; nil = not read
+	OffHours                                                              map[string]*Hourly      // Team plans: "<kind>:<id>" -> its hours; nil = not read
 	AuroraHours                                                           map[string]*Hourly      // Aurora Serverless v2 instance -> its last OffHoursWeeks weeks by the hour; nil = not read
 	AuroraBlocked                                                         map[string]string       // Aurora cluster -> the replication that keeps its writer awake ("binary logging", "logical replication"); read when AuroraHours is
 	AuroraZeroMin                                                         map[string]bool         // "engine|version" -> whether it can scale to 0 ACUs (DescribeDBEngineVersions); missing = unknown
@@ -159,6 +159,7 @@ type Tail struct {
 	ECSTaskSizes         map[string]ECSTaskSize
 	ECSCPUMax, ECSMemMax map[string]float64
 	FargatePrice         map[string]float64
+	ECSOffHoursSchedules map[string]bool // resource ID -> recurring scale-to-zero action; nil when unread
 	Reporting            map[string]bool // "domain:x", "variant:e/v", "warehouse:x", "attachment:x", "cache:x", "kafka:x"
 
 	SearchHour      map[string]float64 // OpenSearch instance type -> $/h
@@ -608,14 +609,22 @@ type ECSService struct {
 	Rollout                    string     // the PRIMARY deployment's rolloutState (COMPLETED, IN_PROGRESS, FAILED; "" when AWS doesn't say)
 	TaskSets                   bool
 	Scaled                     bool // Application Auto Scaling has a scalable target for it
-	CloudMap                   bool // ServiceRegistries is non-empty (traffic outside target groups)
-	ServiceConnect             bool // a deployment has Service Connect enabled
+	ScaleBounds                *ECSScaleBounds
+	NonProdTags                []string // matching environment tags from the service or its cluster
+	CloudMap                   bool     // ServiceRegistries is non-empty (traffic outside target groups)
+	ServiceConnect             bool     // a deployment has Service Connect enabled
 }
 
 // ECSProvider is one item of a capacity provider strategy.
 type ECSProvider struct {
 	Name         string
 	Weight, Base int32
+}
+
+// ECSScaleBounds is the current scalable target's capacity and schedule state.
+type ECSScaleBounds struct {
+	Min, Max           int
+	ScheduledSuspended bool
 }
 
 // ECSTaskSize is what fargate-oversized keeps of a task definition: its

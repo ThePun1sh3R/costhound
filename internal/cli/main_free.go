@@ -120,6 +120,7 @@ func recordFlowLogIDs(*inventory.Region, map[string]map[string]bool)            
 func recordECSClusterCounts(*inventory.Region, map[string]map[string]int)                     {}
 func recordEKSClusterNodes(*inventory.Region, map[string]map[string]int)                      {}
 func recordOffHoursASGs(*inventory.Region, map[string]map[string]report.OffHoursASGState)     {}
+func recordOffHoursECS(*inventory.Region, map[string]map[string]bool)                         {}
 func recordEKSNodeGroups(*inventory.Region, map[string]report.EKSNodeGroupLists)              {}
 func recordEMRClusters(*inventory.Region, map[string]map[string]bool)                         {}
 

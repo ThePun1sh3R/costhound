@@ -48,7 +48,7 @@ from moto.dynamodb.models import dynamodb_backends
 from moto.dms.models import FakeReplicationInstance
 from moto.efs.models import efs_backends
 from moto.awslambda.models import lambda_backends
-from moto.ecs.models import ContainerInstance, EC2ContainerServiceBackend, Service
+from moto.ecs.models import ContainerInstance, EC2ContainerServiceBackend, Service, ecs_backends
 from moto.ec2.models.nat_gateways import NatGateway
 from moto.core.responses import ActionResult
 from moto.ec2.models import ec2_backends
@@ -152,8 +152,8 @@ def init_fixture_ecs_service(self, *args, **kwargs):
         self.created_at = datetime.now(timezone.utc) - timedelta(days=40)
         self.running_count = 2
         self.pending_count = 0
-    # pro 11-29l: running==desired and PRIMARY deployment older than -usage-days 0 (1 day).
-    if str(self.name).startswith("e2e-pro29l-"):
+    # 29l needs a settled deployment; 30d also needs a service older than four weeks.
+    if str(self.name).startswith(("e2e-pro29l-", "e2e-pro30d-")):
         old = datetime.now(timezone.utc) - timedelta(days=40)
         self.created_at = old
         self.running_count = self.desired_count
@@ -166,6 +166,37 @@ def init_fixture_ecs_service(self, *args, **kwargs):
             d["desiredCount"] = self.desired_count
             d["rolloutState"] = "COMPLETED"
 Service.__init__ = init_fixture_ecs_service
+
+# Moto leaves deleted services INACTIVE and still returns them from ListServices.
+# Finish the deletion of a 30d fixture so the scan sees a complete listing without it.
+delete_ecs_service = EC2ContainerServiceBackend.delete_service
+def delete_fixture_ecs_service(self, cluster_name, service_name, force):
+    service = delete_ecs_service(self, cluster_name, service_name, force)
+    if service.cluster_name == "e2e-pro30d" and service.name.startswith("e2e-pro30d-"):
+        del self.services[f"{service.cluster_name}:{service.name}"]
+    return service
+EC2ContainerServiceBackend.delete_service = delete_fixture_ecs_service
+
+# Moto stores scheduled actions but does not execute them. The 30d fixture
+# uses a tag to remove one night of CPU and memory points after enabling scaling.
+tag_ecs_resource = EC2ContainerServiceBackend.tag_resource
+def tag_fixture_ecs_resource(self, arn, tags):
+    tag_ecs_resource(self, arn, tags)
+    dark_start = tags.get("e2e-dark-start")
+    service = self.services.get("e2e-pro30d:e2e-pro30d-idle")
+    if dark_start is not None and service is not None and arn == service.arn:
+        start = naive_utc(datetime.fromtimestamp(int(dark_start), timezone.utc))
+        end = start + timedelta(hours=12)
+        dims = [{"Name": "ClusterName", "Value": service.cluster_name},
+                {"Name": "ServiceName", "Value": service.name}]
+        cw = cloudwatch_backends[self.account_id][self.region_name]
+        cw.metric_data[:] = [
+            md for md in cw.metric_data
+            if not (md.name in ("CPUUtilization", "MemoryUtilization")
+                    and md.filter("AWS/ECS", None, dims)
+                    and start <= naive_utc(md.timestamp) < end)
+        ]
+EC2ContainerServiceBackend.tag_resource = tag_fixture_ecs_resource
 
 # pro 11-29l: moto's default registered MEMORY (7482) is below an m5.xlarge.
 init_ecs_ci = ContainerInstance.__init__
@@ -355,6 +386,9 @@ def pro29k_fixture():
 def pro29l_fixture():
     # Any EC2 resource tagged e2e-fixture=pro29l (moto's tag store: id -> {key: value}).
     return any(t.get("e2e-fixture") == "pro29l" for t in ec2_backends[fixture_account][fixture_region].tags.values())
+
+def pro30d_fixture():
+    return "e2e-pro30d" in ecs_backends[fixture_account][fixture_region].clusters
 
 def pro29m_fixture():
     # MQ / MSK / DAX / Redshift snapshot named e2e-pro29m-, or EC2 tagged pro29m.
@@ -2325,9 +2359,9 @@ def fixture_dispatch(self, environ, start_response):
                         "fixture": {"priceDimensions": {"fixture": {"unit": unit, "pricePerUnit": {"USD": rate}}}}
                     }}}))
             return Response(json.dumps({"PriceList": prices}), content_type="application/x-amz-json-1.1")(environ, start_response)
-        # AmazonECS Fargate Linux On-Demand for pro 11-29l (same rates as ecs_idle_pro.go
+        # AmazonECS Fargate Linux On-Demand for pro 11-29l and 11-30d (same rates as ecs_idle_pro.go
         # FargateRates fallback; offer 20261111234623, verified 2026-11-23).
-        if (pro29l_fixture() and params["ServiceCode"] == "AmazonECS"
+        if (params["ServiceCode"] == "AmazonECS" and (pro29l_fixture() or pro30d_fixture())
                 and any(f["Field"] == "regionCode" and f["Value"] == fixture_region for f in filters)):
             offers = [
                 ({"regionCode": fixture_region, "usagetype": "USE1-Fargate-vCPU-Hours:perCPU"}, "Hrs", "0.04048"),
@@ -4188,4 +4222,5 @@ PY
   . scripts/e2e-pro30a.sh
   . scripts/e2e-pro30b.sh
   . scripts/e2e-pro30c.sh
+  . scripts/e2e-pro30d.sh
 fi
