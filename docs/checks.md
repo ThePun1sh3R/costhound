@@ -316,6 +316,7 @@
 | gcp | `gcp-large-standard-bucket-no-lifecycle` | pro (preview) | Large Standard buckets without lifecycle | cost-only | no |
 | gcp | `gcp-log-ingest` | pro (preview) | Logs that cost the most to ingest into Cloud Logging | catalog snapshot | no |
 | gcp | `gcp-log-retention` | pro (preview) | Log buckets kept longer than the free 30 days | catalog snapshot | no |
+| gcp | `gcp-mig-off-hours` | pro (preview) | Non-production managed instance groups idle at the same hours every week | catalog snapshot | no |
 | gcp | `gcp-monitoring-ingest` | pro (preview) | Metric types that ingest the most chargeable data into Cloud Monitoring | catalog snapshot | no |
 | gcp | `gcp-multiregion-bucket-nonprod` | pro (preview) | Non-production bucket in a multi-region | catalog snapshot | no |
 | gcp | `gcp-old-custom-image` | pro (preview) | Old custom images | catalog snapshot | no |

@@ -9,6 +9,9 @@ costhound runs read-only on your machine, finds AWS resources you pay for and do
 | **Azure** (preview) | 108 | Pro, Team |
 | **Google Cloud** (preview) | 82 | Pro, Team |
 | **Total** | 339 | |
+| **Azure** (preview) | 107 | Pro, Team |
+| **Google Cloud** (preview) | 83 | Pro, Team |
+| **Total** | 338 | |
 
 </div>
 
@@ -104,6 +107,7 @@ You need **Viewer** (`roles/viewer`) and **Recommender Viewer** (`roles/recommen
 | **For** | anyone | one person: up to 3 slots (AWS accounts, Azure subscriptions or GCP projects) | a company: every account |
 | **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (108 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
 | **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, non-production databases, EC2 instances and Auto Scaling groups idle at the same hours every week |
+| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (83 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
 | **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | ✓ verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | ✓ summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
@@ -629,18 +633,166 @@ Preview: each run is compared with the last scan of the same subscription set, a
 
 ## Google Cloud (preview)
 
-Pro and Team can run 82 Google Cloud preview checks. The report is labelled GCP (preview). See [first-time setup](docs/gcp.md).
+Pro and Team can run 83 Google Cloud preview checks. The report is labelled GCP (preview). See [first-time setup](docs/gcp.md).
 
 ### What it scans
 
 <details>
-<summary><b>Show the 82 Google Cloud checks</b></summary>
+<summary><b>Show the 83 Google Cloud checks</b></summary>
 
 | Plan | What you get |
 |---|---|
 | Free | 43 AWS checks, with text and JSON reports. |
 | Pro | 103 more AWS checks, 107 Azure and 82 Google Cloud checks in preview, HTML reports and fix bundles. |
 | Team | 3 more AWS checks, AWS Organization scans, a local dashboard and CI gates. |
+| Unattached Persistent Disks | READY disks with no users, unattached for 7+ days, billed for capacity until deleted |
+| Disks kept on stopped VMs | Persistent Disks still attached to a TERMINATED VM |
+| Unused static public IPv4 | RESERVED static external IPv4 addresses with no users |
+| Public IPv4 on VMs | Attached external IPv4 on running VMs and confirmed static IPv4 on stopped VMs. Spot and preemptible findings are unpriced. A static address must also be released for the saving, since a detached one bills more. |
+| Idle running VMs | Running VMs with covered low CPU, network and disk ops, including predefined and custom types with catalog rates (MIG members are judged as a group, not individually) |
+| Non-production VMs idle at the same hours every week | Non-production standalone VMs idle on a repeating weekly schedule (nights and weekends); saving priced on vCPU and memory only unless the VM has sole-tenant placement, reservation affinity, or a commitment resource policy |
+| Non-production Cloud SQL instances idle at the same hours every week | Non-production PostgreSQL and MySQL primaries idle on a repeating weekly schedule; saving priced on vCPU and memory only (storage and IP keep billing) |
+| Oversized running VMs | Running VMs whose peaks fit a smaller size of the same series and shape listed in their zone, with measured egress under a quarter of that type's documented bandwidth cap (standalone VMs only; MIG members are covered by the MIG checks) |
+| Cheaper E2 family VMs | Running predefined N2 VMs whose same vCPU and memory E2 type costs at least $10 and 5% less after N2's sustained use discount, with CPU and egress peaks that fit E2 limits (standalone VMs only) |
+| Compute Engine resource commitments to buy | The steady floor of eligible VMs across scanned projects on a billing account, after subtracting active commitments. Shows one- and three-year savings and break-even usage as purchase advice outside the waste total. |
+| Expiring Compute Engine resource commitments | Commitments without auto-renew that end in the next 30 days or ended in the last 30 days, after checking for replacement capacity. Shows the estimated on-demand price increase when rates are available. |
+| Underused Compute Engine resource commitments | Compares commitments with at least 30 days left against eligible running VMs in the scanned projects. Flags at least 2 unused vCPUs and at least 10% unused. Estimated cost stays outside the waste total. |
+| Idle managed instance groups | Fixed-size managed instance groups whose every member is idle by the same VM metrics; resize to zero |
+| Managed instance group one size too big | Fixed-size MIGs whose every member fits the next-smaller machine type in the zone, including the same egress cap rule as oversized VMs; roll out a smaller template |
+| Non-production managed instance groups idle at the same hours every week | Non-production zonal and regional MIGs whose members are idle on a repeating weekly schedule; saving priced on member vCPU and memory only (disks keep billing) |
+| Idle pd-ssd that fit pd-balanced | pd-ssd disks on running VMs whose covered IOPS/throughput fit pd-balanced limits |
+| Idle Public NAT gateways | Public NATs with no attributable subnets, or with covered zero NAT bytes |
+| Idle HTTP(S) forwarding rules | Global external HTTP(S) forwarding rules with empty backends or covered zero requests |
+| Idle Classic VPN tunnels | ESTABLISHED Classic VPN tunnels with covered zero traffic |
+| Idle Cloud SQL PostgreSQL | Running Enterprise Cloud SQL PostgreSQL with covered low CPU and near-zero backends |
+| Oversized Cloud SQL | Running Enterprise Cloud SQL MySQL or PostgreSQL (including HA) whose covered peaks fit a smaller dedicated-core tier in the same series |
+| Idle Cloud SQL read replicas | Running MySQL and PostgreSQL replicas with covered low CPU and no client connections (the same bar as idle Cloud SQL). Cascading replicas and designated cross-region failover targets are skipped. |
+| Regional HA on non-production Cloud SQL | Running regional primaries with a non-production user label. Prices the difference in compute and storage between regional and zonal. |
+| Cloud SQL Enterprise Plus without data cache | Enterprise Plus N2 tiers with the data cache off, priced against the Enterprise custom tier with the same vCPUs and up to 6.5 GiB per vCPU, only when measured memory and connections fit that smaller memory. |
+| Stopped Cloud SQL storage | Stopped Cloud SQL PostgreSQL instances that still bill configured storage |
+| Cloud SQL in extended support | Running Cloud SQL MySQL and PostgreSQL on a major version past standard support, billed per vCPU-hour until upgraded; versions that enter it within 180 days are a forecast |
+| Idle Memorystore Redis | Basic Memorystore Redis with covered near-zero clients and no workload commands |
+| Oversized Memorystore Redis | Basic and Standard (HA, read replicas off) Memorystore Redis whose covered memory peaks fit a smaller whole-GB size |
+| Idle Filestore | Filestore instances with covered zero NFS activity |
+| Oversized Filestore instances | Zonal, Regional, Enterprise and High Scale SSD Filestore with covered peaks that fit a smaller shrinkable capacity (snapshots and performance headroom included) |
+| Idle Cloud Run minimum instances | Cloud Run services with a service-level minimum and covered zero requests |
+| Oversized Cloud Run services | Request-based Cloud Run services whose CPU and memory limits sit well above 30-day utilization peaks on billed instance time |
+| Empty regional GKE Standard clusters | Regional GKE Standard clusters with zero nodes and no autoscaling growth |
+| GKE node pool without autoscaling whose pods request far less than its nodes offer | Single-pool Standard clusters where pod requests fit on fewer nodes at 70% of allocatable CPU and memory |
+| Fixed-size GKE node pools in multi-pool clusters whose nodes use a small part of their CPU and memory | Multi-pool Standard clusters where node CPU and non-evictable memory use fit on fewer fixed-size nodes at 60% headroom |
+| Autoscaled GKE node pools at their minimum whose nodes use a small part of their CPU and memory | Multi-pool Standard clusters whose autoscaled pools sat at their minimum while hourly node use fits a lower minimum at 60% headroom |
+| GKE Standard clusters whose nodes are held by requests pods do not use | Standard clusters whose pod requests fill at least 60% of the nodes while use stays at half of the requests or less, even in the busiest 5 minutes: priced as the share of the node bill that requests sized to use would free, after the node-pool and Spot findings on the same pools |
+| Non-production MIGs and GKE node pools that may fit Spot | Managed instance groups and GKE node pools labelled non-production that still run standard VMs, priced at the Spot gap from the catalog snapshot; does not read commitments or reservations; groups labelled protect, keep, do-not-delete, standby or replica are skipped |
+| GKE clusters in extended support | Extended release channel clusters on a minor version past standard support, billed the extended period cluster management fee until upgraded; minors that leave standard support within 180 days are a forecast |
+| Idle Cloud Composer 2 environments | Running Composer 2 environments with covered zero DAG and task runs |
+| Idle Vertex AI endpoints | Endpoints with dedicated replicas and covered zero predictions |
+| Idle Spanner instances | Provisioned Spanner with covered near-zero CPU and no API requests |
+| Oversized Spanner instances | Provisioned READY Spanner (no autoscaling) whose covered CPU and storage peaks fit a smaller allowed processing-unit size |
+| Idle AlloyDB primaries | Running AlloyDB primaries with covered low CPU and near-zero backends |
+| Oversized AlloyDB instances | READY AlloyDB primaries and read pools (no autoscaling) on default N2 highmem whose covered CPU, memory and connection peaks fit one vCPU step smaller |
+| Idle Bigtable instances | PRODUCTION Bigtable with serve nodes and covered zero server requests |
+| Oversized Bigtable clusters | PRODUCTION Bigtable clusters (no autoscaling) whose covered CPU and storage peaks fit fewer serve nodes; priced per cluster region |
+| Idle Dataproc clusters | RUNNING Dataproc clusters with covered zero jobs |
+| Old disk snapshots | READY Compute Engine snapshots older than `-snapshot-age` days (default 90) that no snapshot schedule made; priced only when no newer snapshot of the same disk exists, because snapshots are incremental |
+| Idle Cloud SQL MySQL | Running Enterprise Cloud SQL for MySQL with covered low CPU and near-zero connections |
+| Idle Memorystore Redis Standard | Standard (HA) Memorystore Redis without read replicas, with covered near-zero clients and no client commands on the primary |
+| Idle HA VPN tunnels | ESTABLISHED HA VPN tunnels with covered zero traffic, reported only when every tunnel on the gateway is idle |
+| Idle Interconnect VLAN attachments | ACTIVE Dedicated and Partner VLAN attachments with covered zero traffic, reported only when every attachment on the same network in that region is idle |
+| Large Standard buckets without lifecycle | Buckets with at least 1 TiB in Standard storage, Autoclass off and no lifecycle rule that deletes objects or changes their class; cost only (the monthly cost is shown, no saving is counted) |
+| Standard buckets with no object reads for 30 days | Regional or multi-region Standard buckets at least 31 days old, Autoclass off, with no reads in 30 days; prices Autoclass Nearline savings minus the management fee; review-only enable Autoclass |
+| Non-production bucket in a multi-region | US, EU or Asia multi-region buckets with non-production labels and Standard bytes in Monitor; priced as the regional Standard list-price gap; review-only relocate fix |
+| Cloud Storage soft-deleted object bytes | Buckets at least 7 days old with soft delete enabled and at least 100 GiB in soft-deleted bytes (Monitor `storage/total_bytes`, type `soft-deleted-object`); saving priced on STANDARD GiB at the list rate |
+| Cloud Storage noncurrent versions without expiry | At least 100 GiB in noncurrent object bytes and no bucket-wide lifecycle Delete rule that expires noncurrent versions (versioning may be off with old versions left); STANDARD bytes priced at the list rate |
+| Cloud Storage incomplete multipart uploads | At least 1 GiB in unfinished multipart upload bytes with no bucket-wide AbortIncompleteMultipartUpload rule; STANDARD bytes priced at the list rate |
+| BigQuery datasets on the more expensive storage billing model | Datasets billed on logical bytes where physical would be cheaper (or the reverse when time-travel volume dominates), from table storage stats and catalog logical vs physical GiB-month rates; US/EU multi-region and regional locations; first 10 GiB/mo per storage type not deducted |
+| BigQuery time-travel windows longer than needed on physical billing | Physical-billing datasets with more than 2 days of time travel and billable time-travel physical bytes; saving priced by shortening `maxTimeTravelHours` to 48 at the active physical GiB-month rate; skips datasets the storage-billing check already flagged |
+| BigQuery reservation paying for baseline slots no project uses | Older reservations with paid baseline slots, no assignments or idle-slot sharing, and pay-as-you-go savings after active commitments |
+| Log buckets kept longer than the free 30 days | User-defined Cloud Logging buckets (not _Required) with retention over 30 days, unlocked, and charged bytes_stored past the default window; priced from the catalog GiB-month rate × retained volume |
+| Logs that cost the most to ingest into Cloud Logging | Per-project `logging.googleapis.com/byte_count` by log ID over the metric window; up to five logs whose cutting would save at least $25/month at list price after the project free ingest tier (vended VPC/firewall/NAT logs at the vended rate) |
+| Metric types that ingest the most chargeable data into Cloud Monitoring | Per-project `monitoring.googleapis.com/billing/bytes_ingested` and `samples_ingested` by `metric.label.metric_type` over the metric window; up to five chargeable types whose excluding would save at least $25/month at tiered Monitoring list price (Ops Agent, custom, logs-based, and Managed Prometheus metrics) |
+| Idle Vertex AI Workbench instances | ACTIVE Workbench (notebooks v2) instances whose underlying Compute Engine VM shows covered low CPU; priced as VM compute plus the Workbench management fee (e2/n1/n2/n2d); CPU idle is an approximation of Workbench's kernel-activity shutdown |
+| Idle Dataflow streaming jobs | RUNNING STREAMING jobs with covered zero throughput; priced from current worker vCPU, memory and disk (Streaming Engine units not priced) |
+| Idle regional LB forwarding rules | Regional external Application LB and regional proxy Network LB forwarding rules with covered zero traffic; unpriced (docs do not say how regional rules bill) |
+| Old custom images | READY project custom images older than `-snapshot-age` (default 90 days); low confidence because no API says whether a template or MIG still uses the image |
+| Unused Compute Engine reservations | READY single-project specific reservations with fewer VMs in use than reserved; skips commitment-attached, auto-deleting, shared, managed-service, placement and future-reservation ones; priced as the unused VMs' vCPU and memory (e2/n1/n2/n2d; GPUs, local SSDs and other families unpriced); review only, released capacity may not come back |
+| Empty sole-tenant nodes | Nodes with no VMs in READY sole-tenant node groups, minus the holdback `MIGRATE_WITHIN_NODE_GROUP` needs; skips groups whose autoscaler keeps them as its minimum; priced as node vCPU and memory plus the sole-tenancy premium |
+| Idle Cloud SQL SQL Server | Like Idle Cloud SQL MySQL, for SQL Server instances; priced as compute plus the SQL Server license for 2017, 2019, 2022 and 2025 (Express free); other versions, 2017 Standard on 4 or fewer vCPUs and 2025 Web show compute only |
+| Large Artifact Registry repositories without cleanup | Standard repositories of at least 100 GiB with no cleanup policy, or policies only in dry run; cost only: shows the monthly storage cost (free tier not deducted), not a saving |
+| Old machine images | READY machine images older than `-snapshot-age`; low confidence and report only, since machine images are deliberate VM backups; multi-region storage unpriced |
+| Idle Cloud Data Fusion instances | ACTIVE instances older than the metric window with a liveness series and no pipeline runs; low confidence (v2 metrics may be opt-in); priced at the edition hourly rate × 730, Basic minus its 120 free hours a month |
+| Idle Vector Search deployed indexes | Deployed indexes (not the storage tier) with replicas reporting and covered zero queries; priced as shards × replicas × the serving machine's node-hour rate; automatic resources unpriced |
+| Idle Memorystore for Memcached | READY instances whose nodes report uptime but served no operations; unpriced (catalog has M1 and M2 rates; Google does not document which applies) |
+| Idle Memorystore for Valkey | ACTIVE instances older than the metric window with covered near-zero client connections on every node and no data commands; cross-region secondaries skipped; priced as provisioned shards × (1 + replicas) × the regional node-hour rate |
+| Idle Memorystore for Redis Cluster | ACTIVE clusters older than the metric window with covered near-zero client connections and no data commands. Cross-region secondaries are skipped. Pricing uses shards × (1 + replicas per shard) × the regional node-hour rate |
+| Cloud TPUs with idle TensorCores | READY, non-reserved nodes with covered idle TensorCores over 14 days. On-demand v5e, v5p and v6e are priced by topology chip count and the regional chip-hour rate |
+| Idle Dataproc Metastore services | ACTIVE services reporting health with no requests; flagged even with deletion protection on (the fix says to honor it); priced by tier, Metastore 2 by scaling factor |
+| Over-provisioned Hyperdisk performance | One finding per over-provisioned dimension (IOPS, throughput) on Hyperdisk Extreme, Throughput, Balanced and Balanced HA disks on one running VM; targets keep Google's per-size minimums, Balanced IOPS/throughput coupling, 30% headroom and Balanced's free baseline, and need a 20% saving; storage-pool and ML disks skipped |
+| GCP Recommender cost recommendations nothing else covers (idle SQL/image/reservation/GKE, Run, CUD purchase advice, bucket soft-delete) | Recommender rows nothing else covers; priced from Recommender when USD savings are clear; CUD purchase advice is kind `commitment` and never in the waste total |
+
+</details>
+
+GCP Recommender ACTIVE recommendations are read too: idle VM/disk/address and machine-type, Cloud SQL idle and overprovisioned, idle custom images, GKE diagnosis cost/idle-cluster, idle and underused reservations, Cloud Run cost, MIG machine-type, CUD usage-commitment (kind `commitment`, never in the waste total), and Cloud Storage bucket soft-delete. When one matches a costhound finding on the same resource, costhound's finding wins and shows Recommender's advice; otherwise they appear as `gcp-recommender` findings priced from Recommender's own `costProjection` when USD savings and duration are unambiguous (never booked as fixes). `gcp-cud-to-buy` supersedes Compute Engine usage commitment recommendations in each project and region it covers.
+
+### Check your setup
+
+Before the first scan, verify access (read-only; no findings). Works on every plan, including free and no license:
+
+```
+costhound gcp -check -projects <project-id>[,…] -quota-project <project-id>
+costhound gcp -check -projects <project-id> -quota-project <project-id> -json
+```
+
+Exit 0 when access is ready (a NOTE may say your key does not cover the project), 1 when any line is FIX (each FIX names the role or command to run).
+
+### How to run
+
+After `gcloud auth application-default login` (Pro or Team):
+
+```
+costhound gcp -projects <project-id>[,…] -quota-project <project-id>
+costhound gcp -projects <project-id> -quota-project <project-id> -json
+costhound gcp -projects <project-id> -quota-project <project-id> -html report.html
+costhound gcp -projects <project-id> -quota-project <project-id> -out fixes
+```
+
+Team automation (same semantics as AWS / Azure):
+
+```
+costhound gcp … -slack-webhook https://hooks.slack.com/...   # or $COSTHOUND_SLACK_WEBHOOK
+costhound gcp … -fail-over 500
+costhound gcp … -fail-on-new
+costhound gcp … -fail-on-unowned 200
+costhound gcp … -tf-state infra/                             # mark findings managed in Terraform/OpenTofu state
+costhound gcp … -tf-state prod.tfstate -fail-scope outside   # CI gates count only waste outside those state files
+```
+
+<details>
+<summary><b>Show every Google Cloud flag</b></summary>
+
+| Flag | Default | What it does |
+|---|---|---|
+| `-check` | off | verify access only (no findings); works on every plan, including free and no license |
+| `-html` | | Pro: write the interactive HTML report to this file |
+| `-slack-webhook` | | Team: post a summary to this webhook (also `$COSTHOUND_SLACK_WEBHOOK`) |
+| `-fail-over` | | Team: exit with code 3 when waste is at least this many $/month |
+| `-fail-on-new` | off | Team: exit with code 3 when there is new priced waste since the last run |
+| `-fail-on-unowned` | | Team: exit with code 3 when waste on resources with no owner label is at least this many $/month |
+| `-fail-scope` | all | Team, with `-tf-state`: the CI gates count only the waste in those state files (`terraform`) or in none of them (`outside`) |
+| `-tf-state` | | Team: a Terraform/OpenTofu state file, or a folder of them, to mark what is managed in code (repeat for more) |
+| `-ignore-file` | `./.costhound.yaml` | acknowledged findings (same file format as AWS; GCP finding IDs work in it); `none` turns it off |
+| `-min-usd` | 0.50 | hide priced findings under this many dollars a month (the report says how many it hid, by check) |
+| `-no-fix` | off | hide the fix commands |
+| `-redact` | off | Pro: print a shareable copy (project IDs/numbers, resource paths and self links, names, addresses and owners become keyed tokens; fix commands are left out) |
+| `-redact-full` | | Pro: with `-redact`, also save the full JSON report to a new file; the redacted copy holds its SHA-256 |
+| `-redact-key` | your config folder | Pro: the key `-redact` uses, made on first use |
+| `-redact-map` | | Pro: with `-redact`, also write token → original to this file |
+| `-sign` | | Pro: also write the JSON report to this file, and its signature to `<file>.sig` |
+| `-sign-key` | your config folder | Pro: the signing key for `-sign` (make it with `costhound keygen`) |
+| `-snapshot-age` | 90 | report snapshots at least this many days old, like the AWS option |
+| `-out` | | write a fix bundle to this new or empty folder |
+| `-concurrency` | 4 | projects scanned at the same time |
+| `-no-history` | off | don't save this run or compare it with the last one |
+| `-history-dir` | | where runs are saved (default: `<config dir>/costhound/runs`) |
 
 [Pricing](https://costhound.dev/pricing)
 
