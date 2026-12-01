@@ -155,11 +155,11 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 // writeSkips prints real skips grouped by call and error, so one missing
 // permission is one line, not one line per region.
 func writeSkips(w io.Writer, regions []string, skipped []inventory.Skip) {
-	type key struct{ what, err string }
+	type key struct{ what, err, resource string }
 	where := map[key][]string{}
 	var order []key
 	for _, s := range skipped {
-		k := key{s.What, s.Error}
+		k := key{s.What, s.Error, s.Resource}
 		if _, ok := where[k]; !ok {
 			order = append(order, k)
 		}
@@ -173,7 +173,11 @@ func writeSkips(w io.Writer, regions []string, skipped []inventory.Skip) {
 		if len(regions) > 1 && len(rs) == len(regions) {
 			in = "all regions"
 		}
-		fmt.Fprintf(w, "  %-44s %-22s %s\n", k.what, k.err, in)
+		what := k.what
+		if k.resource != "" {
+			what += " (" + k.resource + ")"
+		}
+		fmt.Fprintf(w, "  %-44s %-22s %s\n", what, k.err, in)
 	}
 	fmt.Fprintf(w, "\n")
 }

@@ -83,9 +83,10 @@ type ELBTagsAPI interface {
 
 // Skip records something that could not be read.
 type Skip struct {
-	Region string `json:"region"`
-	What   string `json:"what"`
-	Error  string `json:"error"`
+	Region   string `json:"region"`
+	What     string `json:"what"`
+	Error    string `json:"error"`
+	Resource string `json:"resource,omitempty"` // empty for an account- or region-wide skip
 }
 
 // TargetIP is a load balancer target registered by IP address (canonical

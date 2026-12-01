@@ -188,7 +188,10 @@ for run in (before, partial, fixed):
         fail(f"plan/regions/account: {run.get('plan')} {run.get('regions')} {run.get('account')}", run)
     if any(skip.get("what") == "pricing:GetProducts" for skip in (run.get("skipped") or [])):
         fail("Price List read failed", run)
-    if any(skip.get("what") == "cloudwatch:ContainerInsights" for skip in (run.get("skipped") or [])):
+    # Earlier parts leave clusters with missing or short Container Insights history.
+    if any(skip.get("what") == "cloudwatch:ContainerInsights"
+           and skip.get("resource", "") in ("", eks_name)
+           for skip in (run.get("skipped") or [])):
         fail("Container Insights not judged", run)
     calls = (run.get("run") or {}).get("calls") or []
     for service, op in list_reads + (() if run is fixed else detail_reads):
