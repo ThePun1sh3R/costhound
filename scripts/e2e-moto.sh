@@ -3520,17 +3520,19 @@ if [ -f "$SIGNKEY" ]; then
   go build -tags pro -o bin/costhound-license ./cmd/costhound-license
   KEY=$(bin/costhound-license issue -key "$SIGNKEY" -plan team -accounts 123456789012 -id e2e-team)
   HIST=$(mktemp -d)
+  # Team uses the built-in prices when moto cannot serve the eu-west-1 Price List.
+  # Keep the host's cached regional prices out of those scans.
   # Terraform state that manages the planted orders table, with a secret costhound must never repeat.
   mkdir -p .e2e/tf
   printf '%s\n' '{"version": 4, "resources": [{"mode": "managed", "type": "aws_dynamodb_table", "name": "orders", "instances": [{"attributes": {"id": "e2e-orders", "arn": "arn:aws:dynamodb:eu-west-1:123456789012:table/e2e-orders", "e2e_secret": "e2e-tf-secret-value"}}]}]}' > .e2e/tf/prod.tfstate
-  "$BIN" -regions $R -license "$KEY" -usage-days 0 -json -html .e2e/report.html -ics .e2e/cliffs.ics -tf-state .e2e/tf -history-dir "$HIST" -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -min-usd 0 > .e2e/report-team.json 2> .e2e/team.err
+  XDG_CACHE_HOME="$HIST/cache" "$BIN" -regions $R -license "$KEY" -usage-days 0 -json -html .e2e/report.html -ics .e2e/cliffs.ics -tf-state .e2e/tf -history-dir "$HIST" -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -min-usd 0 > .e2e/report-team.json 2> .e2e/team.err
   rm -f .e2e/redact.key .e2e/redact-map.json .e2e/report-full.json
-  "$BIN" -regions $R -license "$KEY" -usage-days 0 -json -redact -redact-full .e2e/report-full.json -redact-key .e2e/redact.key -redact-map .e2e/redact-map.json -no-history \
+  XDG_CACHE_HOME="$HIST/cache" "$BIN" -regions $R -license "$KEY" -usage-days 0 -json -redact -redact-full .e2e/report-full.json -redact-key .e2e/redact.key -redact-map .e2e/redact-map.json -no-history \
     -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -min-usd 0 > .e2e/report-redacted.json 2> .e2e/redact.err || true # a refusal is reported below
   # Signed: a key of our own, a signed redacted copy, verify it, then a tampered copy must fail.
   rm -f .e2e/keys/report-signing.key .e2e/keys/report-signing.pub .e2e/signed.json .e2e/signed.json.sig
   "$BIN" keygen -dir .e2e/keys > .e2e/keygen.out 2>&1 || true
-  "$BIN" -regions $R -license "$KEY" -usage-days 0 -no-history -redact -redact-key .e2e/redact.key -sign .e2e/signed.json -sign-key .e2e/keys/report-signing.key \
+  XDG_CACHE_HOME="$HIST/cache" "$BIN" -regions $R -license "$KEY" -usage-days 0 -no-history -redact -redact-key .e2e/redact.key -sign .e2e/signed.json -sign-key .e2e/keys/report-signing.key \
     -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -min-usd 0 > /dev/null 2> .e2e/sign.err || true
   "$BIN" verify -key .e2e/keys/report-signing.pub .e2e/signed.json > .e2e/verify-ok.out 2>&1 && echo 0 > .e2e/verify-ok.code || echo $? > .e2e/verify-ok.code
   sed 's/"total_monthly_usd": *[0-9.]*/"total_monthly_usd": 1/' .e2e/signed.json > .e2e/tampered.json && cp .e2e/signed.json.sig .e2e/tampered.json.sig
@@ -3717,7 +3719,7 @@ PY
   # Savings ledger: delete the planted disk, scan again with the same
   # thresholds, and the ledger must show one verified $10/mo fix.
   aws ec2 delete-volume --volume-id "$VOL"
-  "$BIN" -regions $R -license "$KEY" -usage-days 0 -json -history-dir "$HIST" -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -min-usd 0 > .e2e/report-team2.json 2> /dev/null
+  XDG_CACHE_HOME="$HIST/cache" "$BIN" -regions $R -license "$KEY" -usage-days 0 -json -history-dir "$HIST" -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -min-usd 0 > .e2e/report-team2.json 2> /dev/null
   python3 - <<'PY'
 import json, sys
 l = json.load(open(".e2e/report-team2.json")).get("ledger") or {}
