@@ -1,6 +1,6 @@
 # costhound
 
-costhound runs read-only on your machine, finds cloud resources you pay for and don't use, and estimates the waste in dollars.
+costhound runs read-only on your machine, finds AWS resources you pay for and don't use, and estimates the waste in dollars. Pro adds Azure and Google Cloud.
 
 <p align="center">
   <picture>
@@ -15,7 +15,7 @@ costhound runs read-only on your machine, finds cloud resources you pay for and 
 - **Windows**. Download the `.exe` from [Releases](https://github.com/ThePun1sh3R/costhound/releases).
 - **Go**. Run `go install github.com/ThePun1sh3R/costhound@latest` for the free build.
 
-The installer checks the SHA-256 sum before installing. [Install details](docs/install.md).
+The installer checks the SHA-256 sum before installing. If `costhound` isn't found, add `~/.local/bin` to your PATH ([details](docs/install.md)).
 
 ## First scan
 
@@ -56,7 +56,7 @@ Open `report.html` to sort and filter findings and see what each fix could save.
 |---|---|
 | Free | 43 AWS checks, with text and JSON reports. |
 | Pro | 103 more AWS checks, 107 Azure and 82 Google Cloud checks in preview, HTML reports and fix bundles. |
-| Team | 3 more AWS checks, organization-wide scans, a local dashboard and CI gates. |
+| Team | 3 more AWS checks, AWS Organization scans, a local dashboard and CI gates. |
 
 [Pricing](https://costhound.dev/pricing)
 
