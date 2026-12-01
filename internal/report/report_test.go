@@ -63,7 +63,7 @@ func TestText(t *testing.T) {
 		"Unattached EBS volumes", "$100.00/mo",
 		"fix: a", "... and 2 more (run with -json for all of them)",
 		"Not priced, worth a look:", "t2.micro",
-		"Couldn't check", "logs:DescribeLogGroups", "AccessDeniedException", "all regions",
+		"Couldn't check", "logs:DescribeLogGroups", "access denied (role or account plan)", "all scanned regions",
 		"never changes anything",
 		"Team adds Organization-wide reports, Slack and CI gates.",
 	} {
@@ -179,13 +179,17 @@ func TestRegionRestrictionIsOneParagraph(t *testing.T) {
 	var b bytes.Buffer
 	r.Text(&b, true)
 	out := b.String()
-	for _, w := range []string{"2 region(s) blocked for this account by a region restriction", "ap-south-1, us-east-1", "ec2:DescribeImages", "all regions", "RequestLimitExceeded"} {
+	for _, w := range []string{"2 region(s) blocked for this account by a region restriction", "ap-south-1, us-east-1", "ec2:DescribeImages", "eu-north-1", "RequestLimitExceeded", "access denied (role or account plan)"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("text misses %q\n%s", w, out)
 		}
 	}
 	if n := strings.Count(out, "ec2:DescribeImages"); n != 1 {
 		t.Errorf("a permission denied in every region should be one line, got %d\n%s", n, out)
+	}
+	// Blocked-region copies of the same denial stay out of "Couldn't check".
+	if strings.Contains(out, "ap-south-1 ec2") || strings.Count(out, "UnauthorizedOperation") > 0 {
+		t.Errorf("blocked-region denials leaked into Couldn't check:\n%s", out)
 	}
 }
 

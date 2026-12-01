@@ -41,12 +41,46 @@ func (ri *RunInfo) Totals() (all, denied, refused int) {
 	return all, denied, refused
 }
 
+// DeniedInBlocked counts denied calls whose region is in blocked.
+func (ri *RunInfo) DeniedInBlocked(blocked []Blocked) int {
+	if ri == nil || len(blocked) == 0 {
+		return 0
+	}
+	b := blockedSet(blocked)
+	n := 0
+	for _, c := range ri.Calls {
+		if c.Outcome != "denied" {
+			continue
+		}
+		if b[c.Region] || b[bareRegion(c.Region)] {
+			n += c.Count
+		}
+	}
+	return n
+}
+
 // CloudTrailCheck is a command that lists this run's write events in one
 // region: it should print [] (CloudTrail keeps 90 days of event history).
 func (ri *RunInfo) CloudTrailCheck(region string) string {
 	return fmt.Sprintf("aws cloudtrail lookup-events --region %s --start-time %s --end-time %s "+
 		"--lookup-attributes AttributeKey=ReadOnly,AttributeValue=false --query \"Events[?contains(CloudTrailEvent, '%s')]\"",
 		region, ri.Started.Add(-time.Minute).UTC().Format(time.RFC3339), ri.Finished.Add(time.Minute).UTC().Format(time.RFC3339), ri.UserAgent)
+}
+
+// CloudTrailRegion picks a region that was actually scanned (not blocked by a
+// region restriction) for the CloudTrail check command.
+func (r *Report) CloudTrailRegion() string {
+	b := blockedSet(r.BlockedRegions)
+	for _, reg := range r.Regions {
+		if isGlobalRegion(reg) || b[reg] || b[bareRegion(reg)] {
+			continue
+		}
+		return reg
+	}
+	if len(r.Regions) > 0 {
+		return r.Regions[0]
+	}
+	return "us-east-1"
 }
 
 func (r *Report) writeRun(w io.Writer) {
@@ -58,13 +92,16 @@ func (r *Report) writeRun(w io.Writer) {
 	fmt.Fprintf(w, "This run (%s): %d read-only AWS calls", ri.ID, all-refused)
 	if denied > 0 {
 		fmt.Fprintf(w, ", %d of them denied", denied)
+		if n := ri.DeniedInBlocked(r.BlockedRegions); n > 0 {
+			fmt.Fprintf(w, " (%d in blocked regions)", n)
+		}
 	}
 	fmt.Fprintln(w, ". costhound refuses any call that could change something, or that returns secret values or data.")
 	if refused > 0 {
 		fmt.Fprintf(w, "  %d call(s) refused before they were sent: see \"run\" in -json.\n", refused)
 	}
 	if len(r.Regions) > 0 {
-		fmt.Fprintf(w, "  Check it in CloudTrail, region by region (expect []):\n  %s\n", ri.CloudTrailCheck(r.Regions[0]))
+		fmt.Fprintf(w, "  Check it in CloudTrail, region by region (expect []):\n  %s\n", ri.CloudTrailCheck(r.CloudTrailRegion()))
 	}
 	fmt.Fprintln(w)
 }

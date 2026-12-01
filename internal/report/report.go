@@ -362,9 +362,7 @@ func (r *Report) Text(w io.Writer, showFix bool) {
 	}
 
 	r.writeAcks(w)
-	if len(r.Skipped) > 0 {
-		writeSkips(w, r.Regions, r.Skipped)
-	}
+	writeSkips(w, r.Regions, r.Skipped, r.BlockedRegions)
 	if len(r.BlockedRegions) > 0 {
 		writeBlocked(w, r.BlockedRegions)
 	}

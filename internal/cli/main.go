@@ -358,8 +358,8 @@ func runDefault(args []string) int {
 			return 1
 		}
 	}
-	if len(rep.NotOffered) > 0 {
-		report.WriteNotOffered(os.Stderr, rep.NotOffered)
+	if no := report.PresentableNotOffered(rep.NotOffered, rep.Skipped, rep.BlockedRegions); len(no) > 0 {
+		report.WriteNotOffered(os.Stderr, no)
 	}
 	if *asJSON {
 		if err := rep.JSON(os.Stdout); err != nil {
