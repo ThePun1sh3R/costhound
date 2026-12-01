@@ -249,12 +249,10 @@ func fixture() *inventory.Region {
 		Usage: &inventory.Usage{
 			Days:                14,
 			NatBytes:            map[string]float64{"nat-1": 2 << 20, "nat-2": 50 * float64(gib)},
-			NatIdleCovered:      map[string]bool{"nat-1": true, "nat-2": true},
 			EndpointBytes:       map[string]float64{"vpce-ecr-idle": 0, "vpce-sts-busy": 1e9, "vpce-gwlb-idle": 0},
 			APICacheUse:         map[string]float64{"api1/unused": 0, "api1/quiet": 0, "api1/nocalls": 0, "api1/busy": 40, "api2/shared": 0, "api1/new": 0},
 			APIRequests:         map[string]float64{"api1/quiet": 5000, "api1/busy": 9000},
 			EFSConnections:      map[string]float64{"fs-quiet": 0, "fs-busy": 900},
-			EFSIdleCovered:      map[string]bool{"fs-quiet": true, "fs-busy": true},
 			StreamRecords:       map[string]float64{"clicks": 0, "audit": 0, "orders": 5e6},
 			TableActivity:       map[string]float64{"orders": 1e6, "abandoned": 0, "scaled": 0, "tiny": 3},
 			DDBIdleCovered:      map[string]bool{"orders": true, "abandoned": true, "scaled": true, "tiny": true},
