@@ -10,7 +10,7 @@ costhound runs read-only on your machine, finds AWS resources you pay for and do
 | **Google Cloud** (preview) | 82 | Pro, Team |
 | **Total** | 339 | |
 | **Azure** (preview) | 107 | Pro, Team |
-| **Google Cloud** (preview) | 83 | Pro, Team |
+| **Google Cloud** (preview) | 84 | Pro, Team |
 | **Total** | 338 | |
 
 </div>
@@ -108,6 +108,7 @@ You need **Viewer** (`roles/viewer`) and **Recommender Viewer** (`roles/recommen
 | **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (108 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
 | **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, non-production databases, EC2 instances and Auto Scaling groups idle at the same hours every week |
 | **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (83 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
+| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (84 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
 | **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | ✓ verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | ✓ summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
@@ -633,12 +634,12 @@ Preview: each run is compared with the last scan of the same subscription set, a
 
 ## Google Cloud (preview)
 
-Pro and Team can run 83 Google Cloud preview checks. The report is labelled GCP (preview). See [first-time setup](docs/gcp.md).
+Pro and Team can run 84 Google Cloud preview checks. The report is labelled GCP (preview). See [first-time setup](docs/gcp.md).
 
 ### What it scans
 
 <details>
-<summary><b>Show the 83 Google Cloud checks</b></summary>
+<summary><b>Show the 84 Google Cloud checks</b></summary>
 
 | Plan | What you get |
 |---|---|
@@ -681,6 +682,7 @@ Pro and Team can run 83 Google Cloud preview checks. The report is labelled GCP 
 | GKE node pool without autoscaling whose pods request far less than its nodes offer | Single-pool Standard clusters where pod requests fit on fewer nodes at 70% of allocatable CPU and memory |
 | Fixed-size GKE node pools in multi-pool clusters whose nodes use a small part of their CPU and memory | Multi-pool Standard clusters where node CPU and non-evictable memory use fit on fewer fixed-size nodes at 60% headroom |
 | Autoscaled GKE node pools at their minimum whose nodes use a small part of their CPU and memory | Multi-pool Standard clusters whose autoscaled pools sat at their minimum while hourly node use fits a lower minimum at 60% headroom |
+| Non-production GKE Standard node pools idle at the same hours every week | Multi-pool Standard clusters whose labelled non-production pools sit idle on a weekly schedule for four weeks; priced as stopped node-hours of vCPU and memory |
 | GKE Standard clusters whose nodes are held by requests pods do not use | Standard clusters whose pod requests fill at least 60% of the nodes while use stays at half of the requests or less, even in the busiest 5 minutes: priced as the share of the node bill that requests sized to use would free, after the node-pool and Spot findings on the same pools |
 | Non-production MIGs and GKE node pools that may fit Spot | Managed instance groups and GKE node pools labelled non-production that still run standard VMs, priced at the Spot gap from the catalog snapshot; does not read commitments or reservations; groups labelled protect, keep, do-not-delete, standby or replica are skipped |
 | GKE clusters in extended support | Extended release channel clusters on a minor version past standard support, billed the extended period cluster management fee until upgraded; minors that leave standard support within 180 days are a forecast |

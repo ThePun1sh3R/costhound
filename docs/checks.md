@@ -277,6 +277,7 @@
 | gcp | `gcp-empty-sole-tenant-node` | pro (preview) | Empty sole-tenant nodes | catalog snapshot | no |
 | gcp | `gcp-gke-autoscaler-min-count` | pro (preview) | Autoscaled GKE node pools at their minimum whose nodes use a small part of their CPU and memory | catalog snapshot | no |
 | gcp | `gcp-gke-extended-support` | pro (preview) | GKE clusters on the Extended channel past standard support | catalog snapshot | no |
+| gcp | `gcp-gke-nodepool-off-hours` | pro (preview) | Non-production GKE Standard node pools idle at the same hours every week | catalog snapshot | no |
 | gcp | `gcp-gke-nodepool-underrequested` | pro (preview) | GKE node pool without autoscaling whose pods request far less than its nodes offer | catalog snapshot | no |
 | gcp | `gcp-gke-nodepool-underused` | pro (preview) | Fixed-size GKE node pools in multi-pool clusters whose nodes use a small part of their CPU and memory | catalog snapshot | no |
 | gcp | `gcp-gke-overrequested` | pro (preview) | GKE Standard clusters whose nodes are held by requests pods do not use | catalog snapshot | no |
