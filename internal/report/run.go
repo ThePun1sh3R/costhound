@@ -41,18 +41,21 @@ func (ri *RunInfo) Totals() (all, denied, refused int) {
 	return all, denied, refused
 }
 
-// DeniedInBlocked counts denied calls whose region is in blocked.
+// DeniedInBlocked counts denied calls whose region is in the blocked set
+// (every denial in a blocked account+region, any API). Call.Region is the AWS
+// region name; account-prefixed blocked entries match on their bare region.
 func (ri *RunInfo) DeniedInBlocked(blocked []Blocked) int {
 	if ri == nil || len(blocked) == 0 {
 		return 0
 	}
-	b := blockedSet(blocked)
+	exact := blockedSet(blocked)
+	bare := blockedBareSet(blocked)
 	n := 0
 	for _, c := range ri.Calls {
 		if c.Outcome != "denied" {
 			continue
 		}
-		if b[c.Region] || b[bareRegion(c.Region)] {
+		if exact[c.Region] || bare[c.Region] {
 			n += c.Count
 		}
 	}
@@ -68,19 +71,16 @@ func (ri *RunInfo) CloudTrailCheck(region string) string {
 }
 
 // CloudTrailRegion picks a region that was actually scanned (not blocked by a
-// region restriction) for the CloudTrail check command.
+// region restriction). Empty means every requested region was blocked.
 func (r *Report) CloudTrailRegion() string {
 	b := blockedSet(r.BlockedRegions)
 	for _, reg := range r.Regions {
-		if isGlobalRegion(reg) || b[reg] || b[bareRegion(reg)] {
+		if isGlobalRegion(reg) || b[reg] {
 			continue
 		}
 		return reg
 	}
-	if len(r.Regions) > 0 {
-		return r.Regions[0]
-	}
-	return "us-east-1"
+	return ""
 }
 
 func (r *Report) writeRun(w io.Writer) {
@@ -101,7 +101,11 @@ func (r *Report) writeRun(w io.Writer) {
 		fmt.Fprintf(w, "  %d call(s) refused before they were sent: see \"run\" in -json.\n", refused)
 	}
 	if len(r.Regions) > 0 {
-		fmt.Fprintf(w, "  Check it in CloudTrail, region by region (expect []):\n  %s\n", ri.CloudTrailCheck(r.CloudTrailRegion()))
+		if reg := r.CloudTrailRegion(); reg != "" {
+			fmt.Fprintf(w, "  Check it in CloudTrail, region by region (expect []):\n  %s\n", ri.CloudTrailCheck(reg))
+		} else {
+			fmt.Fprintf(w, "  No region was reachable to check in CloudTrail.\n")
+		}
 	}
 	fmt.Fprintln(w)
 }

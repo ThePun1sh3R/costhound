@@ -134,44 +134,37 @@ func TestJSON(t *testing.T) {
 }
 
 // The shape seen on a real 2026 "new sign-up" account limited to eu-north-1:
-// every call denied in other regions, except logs in us-east-1.
+// nothing succeeded in other regions (always-called EC2 denied), home still readable.
 func TestRegionRestrictionIsOneParagraph(t *testing.T) {
-	calls := []string{"ec2:DescribeVolumes", "ec2:DescribeImages", "elasticloadbalancing:DescribeLoadBalancers", "logs:DescribeLogGroups"}
-	code := func(call string) string {
-		switch {
-		case strings.HasPrefix(call, "ec2:"):
-			return "UnauthorizedOperation"
-		case strings.HasPrefix(call, "logs:"):
-			return "AccessDeniedException"
-		}
-		return "AccessDenied"
-	}
 	var skips []inventory.Skip
-	for _, c := range calls {
-		skips = append(skips, inventory.Skip{Region: "ap-south-1", What: c, Error: code(c)})
-		if c != "logs:DescribeLogGroups" {
-			skips = append(skips, inventory.Skip{Region: "us-east-1", What: c, Error: code(c)})
+	for _, region := range []string{"ap-south-1", "us-east-1"} {
+		for _, c := range alwaysCalled {
+			code := "UnauthorizedOperation"
+			if !strings.HasPrefix(c, "ec2:") {
+				code = "AccessDenied"
+			}
+			skips = append(skips, inventory.Skip{Region: region, What: c, Error: code})
 		}
+		skips = append(skips, inventory.Skip{Region: region, What: "logs:DescribeLogGroups", Error: "AccessDeniedException"})
 	}
-	// A real missing permission (denied in the home region too) and a
-	// non-permission error must still be reported as skips.
+	// Denied in the home region too (missing permission) and a non-permission error.
 	skips = append(skips,
 		inventory.Skip{Region: "eu-north-1", What: "ec2:DescribeImages", Error: "UnauthorizedOperation"},
 		inventory.Skip{Region: "eu-north-1", What: "ec2:DescribeSnapshots", Error: "RequestLimitExceeded"},
+		inventory.Skip{Region: "eu-north-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
+		inventory.Skip{Region: "ap-south-1", What: "ec2:DescribeImages", Error: "UnauthorizedOperation"},
+		inventory.Skip{Region: "us-east-1", What: "ec2:DescribeImages", Error: "UnauthorizedOperation"},
 	)
 	r := New("v", "1", time.Now(), []string{"eu-north-1", "us-east-1", "ap-south-1"}, nil, skips, 0)
 
 	if len(r.BlockedRegions) != 2 || r.BlockedRegions[0].Region != "ap-south-1" || r.BlockedRegions[1].Region != "us-east-1" {
 		t.Fatalf("blocked = %+v", r.BlockedRegions)
 	}
-	if got := len(r.BlockedRegions[0].Calls); got != 3 { // DescribeImages is denied everywhere, so it isn't a region block
-		t.Errorf("ap-south-1 blocked calls = %d, want 3: %v", got, r.BlockedRegions[0].Calls)
-	}
 	var real []string
 	for _, s := range r.Skipped {
 		real = append(real, s.Region+" "+s.What+" "+s.Error)
 	}
-	want := "ap-south-1 ec2:DescribeImages UnauthorizedOperation,eu-north-1 ec2:DescribeImages UnauthorizedOperation,eu-north-1 ec2:DescribeSnapshots RequestLimitExceeded,us-east-1 ec2:DescribeImages UnauthorizedOperation"
+	want := "eu-north-1 ec2:DescribeImages UnauthorizedOperation,eu-north-1 ec2:DescribeSnapshots RequestLimitExceeded,eu-north-1 logs:DescribeLogGroups AccessDeniedException"
 	if got := strings.Join(real, ","); got != want {
 		t.Errorf("real skips =\n  %s\nwant\n  %s", got, want)
 	}
@@ -179,17 +172,19 @@ func TestRegionRestrictionIsOneParagraph(t *testing.T) {
 	var b bytes.Buffer
 	r.Text(&b, true)
 	out := b.String()
-	for _, w := range []string{"2 region(s) blocked for this account by a region restriction", "ap-south-1, us-east-1", "ec2:DescribeImages", "eu-north-1", "RequestLimitExceeded", "access denied (role or account plan)"} {
+	for _, w := range []string{"2 region(s) blocked for this account by a region restriction", "ap-south-1, us-east-1", "Couldn't check 2 services in eu-north-1", "ec2, logs", "RequestLimitExceeded"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("text misses %q\n%s", w, out)
 		}
 	}
-	if n := strings.Count(out, "ec2:DescribeImages"); n != 1 {
-		t.Errorf("a permission denied in every region should be one line, got %d\n%s", n, out)
-	}
-	// Blocked-region copies of the same denial stay out of "Couldn't check".
-	if strings.Contains(out, "ap-south-1 ec2") || strings.Count(out, "UnauthorizedOperation") > 0 {
-		t.Errorf("blocked-region denials leaked into Couldn't check:\n%s", out)
+	if idx := strings.Index(out, "Couldn't check"); idx >= 0 {
+		chunk := out[idx:]
+		if end := strings.Index(chunk, "Not scanned"); end > 0 {
+			chunk = chunk[:end]
+		}
+		if strings.Contains(chunk, "ap-south-1") || strings.Contains(chunk, "us-east-1") {
+			t.Errorf("blocked-region noise in Couldn't check:\n%s", chunk)
+		}
 	}
 }
 

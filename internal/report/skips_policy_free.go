@@ -2,13 +2,15 @@
 
 package report
 
-// skipPolicyHint is the free-build line under a compact access-denied block.
-// It names only iam-policy.json (never a Pro policy file).
+// skipPolicyAllowProFile reports whether human hints may name the Pro policy file.
+func skipPolicyAllowProFile() bool { return false }
+
+// skipPolicyHint is the free-build fallback when no actions are known.
 func skipPolicyHint() string {
-	return "To check them, attach iam-policy.json or the matching permissions. Some services can't be used on the AWS Free plan; nothing to fix then."
+	return skipPolicyHintForActions(nil)
 }
 
-// skipPolicyFile is the IAM policy file named in human skip hints (free build).
+// skipPolicyFile is the default IAM policy file named in free-build hints.
 func skipPolicyFile() string {
-	return "iam-policy.json"
+	return policyFileBase
 }

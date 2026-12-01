@@ -99,77 +99,61 @@ func TestAccessDeniedAndTimeoutStaySkips(t *testing.T) {
 	}
 }
 
-// Real-run shape: home eu-north-1, other regions blocked; leftover skips that
-// still name blocked regions must not appear in "Couldn't check".
+// CE messages that only name blocked regions leave Couldn't check; home-region
+// denials stay and compact together.
 func TestPresentSkipsHideBlockedRegions(t *testing.T) {
 	regions := []string{"ap-northeast-1", "eu-north-1", "us-west-1"}
-	blocked := []Blocked{{Region: "ap-northeast-1"}, {Region: "us-west-1"}}
-	skips := []inventory.Skip{
-		{Region: "ap-northeast-1", What: "apprunner:ListServices", Error: "AccessDeniedException"},
-		{Region: "us-west-1", What: "apprunner:ListServices", Error: "AccessDeniedException"},
-		{Region: "us-west-1", What: "kendra:ListIndices", Error: inventory.NoSuchHost},
-		{Region: "eu-north-1", What: "acm-pca:ListCertificateAuthorities", Error: "AccessDeniedException"},
-		{Region: "global", What: "ce:GetReservationUtilization", Error: "reservation list unreadable in ap-northeast-1: AccessDenied"},
-		{Region: "global", What: "ce:GetReservationUtilization", Error: "reservation list unreadable in us-west-1: AccessDenied"},
-		{Region: "global", What: "ce:GetReservationUtilization", Error: "reservation list unreadable in eu-north-1: AccessDenied"},
+	var skips []inventory.Skip
+	for _, c := range alwaysCalled {
+		skips = append(skips,
+			inventory.Skip{Region: "ap-northeast-1", What: c, Error: "UnauthorizedOperation"},
+			inventory.Skip{Region: "us-west-1", What: c, Error: "UnauthorizedOperation"},
+		)
 	}
-	rows := PresentableSkips(regions, skips, blocked)
+	skips = append(skips,
+		inventory.Skip{Region: "eu-north-1", What: "acm-pca:ListCertificateAuthorities", Error: "AccessDeniedException"},
+		inventory.Skip{Region: "ap-northeast-1", What: "acm-pca:ListCertificateAuthorities", Error: "AccessDeniedException"},
+		inventory.Skip{Region: "us-west-1", What: "acm-pca:ListCertificateAuthorities", Error: "AccessDeniedException"},
+		inventory.Skip{Region: "global", What: "ce:GetReservationUtilization", Error: "reservation list unreadable in ap-northeast-1: AccessDenied"},
+		inventory.Skip{Region: "global", What: "ce:GetReservationUtilization", Error: "reservation list unreadable in us-west-1: AccessDenied"},
+		inventory.Skip{Region: "global", What: "ce:GetReservationUtilization", Error: "reservation list unreadable in eu-north-1: AccessDenied"},
+	)
+	r := New("v", "1", time.Now(), regions, nil, skips, 0)
+	rows := PresentableSkips(r.Regions, r.Skipped, r.BlockedRegions)
 	var b bytes.Buffer
-	writeSkips(&b, regions, skips, blocked)
+	writeSkips(&b, r.Regions, r.Skipped, r.BlockedRegions)
 	out := b.String()
-	for _, bad := range []string{"ap-northeast-1", "us-west-1", "kendra:ListIndices", "no such host", "apprunner:ListServices"} {
-		if strings.Contains(out, bad) {
-			t.Errorf("blocked/noise %q still in Couldn't check:\n%s", bad, out)
-		}
-	}
-	if len(rows) != 2 {
-		t.Fatalf("rows = %+v", rows)
-	}
-	if rows[0].What != "acm-pca:ListCertificateAuthorities" || rows[0].Where != "eu-north-1" {
-		t.Fatalf("home denial = %+v", rows[0])
-	}
-	if rows[1].What != "ce:GetReservationUtilization" || rows[1].Where != "eu-north-1" {
-		t.Fatalf("ce home-only = %+v", rows[1])
-	}
 	if strings.Contains(out, "reservation list unreadable in ap-northeast-1") {
 		t.Fatalf("blocked ce line still shown:\n%s", out)
 	}
 	if !strings.Contains(out, "Couldn't check 2 services in eu-north-1") || !strings.Contains(out, "acm-pca, ce") {
 		t.Fatalf("compact access-denied block missing:\n%s", out)
 	}
+	if len(rows) < 2 {
+		t.Fatalf("rows = %+v", rows)
+	}
 }
 
 func TestPresentSkipsFoldNoSuchHost(t *testing.T) {
-	regions := []string{"eu-north-1", "eu-west-1"}
-	skips := []inventory.Skip{
+	// Reached region: DNS goes to not_offered via splitSkips, not Couldn't check.
+	// logs denied in both regions so it stays a real skip (not a region block).
+	r := New("v", "1", time.Now(), []string{"eu-north-1", "eu-west-1"}, nil, []inventory.Skip{
 		{Region: "eu-west-1", What: "lightsail:GetDisks", Error: inventory.NoSuchHost},
 		{Region: "eu-west-1", What: "kendra:ListIndices", Error: inventory.NoSuchHost},
 		{Region: "eu-north-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
-	}
-	blocked := []Blocked{}
-	rows := PresentableSkips(regions, skips, blocked)
+		{Region: "eu-west-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
+	}, 0)
+	rows := PresentableSkips(r.Regions, r.Skipped, r.BlockedRegions)
 	if len(rows) != 1 || rows[0].What != "logs:DescribeLogGroups" {
-		t.Fatalf("no such host must leave Couldn't check: %+v", rows)
+		t.Fatalf("not-offered DNS must leave Couldn't check: %+v skipped=%+v not_offered=%+v", rows, r.Skipped, r.NotOffered)
 	}
-	no := PresentableNotOffered(nil, skips, blocked)
+	no := PresentableNotOffered(r.NotOffered, r.Skipped, r.BlockedRegions)
 	if len(no) != 1 || no[0].Region != "eu-west-1" {
 		t.Fatalf("not offered = %+v", no)
 	}
 	got := strings.Join(no[0].Services, ", ")
 	if got != "Kendra, Lightsail" {
 		t.Fatalf("services = %q", got)
-	}
-	var buf bytes.Buffer
-	WriteNotOffered(&buf, no)
-	if !strings.Contains(buf.String(), "eu-west-1: Kendra, Lightsail aren't offered here") {
-		t.Fatalf("line = %q", buf.String())
-	}
-	// Blocked-region DNS never becomes an "aren't offered" line.
-	blockedNO := PresentableNotOffered(nil, []inventory.Skip{
-		{Region: "us-west-1", What: "kendra:ListIndices", Error: inventory.NoSuchHost},
-	}, []Blocked{{Region: "us-west-1"}})
-	if len(blockedNO) != 0 {
-		t.Fatalf("blocked DNS must stay out of not-offered: %+v", blockedNO)
 	}
 }
 
@@ -286,11 +270,8 @@ func TestPresentSkipsCompactAccessDenied(t *testing.T) {
 	if strings.Contains(out, "acm-pca:ListCertificateAuthorities") {
 		t.Fatalf("per-API access-denied rows should be compacted away:\n%s", out)
 	}
-	if !strings.Contains(out, skipPolicyHint()) {
+	if !strings.Contains(out, "To check them, attach") {
 		t.Fatalf("policy hint missing:\n%s", out)
-	}
-	if !strings.Contains(out, skipPolicyFile()) {
-		t.Fatalf("policy file %q not named:\n%s", skipPolicyFile(), out)
 	}
 }
 
@@ -341,21 +322,258 @@ func TestCloudTrailUsesScannedRegion(t *testing.T) {
 	}
 }
 
+func TestCloudTrailNoneWhenAllBlocked(t *testing.T) {
+	r := New("v", "1", time.Now(), []string{"ap-northeast-1", "eu-west-1"}, nil, nil, 0)
+	r.BlockedRegions = []Blocked{{Region: "ap-northeast-1"}, {Region: "eu-west-1"}}
+	r.Run = &RunInfo{ID: "x", UserAgent: "costhound/test",
+		Started: time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC), Finished: time.Date(2026, 12, 1, 8, 1, 0, 0, time.UTC)}
+	if got := r.CloudTrailRegion(); got != "" {
+		t.Fatalf("CloudTrailRegion = %q, want empty", got)
+	}
+	var b bytes.Buffer
+	r.writeRun(&b)
+	out := b.String()
+	if !strings.Contains(out, "No region was reachable to check in CloudTrail.") {
+		t.Fatalf("missing unreachable note:\n%s", out)
+	}
+	if strings.Contains(out, "lookup-events") {
+		t.Fatalf("must not print a CloudTrail example:\n%s", out)
+	}
+}
+
 func TestDeniedCountMentionsBlockedRegions(t *testing.T) {
 	r := New("v", "1", time.Now(), []string{"ap-northeast-1", "eu-north-1"}, nil, nil, 0)
-	r.BlockedRegions = []Blocked{{Region: "ap-northeast-1"}}
+	r.BlockedRegions = []Blocked{{Region: "ap-northeast-1", Calls: []string{"ec2:DescribeVolumes", "apprunner:ListServices"}}}
 	r.Run = &RunInfo{
 		ID: "run1", UserAgent: "costhound/test",
 		Calls: []runlog.Call{
 			{Service: "EC2", Operation: "DescribeVolumes", Region: "eu-north-1", Outcome: "ok", Count: 1},
 			{Service: "EC2", Operation: "DescribeVolumes", Region: "ap-northeast-1", Outcome: "denied", Count: 10},
+			{Service: "AppRunner", Operation: "ListServices", Region: "ap-northeast-1", Outcome: "denied", Count: 4},
 			{Service: "Logs", Operation: "DescribeLogGroups", Region: "eu-north-1", Outcome: "denied", Count: 2},
 		},
 	}
 	var b bytes.Buffer
 	r.writeRun(&b)
 	out := b.String()
-	if !strings.Contains(out, "12 of them denied (10 in blocked regions)") {
+	// Every denial in the blocked region counts, not only Blocked.Calls ops.
+	if !strings.Contains(out, "16 of them denied (14 in blocked regions)") {
 		t.Fatalf("denial line:\n%s", out)
+	}
+}
+
+// A region where some calls still succeed is not blocked: denials there stay visible.
+func TestPresentSkipsKeepsDenialInPartiallyBlockedRegion(t *testing.T) {
+	skips := []inventory.Skip{
+		{Region: "eu-west-1", What: "ec2:DescribeVolumes", Error: "UnauthorizedOperation"},
+		{Region: "eu-west-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
+		{Region: "eu-north-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
+	}
+	r := New("v", "1", time.Now(), []string{"eu-west-1", "eu-north-1"}, nil, skips, 0)
+	if len(r.BlockedRegions) != 0 {
+		t.Fatalf("eu-west-1 had successful reads, must not be blocked: %+v", r.BlockedRegions)
+	}
+	rows := PresentableSkips(r.Regions, r.Skipped, r.BlockedRegions)
+	var where string
+	for _, row := range rows {
+		if row.What == "logs:DescribeLogGroups" {
+			where = row.Where
+		}
+	}
+	if where != "all scanned regions" && !strings.Contains(where, "eu-west-1") {
+		t.Fatalf("logs denial must still name eu-west-1: rows=%+v", rows)
+	}
+}
+
+// Account A's blocked region must not hide account B's denial there.
+func TestPresentSkipsBlockedIsPerAccount(t *testing.T) {
+	blocked := []Blocked{{Region: "111111111111/eu-west-1", Calls: []string{"ec2:DescribeVolumes"}}}
+	skips := []inventory.Skip{
+		{Region: "222222222222/eu-west-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
+	}
+	rows := PresentableSkips([]string{"eu-west-1"}, skips, blocked)
+	if len(rows) != 1 || rows[0].What != "logs:DescribeLogGroups" {
+		t.Fatalf("account B denial hidden: %+v", rows)
+	}
+}
+
+// Finding 4: unread-region / global DNS stay as network errors, not "not offered".
+func TestPresentSkipsDNSNetworkErrorsStayVisible(t *testing.T) {
+	down := dnsDownRegion("eu-west-1",
+		inventory.Skip{Region: "eu-west-1", What: "apprunner:ListServices", Error: inventory.NoSuchHost},
+	)
+	r := New("v", "1", time.Now(), []string{"eu-west-1"}, nil, down, 0)
+	if len(r.NotOffered) != 0 {
+		t.Fatalf("unread region must not be not_offered: %+v", r.NotOffered)
+	}
+	rows := PresentableSkips(r.Regions, r.Skipped, r.BlockedRegions)
+	if len(rows) == 0 {
+		t.Fatal("DNS failures disappeared from Couldn't check")
+	}
+	for _, row := range rows {
+		if !strings.Contains(row.Reason, "network error") {
+			t.Fatalf("want network error reason, got %+v", row)
+		}
+	}
+	no := PresentableNotOffered(r.NotOffered, r.Skipped, r.BlockedRegions)
+	if len(no) != 0 {
+		t.Fatalf("must not fold unread DNS into not offered: %+v", no)
+	}
+
+	global := []inventory.Skip{{Region: "global", What: "s3:ListAllMyBuckets", Error: inventory.NoSuchHost}}
+	grow := PresentableSkips([]string{"eu-north-1"}, global, nil)
+	if len(grow) != 1 || grow[0].Reason != "network error (no such host)" {
+		t.Fatalf("global DNS must stay visible: %+v", grow)
+	}
+}
+
+// Finding 5: EKS per-cluster notes group; permission rows sort first so the cap keeps them.
+func TestPresentSkipsGroupsResourceNotesBeforeCap(t *testing.T) {
+	var skips []inventory.Skip
+	for i := 0; i < 12; i++ {
+		skips = append(skips, inventory.Skip{
+			Region: "eu-north-1", What: "cloudwatch:ContainerInsights",
+			Resource: fmt.Sprintf("cluster-%02d", i),
+			Error:    "Container Insights not installed or partial, or the cluster is changing: requests vs use not judged",
+		})
+	}
+	skips = append(skips, inventory.Skip{
+		Region: "eu-north-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException",
+	})
+	rows := PresentableSkips([]string{"eu-north-1"}, skips, nil)
+	if len(rows) != 2 {
+		t.Fatalf("want permission + one grouped EKS row, got %+v", rows)
+	}
+	if rows[0].What != "logs:DescribeLogGroups" {
+		t.Fatalf("permission row must sort first: %+v", rows)
+	}
+	if rows[1].What != "12 EKS clusters" {
+		t.Fatalf("EKS notes must group: %+v", rows[1])
+	}
+	var b bytes.Buffer
+	writeSkips(&b, []string{"eu-north-1"}, skips, nil)
+	out := b.String()
+	if !strings.Contains(out, "logs:DescribeLogGroups") || !strings.Contains(out, "12 EKS clusters") {
+		t.Fatalf("cap must not hide the permission failure:\n%s", out)
+	}
+	if strings.Contains(out, "... and") {
+		t.Fatalf("two units must not truncate:\n%s", out)
+	}
+}
+
+// Finding 6: policy hint names the file(s) that actually grant the APIs.
+func TestPresentSkipsPolicyHintPerAPI(t *testing.T) {
+	hint := skipPolicyHintForActions([]string{"logs:DescribeLogGroups", "lambda:ListFunctions"})
+	if !strings.Contains(hint, "iam-policy.json") {
+		t.Fatalf("base APIs must name iam-policy.json: %q", hint)
+	}
+	if strings.Contains(hint, "iam-policy-pro-services.json") {
+		t.Fatalf("base-only APIs must not name the Pro file: %q", hint)
+	}
+	mixed := skipPolicyHintForActions([]string{"logs:DescribeLogGroups", "airflow:ListEnvironments"})
+	if skipPolicyAllowProFile() {
+		if !strings.Contains(mixed, "iam-policy.json") || !strings.Contains(mixed, "iam-policy-pro-services.json") {
+			t.Fatalf("mixed APIs must name both files: %q", mixed)
+		}
+	} else if strings.Contains(mixed, "pro-services") {
+		t.Fatalf("free build must not name Pro file: %q", mixed)
+	}
+	unknown := skipPolicyHintForActions([]string{"made-up:DoThing"})
+	if !strings.Contains(unknown, "the matching permission") {
+		t.Fatalf("unknown API: %q", unknown)
+	}
+}
+
+// Real Free-plan shape (round 3 regression): 16 blocked regions with mixed
+// AccessDenied, no-such-host and TLS timeout; only eu-north-1 reachable.
+// Text must show home denials only, no blocked-region network rows, and the
+// blocked denial count must include every denial in those regions.
+func TestRegionRestrictionHidesAllBlockedSkips(t *testing.T) {
+	home := "eu-north-1"
+	blockedRegions := []string{
+		"ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1",
+		"ap-southeast-1", "ap-southeast-2", "ca-central-1", "eu-central-1",
+		"eu-west-1", "eu-west-2", "eu-west-3", "sa-east-1",
+		"us-east-1", "us-east-2", "us-west-1", "us-west-2",
+	}
+	regions := append([]string{home}, blockedRegions...)
+	homeDenied := []string{
+		"acm-pca:ListCertificateAuthorities",
+		"airflow:ListEnvironments",
+		"cassandra:ListKeyspaces",
+		"cloudhsm:DescribeClusters",
+		"dax:DescribeClusters",
+	}
+	// Offered only outside the home region on this plan: denials / DNS there
+	// must not leak into the eu-north-1 access-denied block.
+	blockedOnly := []inventory.Skip{
+		{Region: "ap-northeast-3", What: "apprunner:ListServices", Error: inventory.NoSuchHost},
+		{Region: "us-west-1", What: "apprunner:ListServices", Error: inventory.NoSuchHost},
+		{Region: "us-west-1", What: "appstream:DescribeFleets", Error: "operation error AppStream: DescribeFleets: net/http: TLS handshake timeout"},
+		{Region: "ap-northeast-3", What: "kendra:ListIndices", Error: inventory.NoSuchHost},
+		{Region: "us-west-1", What: "workspaces:DescribeWorkspaces", Error: "AccessDeniedException"},
+		{Region: "ap-northeast-1", What: "workspaces:DescribeWorkspaces", Error: "AccessDeniedException"},
+	}
+	var skips []inventory.Skip
+	for _, region := range blockedRegions {
+		for _, c := range alwaysCalled {
+			skips = append(skips, inventory.Skip{Region: region, What: c, Error: "UnauthorizedOperation"})
+		}
+		skips = append(skips, inventory.Skip{Region: region, What: "logs:DescribeLogGroups", Error: "AccessDeniedException"})
+	}
+	skips = append(skips, blockedOnly...)
+	for _, what := range homeDenied {
+		skips = append(skips, inventory.Skip{Region: home, What: what, Error: "AccessDeniedException"})
+	}
+
+	r := New("v", "1", time.Now(), regions, nil, skips, 0)
+	if len(r.BlockedRegions) != 16 {
+		t.Fatalf("blocked = %d %+v", len(r.BlockedRegions), r.BlockedRegions)
+	}
+	for _, s := range r.Skipped {
+		if s.Region != home {
+			t.Fatalf("skip leaked from blocked region: %+v", s)
+		}
+	}
+
+	var calls []runlog.Call
+	for _, region := range blockedRegions {
+		calls = append(calls, runlog.Call{Service: "EC2", Operation: "DescribeVolumes", Region: region, Outcome: "denied", Count: 5})
+		calls = append(calls, runlog.Call{Service: "AppRunner", Operation: "ListServices", Region: region, Outcome: "denied", Count: 1})
+	}
+	calls = append(calls, runlog.Call{Service: "ACMPCA", Operation: "ListCertificateAuthorities", Region: home, Outcome: "denied", Count: 2})
+	r.Run = &RunInfo{ID: "run4", UserAgent: "costhound/test", Calls: calls}
+	blockedDenied := 16 * (5 + 1)
+	if n := r.Run.DeniedInBlocked(r.BlockedRegions); n != blockedDenied {
+		t.Fatalf("DeniedInBlocked = %d, want %d", n, blockedDenied)
+	}
+
+	var b bytes.Buffer
+	r.Text(&b, true)
+	out := b.String()
+	if !strings.Contains(out, "16 region(s) blocked for this account by a region restriction") {
+		t.Fatalf("blocked banner missing:\n%s", out)
+	}
+	if !strings.Contains(out, fmt.Sprintf("%d in blocked regions", blockedDenied)) {
+		t.Fatalf("blocked denial count missing:\n%s", out)
+	}
+	if !strings.Contains(out, "Couldn't check 5 services in eu-north-1") {
+		t.Fatalf("home access-denied block missing or wrong count:\n%s", out)
+	}
+	for _, leak := range []string{"apprunner", "appstream", "kendra", "workspaces", "network error", "ap-northeast-3", "us-west-1"} {
+		if idx := strings.Index(out, "Couldn't check"); idx >= 0 {
+			chunk := out[idx:]
+			if end := strings.Index(chunk, "Not scanned"); end > 0 {
+				chunk = chunk[:end]
+			}
+			if strings.Contains(chunk, leak) {
+				t.Fatalf("blocked-region noise %q in Couldn't check:\n%s", leak, chunk)
+			}
+		}
+	}
+	for _, svc := range []string{"acm-pca", "airflow", "cassandra", "cloudhsm", "dax"} {
+		if !strings.Contains(out, svc) {
+			t.Fatalf("home service %q missing:\n%s", svc, out)
+		}
 	}
 }

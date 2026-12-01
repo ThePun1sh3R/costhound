@@ -44,9 +44,11 @@ type SkipRow struct {
 // AccessDeniedBlock is several access-denied APIs in the same region(s), shown
 // as one compact summary instead of a row per API.
 type AccessDeniedBlock struct {
-	Where    string   `json:"where"`
-	Services []string `json:"services"` // API prefixes before ':', sorted, deduped
-	Count    int      `json:"count"`
+	Where      string   `json:"where"`
+	Services   []string `json:"services"` // API prefixes before ':', sorted, deduped
+	Count      int      `json:"count"`
+	Actions    []string `json:"-"` // full API names for policy hints
+	PolicyHint string   `json:"policy_hint,omitempty"`
 }
 
 // maxSkipRows is how many terminal units (each compact access-denied block or
@@ -114,13 +116,13 @@ var alwaysCalled = []string{
 }
 
 // splitSkips separates region restrictions and "not offered here" from real
-// skips. A denied call counts as region-blocked only when the same call worked
-// in at least one other scanned region; a call denied everywhere is a missing
-// permission and stays a skip. A DNS "no such host" counts as not-offered only
-// when at least one other AWS call in that region succeeded (an always-called
-// EC2 read is absent from that region's skips); when nothing succeeded
-// (VPN/DNS down), they stay skips so the savings ledger never treats an
-// unread region as clean.
+// skips. A region is blocked for an account only when no call succeeded there
+// (not reached) and at least one denial there is for a call that worked in
+// another scanned region — a region restriction. Every skip in that
+// account+region is absorbed into blocked_regions (AccessDenied, no such host,
+// TLS errors, …). A denial in a region where any call succeeded stays a real
+// skip. A DNS "no such host" counts as not-offered only when the region was
+// reached; when nothing succeeded (VPN/DNS down) they stay skips.
 func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Skip, blocked []Blocked, notOffered []NotOffered) {
 	failedIn := map[string]map[string]bool{} // call -> regions where it failed
 	for _, s := range skipped {
@@ -166,11 +168,37 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 		}
 	}
 
+	// Whole-region block: nothing succeeded here, and a denial proves a
+	// region restriction (the same call worked in another scanned region).
+	regionBlocked := map[string]bool{}
+	for region, list := range byRegion {
+		if region == "global" || strings.HasSuffix(region, "/global") || reached[region] {
+			continue
+		}
+		for _, s := range list {
+			if deniedCodes[s.Error] && worksSomewhere(s.What) {
+				regionBlocked[region] = true
+				break
+			}
+		}
+	}
+
 	blockedBy := map[string][]string{}
 	offeredBy := map[string]map[string]bool{}
 	opsBy := map[string][]string{}
 	var offeredOrder []string
 	for _, region := range order {
+		if regionBlocked[region] {
+			seen := map[string]bool{}
+			for _, s := range byRegion[region] {
+				if seen[s.What] {
+					continue
+				}
+				seen[s.What] = true
+				blockedBy[region] = append(blockedBy[region], s.What)
+			}
+			continue
+		}
 		for _, s := range byRegion[region] {
 			if s.Region != "global" && !strings.HasSuffix(s.Region, "/global") &&
 				s.Error == inventory.NoSuchHost && reached[s.Region] {
@@ -180,11 +208,6 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 				}
 				offeredBy[s.Region][inventory.ServiceLabel(s.What)] = true
 				opsBy[s.Region] = append(opsBy[s.Region], s.What)
-				continue
-			}
-			if s.Region != "global" && !strings.HasSuffix(s.Region, "/global") &&
-				deniedCodes[s.Error] && worksSomewhere(s.What) {
-				blockedBy[s.Region] = append(blockedBy[s.Region], s.What)
 				continue
 			}
 			real = append(real, s)
@@ -207,15 +230,23 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 	return real, blocked, notOffered
 }
 
-// blockedSet maps blocked region ids (and their bare name when stored as
-// account/region) for presentation filters.
+// blockedSet maps exact blocked region ids ("eu-west-1" or "account/eu-west-1").
+// It does not expand account-prefixed entries to a bare region name: another
+// account's denial in the same AWS region must stay visible.
 func blockedSet(blocked []Blocked) map[string]bool {
 	m := map[string]bool{}
 	for _, b := range blocked {
 		m[b.Region] = true
-		if i := strings.LastIndex(b.Region, "/"); i >= 0 {
-			m[b.Region[i+1:]] = true
-		}
+	}
+	return m
+}
+
+// blockedBareSet maps bare AWS region names mentioned by any blocked entry,
+// for stripping region names out of global error messages only.
+func blockedBareSet(blocked []Blocked) map[string]bool {
+	m := map[string]bool{}
+	for _, b := range blocked {
+		m[bareRegion(b.Region)] = true
 	}
 	return m
 }
@@ -258,10 +289,11 @@ func knownRegions(regions []string, blocked []Blocked) []string {
 }
 
 // scannedRegions are regions that were not blocked by a region restriction.
+// blocked must be an exact-match set from blockedSet.
 func scannedRegions(regions []string, blocked map[string]bool) []string {
 	var out []string
 	for _, r := range regions {
-		if isGlobalRegion(r) || blocked[r] || blocked[bareRegion(r)] {
+		if isGlobalRegion(r) || blocked[r] {
 			continue
 		}
 		out = append(out, r)
@@ -317,6 +349,8 @@ func displayReason(err string) string {
 	}
 	lower := strings.ToLower(err)
 	switch {
+	case err == inventory.NoSuchHost || lower == inventory.NoSuchHost:
+		return "network error (no such host)"
 	case strings.Contains(lower, "tls handshake timeout"):
 		return "network error (TLS handshake timeout)"
 	case strings.Contains(lower, "i/o timeout"):
@@ -377,37 +411,48 @@ func whereLabel(rs []string, scanned []string) string {
 	return strings.Join(list, ", ")
 }
 
-// PresentableSkips groups skips for the human "Couldn't check" section: drops
-// blocked-region noise and "no such host", shortens reasons, collapses
-// region-only message differences. Does not change the JSON skip list.
+// PresentableSkips groups skips for the human "Couldn't check" section:
+// shortens reasons, collapses region-only message differences, and folds
+// per-resource notes of the same check into one row. Every skip whose
+// account+region is in the blocked set is hidden (blocked regions absorb all
+// reasons). DNS "no such host" that stayed in skipped (unread region / global)
+// shows as a network error. Does not change the JSON skip list beyond what
+// splitSkips already wrote.
 func PresentableSkips(regions []string, skipped []inventory.Skip, blocked []Blocked) []SkipRow {
-	blockedM := blockedSet(blocked)
+	blockedExact := blockedSet(blocked)
+	blockedBare := blockedBareSet(blocked)
 	known := knownRegions(regions, blocked)
-	scanned := scannedRegions(regions, blockedM)
+	scanned := scannedRegions(regions, blockedExact)
 
-	type key struct{ what, err, resource string }
+	type key struct {
+		what, err string
+		resource  bool // true: per-resource notes grouped by what+err only
+	}
 	where := map[key][]string{}
+	resources := map[key][]string{}
 	var order []key
 	for _, s := range skipped {
-		if s.Error == inventory.NoSuchHost {
+		if !isGlobalRegion(s.Region) && blockedExact[s.Region] {
 			continue
 		}
-		reg := bareRegion(s.Region)
-		if !isGlobalRegion(s.Region) && (blockedM[s.Region] || blockedM[reg]) {
-			continue
-		}
-		if isGlobalRegion(s.Region) && onlyBlockedRegionsInMessage(s.Error, blockedM, known) {
+		if isGlobalRegion(s.Region) && onlyBlockedRegionsInMessage(s.Error, blockedBare, known) {
 			continue
 		}
 		gk := groupKeyError(s.Error, known)
-		k := key{s.What, gk, s.Resource}
+		k := key{what: s.What, err: gk, resource: s.Resource != ""}
 		if _, ok := where[k]; !ok {
 			order = append(order, k)
 		}
-		place := reg
+		if s.Resource != "" {
+			resources[k] = append(resources[k], s.Resource)
+		}
+		place := bareRegion(s.Region)
 		if isGlobalRegion(s.Region) {
 			if named := mentionedRegions(s.Error, known); len(named) > 0 {
 				for _, n := range named {
+					if blockedBare[n] {
+						continue
+					}
 					where[k] = append(where[k], n)
 				}
 				continue
@@ -417,103 +462,105 @@ func PresentableSkips(regions []string, skipped []inventory.Skip, blocked []Bloc
 		where[k] = append(where[k], place)
 	}
 	sort.SliceStable(order, func(i, j int) bool {
+		// Permission / API failures before per-resource notes so the terminal
+		// cap cannot hide a missing permission behind cluster notes.
+		if order[i].resource != order[j].resource {
+			return !order[i].resource
+		}
 		if order[i].what != order[j].what {
 			return order[i].what < order[j].what
-		}
-		if order[i].resource != order[j].resource {
-			return order[i].resource < order[j].resource
 		}
 		return order[i].err < order[j].err
 	})
 	out := make([]SkipRow, 0, len(order))
 	for _, k := range order {
-		out = append(out, SkipRow{
-			What:     k.what,
-			Reason:   displayReason(k.err),
-			Where:    whereLabel(where[k], scanned),
-			Resource: k.resource,
-		})
+		row := SkipRow{
+			What:   k.what,
+			Reason: displayReason(k.err),
+			Where:  whereLabel(where[k], scanned),
+		}
+		if k.resource {
+			row.What, row.Resource = resourceSkipLabel(k.what, resources[k])
+		}
+		out = append(out, row)
 	}
 	return out
 }
 
-// PresentableNotOffered merges JSON not_offered with any remaining "no such
-// host" skips whose region is not blocked, for the human "aren't offered here"
-// lines. Blocked-region DNS stays only in the blocked block.
+// resourceSkipLabel collapses many per-resource notes into one What line.
+func resourceSkipLabel(what string, resources []string) (label, resource string) {
+	uniq := map[string]bool{}
+	for _, r := range resources {
+		if r != "" {
+			uniq[r] = true
+		}
+	}
+	n := len(uniq)
+	if n == 0 {
+		return what, ""
+	}
+	switch what {
+	case "cloudwatch:ContainerInsights":
+		if n == 1 {
+			return "1 EKS cluster", ""
+		}
+		return fmt.Sprintf("%d EKS clusters", n), ""
+	default:
+		if n == 1 {
+			for r := range uniq {
+				return what, r
+			}
+		}
+		return what, fmt.Sprintf("%d resources", n)
+	}
+}
+
+// PresentableNotOffered returns the JSON not_offered list for human lines.
+// Only splitSkips decides "not offered" (other services resolved in that
+// account/region). Leftover "no such host" skips stay in Couldn't check.
 func PresentableNotOffered(notOffered []NotOffered, skipped []inventory.Skip, blocked []Blocked) []NotOffered {
-	blockedM := blockedSet(blocked)
-	byRegion := map[string]map[string]bool{}
-	opsBy := map[string][]string{}
-	var order []string
-	addService := func(region, label string) {
-		region = bareRegion(region)
-		if region == "" || region == "global" || blockedM[region] {
-			return
-		}
-		if byRegion[region] == nil {
-			byRegion[region] = map[string]bool{}
-			order = append(order, region)
-		}
-		byRegion[region][label] = true
-	}
-	addOp := func(region, what string) {
-		region = bareRegion(region)
-		if region == "" || region == "global" || blockedM[region] {
-			return
-		}
-		addService(region, inventory.ServiceLabel(what))
-		opsBy[region] = append(opsBy[region], what)
-	}
+	_ = skipped
+	blockedExact := blockedSet(blocked)
+	var out []NotOffered
 	for _, n := range notOffered {
-		if blockedM[bareRegion(n.Region)] {
+		if blockedExact[n.Region] {
 			continue
 		}
-		for _, svc := range n.Services {
-			addService(n.Region, svc)
-		}
-		for _, op := range n.Ops {
-			opsBy[bareRegion(n.Region)] = append(opsBy[bareRegion(n.Region)], op)
-		}
-	}
-	for _, s := range skipped {
-		if s.Error != inventory.NoSuchHost {
-			continue
-		}
-		addOp(s.Region, s.What)
-	}
-	sort.Strings(order)
-	out := make([]NotOffered, 0, len(order))
-	for _, r := range order {
-		names := make([]string, 0, len(byRegion[r]))
-		for n := range byRegion[r] {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		out = append(out, NotOffered{Region: r, Services: names, Ops: opsBy[r]})
+		out = append(out, n)
 	}
 	return out
 }
 
-// normalizeDeniedWhere folds a lone "global" denial into the only scanned
-// region so compute-optimizer-style global skips join the home-region block.
+// normalizeDeniedWhere folds denials into the only scanned region when the
+// account is limited to one (global CE skips and denials that also list
+// blocked regions still join the home-region compact block).
 func normalizeDeniedWhere(where string, scanned []string) string {
-	if where == "global" && len(scanned) == 1 {
+	if len(scanned) == 1 {
 		return scanned[0]
+	}
+	if where == "global" {
+		return where
 	}
 	return where
 }
 
 // CompactAccessDenied pulls access-denied rows that share a region into one
 // block each (at least two API rows). Leftover rows stay in other for the
-// per-API table / terminal lines.
+// per-API table / terminal lines. Per-resource notes never enter a block.
 func CompactAccessDenied(rows []SkipRow, scanned []string) (denied []AccessDeniedBlock, other []SkipRow) {
 	type group struct {
-		rows []SkipRow
-		svcs map[string]bool
+		rows     []SkipRow
+		svcs     map[string]bool
+		actions  []string
+		actionOK map[string]bool
 	}
 	byWhere := map[string]*group{}
 	var order []string
 	for _, row := range rows {
+		if isResourceNoteRow(row) {
+			other = append(other, row)
+			continue
+		}
 		if !isAccessDeniedReason(row.Reason) {
 			other = append(other, row)
 			continue
@@ -521,12 +568,16 @@ func CompactAccessDenied(rows []SkipRow, scanned []string) (denied []AccessDenie
 		where := normalizeDeniedWhere(row.Where, scanned)
 		g := byWhere[where]
 		if g == nil {
-			g = &group{svcs: map[string]bool{}}
+			g = &group{svcs: map[string]bool{}, actionOK: map[string]bool{}}
 			byWhere[where] = g
 			order = append(order, where)
 		}
 		g.rows = append(g.rows, row)
 		g.svcs[servicePrefix(row.What)] = true
+		if !g.actionOK[row.What] {
+			g.actionOK[row.What] = true
+			g.actions = append(g.actions, row.What)
+		}
 	}
 	sort.Strings(order)
 	for _, where := range order {
@@ -540,15 +591,33 @@ func CompactAccessDenied(rows []SkipRow, scanned []string) (denied []AccessDenie
 			svcs = append(svcs, s)
 		}
 		sort.Strings(svcs)
-		denied = append(denied, AccessDeniedBlock{Where: where, Services: svcs, Count: len(svcs)})
+		sort.Strings(g.actions)
+		denied = append(denied, AccessDeniedBlock{
+			Where:      where,
+			Services:   svcs,
+			Count:      len(svcs),
+			Actions:    g.actions,
+			PolicyHint: skipPolicyHintForActions(g.actions),
+		})
 	}
 	sort.SliceStable(other, func(i, j int) bool {
+		iRes, jRes := isResourceNoteRow(other[i]), isResourceNoteRow(other[j])
+		if iRes != jRes {
+			return !iRes
+		}
 		if other[i].What != other[j].What {
 			return other[i].What < other[j].What
 		}
 		return other[i].Reason < other[j].Reason
 	})
 	return denied, other
+}
+
+func isResourceNoteRow(row SkipRow) bool {
+	if row.Resource != "" {
+		return true
+	}
+	return row.What == "1 EKS cluster" || strings.HasSuffix(row.What, " EKS clusters")
 }
 
 // wrapCSV writes items as a comma-separated list indented, wrapped to width.
@@ -591,7 +660,11 @@ func writeAccessDeniedBlock(w io.Writer, b AccessDeniedBlock) {
 	fmt.Fprintf(w, "Couldn't check %d %s in %s: %s, so their checks were skipped:\n",
 		n, label, b.Where, accessDeniedCompactReason)
 	wrapCSV(w, "  ", b.Services, skipTerminalWidth)
-	fmt.Fprintf(w, "%s\n", skipPolicyHint())
+	hint := b.PolicyHint
+	if hint == "" {
+		hint = skipPolicyHintForActions(b.Actions)
+	}
+	fmt.Fprintf(w, "%s\n", hint)
 }
 
 // writeSkips prints presentable skips: compact access-denied blocks, then other
