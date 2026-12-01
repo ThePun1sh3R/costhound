@@ -458,6 +458,7 @@ type DBCluster struct {
 	MinACU, MaxACU      float64
 	PauseAfter          int // SecondsUntilAutoPause; set only while MinACU is 0
 	Members             []DBClusterMember
+	Tags                map[string]string
 	Created             *time.Time
 }
 
@@ -515,6 +516,12 @@ func loadDBSnapshots(ctx context.Context, r *Region, c RDSSnapshotAPI) (string, 
 		for _, d := range o.DBClusters {
 			live["cluster:"+aws.ToString(d.DBClusterIdentifier)] = true
 			live["cluster-res:"+aws.ToString(d.DbClusterResourceId)] = aws.ToString(d.DbClusterResourceId) != ""
+			tags := map[string]string{}
+			for _, tag := range d.TagList {
+				if k := aws.ToString(tag.Key); k != "" {
+					tags[k] = aws.ToString(tag.Value)
+				}
+			}
 			x := DBCluster{ID: aws.ToString(d.DBClusterIdentifier), ARN: aws.ToString(d.DBClusterArn), ResourceID: aws.ToString(d.DbClusterResourceId),
 				Engine: aws.ToString(d.Engine), Version: aws.ToString(d.EngineVersion), Status: aws.ToString(d.Status), StorageType: aws.ToString(d.StorageType),
 				EngineMode: aws.ToString(d.EngineMode), InstanceClass: aws.ToString(d.DBClusterInstanceClass),
@@ -522,7 +529,8 @@ func loadDBSnapshots(ctx context.Context, r *Region, c RDSSnapshotAPI) (string, 
 				Global:            aws.ToString(d.GlobalClusterIdentifier), ReadReplicas: len(d.ReadReplicaIdentifiers),
 				DataAPI: aws.ToBool(d.HttpEndpointEnabled), DeletionProtection: aws.ToBool(d.DeletionProtection),
 				Limitless: d.ClusterScalabilityType == rdstypes.ClusterScalabilityTypeLimitless, Created: d.ClusterCreateTime,
-				ActivityStream: d.ActivityStreamStatus == rdstypes.ActivityStreamStatusStarted || d.ActivityStreamStatus == rdstypes.ActivityStreamStatusStarting}
+				ActivityStream: d.ActivityStreamStatus == rdstypes.ActivityStreamStatusStarted || d.ActivityStreamStatus == rdstypes.ActivityStreamStatusStarting,
+				Tags:           tags}
 			if s := d.ServerlessV2ScalingConfiguration; s != nil && s.MaxCapacity != nil {
 				x.ServerlessV2, x.MinACU, x.MaxACU, x.PauseAfter = true, aws.ToFloat64(s.MinCapacity), aws.ToFloat64(s.MaxCapacity), int(aws.ToInt32(s.SecondsUntilAutoPause))
 			}

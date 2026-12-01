@@ -232,7 +232,11 @@ func withLongTail(r *inventory.Region) *inventory.Region {
 		db("idle-db", "db.m5.large", "postgres", "16.4"),
 		db("idle-old", "db.m4.large", "mysql", "8.0.36"), // idle and old: idle-rds reports it on paid plans
 		db("old-m2", "db.m2.xlarge", "mysql", "8.0.36"),  // its twin db.r6g.xlarge costs more
-		db("busy-db", "db.m5.large", "postgres", "16.4"),
+		func() inventory.DBInstance {
+			d := db("busy-db", "db.m5.large", "postgres", "16.4")
+			d.Tags = map[string]string{"env": "dev"} // off-hours: non-production only
+			return d
+		}(),
 		db("silent-db", "db.m5.large", "postgres", "16.4"), // no CPUUtilization: not reporting
 		db("nopriced-db", "db.m5.large", "postgres", "16.4"),
 		protected, primary, replica, member, young, stopped,

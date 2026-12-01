@@ -58,6 +58,7 @@ type Tail struct {
 	Domains        []Domain
 	Endpoints      []SageMakerEndpoint
 	Warehouses     []Warehouse
+	RedshiftListed bool // DescribeClusters succeeded (Warehouses may still be empty)
 	Attachments    []Attachment
 	// GatewayAttachments: for each Transit Gateway this account owns, every
 	// attachment not deleted or failed, whoever owns it (a gateway's owner
@@ -266,6 +267,7 @@ type Warehouse struct {
 	Created                 *time.Time
 	Pausable                bool   // RA3, RG or DC2, in a VPC, no HSM, automated snapshots on: what pause-cluster needs
 	PauseBlock              string // why it can't pause: "ds2", "node-type", "vpc", "hsm" or "snapshots" ("" when it can)
+	Tags                    map[string]string
 }
 
 // IndexWindowDays is how far back idle-dynamodb-index reads, whatever

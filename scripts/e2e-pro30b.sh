@@ -20,14 +20,14 @@
   # all week is idle-rds's). Window: [now truncated to the hour − 4 weeks,
   # end); Period 3600; DatabaseConnections Maximum; ConnectionAttempts and
   # IamDbAuthConnectionRequests Sum as activity (absent = 0; plant nothing).
-  # No tag/age gate. Neighbours: db.r6g.large + gp3 keeps rds-graviton,
-  # rds-old-class and gp2 silent; busy daytime connections keep idle-rds
-  # silent; plant no CPU/memory so rds-oversized stays silent (else
-  # report.go dbOther trims the off-hours amount).
+  # Non-production env tag (same gate as EC2/ASG/ECS). Neighbours: db.r6g.large
+  # + gp3 keeps rds-graviton, rds-old-class and gp2 silent; busy daytime
+  # connections keep idle-rds silent; plant no CPU/memory so rds-oversized
+  # stays silent (else report.go dbOther trims the off-hours amount).
   rds=e2e-pro30b-rds
   p29 rds create-db-instance --db-instance-identifier "$rds" --db-instance-class db.r6g.large \
     --engine postgres --engine-version 16.4 --allocated-storage 100 --storage-type gp3 \
-    --master-username e2e --master-user-password e2e-password-1 --tags "$tag" > /dev/null
+    --master-username e2e --master-user-password e2e-password-1 --tags "$tag" Key=env,Value=dev > /dev/null
   rds_arn=$(p29 rds describe-db-instances --db-instance-identifier "$rds" --query 'DBInstances[0].DBInstanceArn')
 
   # --- off-hours kind aurora (offhours_aurora.go): available provisioned
@@ -41,7 +41,7 @@
   aurora_reader=e2e-pro30b-aurora-reader
   p29 rds create-db-cluster --db-cluster-identifier "$aurora" --engine aurora-postgresql \
     --engine-version 16.4 --engine-mode provisioned --master-username e2e \
-    --master-user-password e2e-password-1 --tags "$tag" > /dev/null
+    --master-user-password e2e-password-1 --tags "$tag" Key=env,Value=dev > /dev/null
   for member in "$aurora_writer" "$aurora_reader"; do
     p29 rds create-db-instance --db-instance-identifier "$member" --db-cluster-identifier "$aurora" \
       --engine aurora-postgresql --db-instance-class db.r6g.large --tags "$tag" > /dev/null

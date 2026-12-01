@@ -122,6 +122,7 @@ func recordEKSClusterNodes(*inventory.Region, map[string]map[string]int)        
 func recordOffHoursASGs(*inventory.Region, map[string]map[string]report.OffHoursASGState)     {}
 func recordOffHoursECS(*inventory.Region, map[string]map[string]report.OffHoursECSState)      {}
 func recordOffHoursEC2(*inventory.Region, map[string]map[string]report.OffHoursEC2State)      {}
+func recordOffHoursDBs(*inventory.Region, map[string]map[string]report.OffHoursDBState)       {}
 func recordEKSNodeGroups(*inventory.Region, map[string]report.EKSNodeGroupLists)              {}
 func recordEMRClusters(*inventory.Region, map[string]map[string]bool)                         {}
 
