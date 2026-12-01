@@ -479,7 +479,7 @@ func loadBuckets(ctx context.Context, cfg aws.Config, regions []string) bucketsB
 	return out
 }
 
-func scan(ctx context.Context, cfg aws.Config, account string, regions []string, o checks.Options, workers int, buckets bucketsByRegion, owners owner.Keys, natShareAssets map[string]report.NATShareAssets, rdsDeployments map[string]map[string]report.RDSDeployment, eksNodes map[string]map[string]int, offHoursASGs map[string]map[string]report.OffHoursASGState, offHoursECS map[string]map[string]report.OffHoursECSState, natTraffic map[string]inventory.NATTraffic) ([]checks.Finding, []checks.Cliff, []checks.Option, []inventory.Skip, map[string]string, []string, []string, []string, map[string]map[string]string, map[string]inventory.NodeGroup, map[string]inventory.Warehouse, map[string]map[string]report.EC2SQLServerInstance, map[string]map[string]report.EBSVolumePerformance, map[string]map[string]string, map[string]map[string]int, map[string]map[string]string, map[string]map[string]string, map[string]int, map[string]map[string]string, map[string]report.EKSNodeGroupLists, map[string]map[string]bool, map[string]map[string]report.S3BucketTiering, map[string]map[string]bool) {
+func scan(ctx context.Context, cfg aws.Config, account string, regions []string, o checks.Options, workers int, buckets bucketsByRegion, owners owner.Keys, natShareAssets map[string]report.NATShareAssets, rdsDeployments map[string]map[string]report.RDSDeployment, eksNodes map[string]map[string]int, offHoursASGs map[string]map[string]report.OffHoursASGState, offHoursECS map[string]map[string]report.OffHoursECSState, offHoursEC2 map[string]map[string]report.OffHoursEC2State, natTraffic map[string]inventory.NATTraffic) ([]checks.Finding, []checks.Cliff, []checks.Option, []inventory.Skip, map[string]string, []string, []string, []string, map[string]map[string]string, map[string]inventory.NodeGroup, map[string]inventory.Warehouse, map[string]map[string]report.EC2SQLServerInstance, map[string]map[string]report.EBSVolumePerformance, map[string]map[string]string, map[string]map[string]int, map[string]map[string]string, map[string]map[string]string, map[string]int, map[string]map[string]string, map[string]report.EKSNodeGroupLists, map[string]map[string]bool, map[string]map[string]report.S3BucketTiering, map[string]map[string]bool) {
 	var (
 		mu          sync.Mutex
 		findings    []checks.Finding
@@ -636,6 +636,7 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 				recordOffHoursASGs(inv, offHoursASGs)
 				if o.Plan == license.PlanTeam {
 					recordOffHoursECS(inv, offHoursECS)
+					recordOffHoursEC2(inv, offHoursEC2)
 				}
 				recordEMRClusters(inv, emrClusters)
 				inv.ObserveSpotGroups(spotGroups)
@@ -762,8 +763,9 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	eksNodes := map[string]map[string]int{}                         // account/region → EKS cluster → running nodes
 	offHoursASGs := map[string]map[string]report.OffHoursASGState{} // account/region → Auto Scaling group → schedule, non-production tag
 	offHoursECS := map[string]map[string]report.OffHoursECSState{}
+	offHoursEC2 := map[string]map[string]report.OffHoursEC2State{}
 	natTraffic := map[string]inventory.NATTraffic{} // region → NAT gateway bytes CloudWatch measured (data-transfer-spend)
-	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, regions, st.o, st.concurrency, loadBuckets(ctx, cfg, regions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, offHoursECS, natTraffic)
+	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, regions, st.o, st.concurrency, loadBuckets(ctx, cfg, regions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, offHoursECS, offHoursEC2, natTraffic)
 	gf, gs, gu, g := globalFindings(ctx, cfg, st.o, st.owners)
 	// Orphan alarms a Route 53 health check reads are left out, now that the health checks are read.
 	var hcParked []string
@@ -803,6 +805,7 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	rep.EKSClusterNodes = eksNodes
 	rep.OffHoursASGs = offHoursASGs
 	rep.OffHoursECS = offHoursECS
+	rep.OffHoursEC2 = offHoursEC2
 	rep.EMRClusters = emrClusters
 	rep.SpotGroupCounts = spotGroups
 	rep.ActiveCommitments = activeCommitments

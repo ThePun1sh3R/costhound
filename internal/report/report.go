@@ -145,6 +145,9 @@ type Report struct {
 	// OffHoursECS maps account|region to every listed ECS service as off-hours
 	// saw it (a region only when its services were fully read).
 	OffHoursECS map[string]map[string]OffHoursECSState `json:"off_hours_ecs,omitempty"`
+	// OffHoursEC2 maps account|region to every listed EC2 instance as off-hours
+	// saw it (a region only when DescribeInstances succeeded).
+	OffHoursEC2 map[string]map[string]OffHoursEC2State `json:"off_hours_ec2,omitempty"`
 	// PendingOffHours keeps an off-hours RDS, Aurora, Redshift, EC2 or ECS finding
 	// that parked (Parked holds keys only) so a later delete or schedule still books.
 	PendingOffHours []checks.Finding `json:"pending_off_hours,omitempty"`
@@ -886,6 +889,12 @@ type OffHoursASGState struct {
 // OffHoursECSState is one ECS service as a scan listed it.
 type OffHoursECSState struct {
 	Stop    bool `json:"stop,omitempty"`     // a recurring scale-to-zero action
+	NonProd bool `json:"non_prod,omitempty"` // a non-production tag
+}
+
+// OffHoursEC2State is one EC2 instance as a scan listed it.
+type OffHoursEC2State struct {
+	Stopped bool `json:"stopped,omitempty"`  // state stopped (the schedule's effect)
 	NonProd bool `json:"non_prod,omitempty"` // a non-production tag
 }
 
