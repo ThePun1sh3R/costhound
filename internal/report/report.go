@@ -51,6 +51,8 @@ type Report struct {
 	// diff uses it to tell a disk left alone while its instance is stopped
 	// from a fixed one. Left out of redacted copies.
 	Stopped []string `json:"stopped_instances,omitempty"`
+	// Denials shown as individual skips in reachable regions.
+	regionDenials []inventory.Skip
 	// EKSClusters: every EKS cluster this run listed, as
 	// "<account>|<region>|<name>" (account empty in a one-account report). The
 	// diff uses it to keep a Karpenter finding while its cluster exists.
@@ -242,7 +244,7 @@ func New(version, account string, at time.Time, regions []string, findings []che
 	if kept == nil {
 		kept = []checks.Finding{}
 	}
-	skipped, blocked, notOffered := splitSkips(regions, skipped)
+	skipped, blocked, notOffered, regionDenials := splitSkips(regions, skipped)
 	if skipped == nil {
 		skipped = []inventory.Skip{}
 	}
@@ -258,7 +260,7 @@ func New(version, account string, at time.Time, regions []string, findings []che
 	return &Report{
 		Tool: "costhound", Version: version, Plan: "free", Account: account, ScannedAt: at.UTC(),
 		Regions: regions, TotalMonthlyUSD: total, Findings: kept, Skipped: skipped, BlockedRegions: blocked,
-		NotOffered: notOffered, PriceNote: PriceNote, Hidden: hidden,
+		NotOffered: notOffered, regionDenials: regionDenials, PriceNote: PriceNote, Hidden: hidden,
 	}
 }
 
@@ -362,9 +364,10 @@ func (r *Report) Text(w io.Writer, showFix bool) {
 	}
 
 	r.writeAcks(w)
-	writeSkips(w, r.Regions, r.Skipped, r.BlockedRegions)
-	if len(r.BlockedRegions) > 0 {
-		writeBlocked(w, r.BlockedRegions)
+	blocked := r.blockedForDisplay()
+	writeSkips(w, r.Regions, r.skipsForDisplay(), blocked)
+	if len(blocked) > 0 {
+		writeBlocked(w, blocked)
 	}
 
 	r.writeRun(w)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 )
 
@@ -47,6 +48,37 @@ func TestReadsAreRecordedAndNamed(t *testing.T) {
 	}
 	if ua := h.seen[0].Header.Get("User-Agent"); !strings.Contains(ua, l.UserAgent()) {
 		t.Errorf("the run must be named in the user agent (CloudTrail shows it): %q", ua)
+	}
+}
+
+func TestRegionalActivitySeparatesAccountsFromGlobalCalls(t *testing.T) {
+	const region = "eu-west-1"
+	log := New()
+	h := &fakeHTTP{status: 403, body: `<Response><Errors><Error><Code>UnauthorizedOperation</Code></Error></Errors></Response>`}
+	ec2API := client(log, h)
+	accountA := WithAccount(t.Context(), "a")
+	accountB := WithAccount(t.Context(), "b")
+	for _, ctx := range []context.Context{InRegion(accountA, region), InRegion(accountB, region), accountA} {
+		if _, err := ec2API.DescribeVolumes(ctx, &ec2.DescribeVolumesInput{}); err == nil {
+			t.Fatal("expected a denied EC2 read")
+		}
+	}
+
+	cfg := aws.Config{Region: region, HTTPClient: &fakeHTTP{status: 200, body: `{"logGroups":[]}`}, RetryMaxAttempts: 1,
+		Credentials: credentials.NewStaticCredentialsProvider("example", "example", "")}
+	log.Attach(&cfg)
+	if _, err := cloudwatchlogs.NewFromConfig(cfg).DescribeLogGroups(InRegion(accountB, region), &cloudwatchlogs.DescribeLogGroupsInput{}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := log.RegionalCalls()
+	if len(got) != 2 || got[AccountRegion{"a", region}] != (RegionActivity{Denied: 1}) ||
+		got[AccountRegion{"b", region}] != (RegionActivity{Succeeded: true, Denied: 1}) {
+		t.Fatalf("regional activity = %+v", got)
+	}
+	calls := log.Calls()
+	if len(calls) != 2 || calls[1] != (Call{Service: "EC2", Operation: "DescribeVolumes", Region: region, Outcome: "denied", Count: 3}) {
+		t.Fatalf("aggregated calls = %+v", calls)
 	}
 }
 

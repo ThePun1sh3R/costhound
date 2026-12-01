@@ -18,6 +18,9 @@ type RunInfo struct {
 	Started   time.Time     `json:"started"`
 	Finished  time.Time     `json:"finished"`
 	Calls     []runlog.Call `json:"calls"`
+
+	CallerAccount string                                         `json:"-"`
+	RegionalCalls map[runlog.AccountRegion]runlog.RegionActivity `json:"-"`
 }
 
 // RedactInfo marks a copy made for sharing outside the account (-redact).
@@ -41,21 +44,25 @@ func (ri *RunInfo) Totals() (all, denied, refused int) {
 	return all, denied, refused
 }
 
-// DeniedInBlocked counts denied calls whose region is in the blocked set
-// (every denial in a blocked account+region, any API). Call.Region is the AWS
-// region name; account-prefixed blocked entries match on their bare region.
+// DeniedInBlocked counts regional denials for each blocked account and region.
 func (ri *RunInfo) DeniedInBlocked(blocked []Blocked) int {
 	if ri == nil || len(blocked) == 0 {
 		return 0
 	}
-	exact := blockedSet(blocked)
-	bare := blockedBareSet(blocked)
 	n := 0
-	for _, c := range ri.Calls {
-		if c.Outcome != "denied" {
-			continue
+	exact := blockedSet(blocked)
+	if ri.RegionalCalls != nil {
+		for key := range exact {
+			account, region := splitAccountRegion(key, ri.CallerAccount)
+			if !isGlobalRegion(region) {
+				n += ri.RegionalCalls[runlog.AccountRegion{Account: account, Region: region}].Denied
+			}
 		}
-		if exact[c.Region] || bare[c.Region] {
+		return n
+	}
+	// Older reports only record the endpoint region, with no account scope.
+	for _, c := range ri.Calls {
+		if c.Outcome == "denied" && !isGlobalRegion(c.Region) && exact[c.Region] {
 			n += c.Count
 		}
 	}
@@ -70,10 +77,20 @@ func (ri *RunInfo) CloudTrailCheck(region string) string {
 		region, ri.Started.Add(-time.Minute).UTC().Format(time.RFC3339), ri.Finished.Add(time.Minute).UTC().Format(time.RFC3339), ri.UserAgent)
 }
 
-// CloudTrailRegion picks a region that was actually scanned (not blocked by a
-// region restriction). Empty means every requested region was blocked.
+// CloudTrailRegion picks a requested region the caller reached in this run.
 func (r *Report) CloudTrailRegion() string {
-	b := blockedSet(r.BlockedRegions)
+	b := blockedSet(r.blockedForDisplay())
+	if ri := r.Run; ri != nil && ri.RegionalCalls != nil {
+		for _, region := range r.Regions {
+			if b[region] || b[ri.CallerAccount+"/"+region] {
+				continue
+			}
+			if ri.RegionalCalls[runlog.AccountRegion{Account: ri.CallerAccount, Region: region}].Succeeded {
+				return region
+			}
+		}
+		return ""
+	}
 	for _, reg := range r.Regions {
 		if isGlobalRegion(reg) || b[reg] {
 			continue
@@ -92,7 +109,7 @@ func (r *Report) writeRun(w io.Writer) {
 	fmt.Fprintf(w, "This run (%s): %d read-only AWS calls", ri.ID, all-refused)
 	if denied > 0 {
 		fmt.Fprintf(w, ", %d of them denied", denied)
-		if n := ri.DeniedInBlocked(r.BlockedRegions); n > 0 {
+		if n := ri.DeniedInBlocked(r.blockedForDisplay()); n > 0 {
 			fmt.Fprintf(w, " (%d in blocked regions)", n)
 		}
 	}
@@ -100,7 +117,7 @@ func (r *Report) writeRun(w io.Writer) {
 	if refused > 0 {
 		fmt.Fprintf(w, "  %d call(s) refused before they were sent: see \"run\" in -json.\n", refused)
 	}
-	if len(r.Regions) > 0 {
+	if len(r.Regions) > 0 || ri.RegionalCalls != nil {
 		if reg := r.CloudTrailRegion(); reg != "" {
 			fmt.Fprintf(w, "  Check it in CloudTrail, region by region (expect []):\n  %s\n", ri.CloudTrailCheck(reg))
 		} else {

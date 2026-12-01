@@ -1,11 +1,9 @@
 package report
 
 import (
+	_ "embed"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 )
 
 const (
@@ -13,35 +11,30 @@ const (
 	policyFilePro  = "iam-policy-pro-services.json"
 )
 
+//go:generate cp ../../iam-policy.json iam-policy.json
+//go:generate cp ../../iam-policy-pro-services.json iam-policy-pro-services.json
+
+//go:embed iam-policy.json
+var policyBaseJSON string
+
 var (
-	policyOnce   sync.Once
-	policyBase   map[string]bool
-	policyPro    map[string]bool
-	policyLoaded bool
+	policyBase = parsePolicyActions(policyBaseJSON)
+	policyPro  = parsePolicyActions(policyProJSON)
 )
 
-func loadPolicyActions() {
-	policyOnce.Do(func() {
-		policyBase = readPolicyActions(policyFileBase)
-		policyPro = readPolicyActions(policyFilePro)
-		policyLoaded = len(policyBase) > 0 || len(policyPro) > 0
-	})
-}
-
-func readPolicyActions(name string) map[string]bool {
-	out := map[string]bool{}
-	b, err := readRepoFile(name)
-	if err != nil {
-		return out
-	}
+func parsePolicyActions(data string) map[string]bool {
 	var doc struct {
 		Statement []struct {
 			Action any `json:"Action"`
 		} `json:"Statement"`
 	}
-	if json.Unmarshal(b, &doc) != nil {
-		return out
+	if data == "" {
+		return nil
 	}
+	if err := json.Unmarshal([]byte(data), &doc); err != nil {
+		panic(err)
+	}
+	out := map[string]bool{}
 	for _, st := range doc.Statement {
 		switch a := st.Action.(type) {
 		case string:
@@ -57,29 +50,9 @@ func readPolicyActions(name string) map[string]bool {
 	return out
 }
 
-func readRepoFile(name string) ([]byte, error) {
-	candidates := []string{name, filepath.Join("..", "..", name)}
-	if wd, err := os.Getwd(); err == nil {
-		candidates = append(candidates,
-			filepath.Join(wd, name),
-			filepath.Join(wd, "..", "..", name),
-		)
-	}
-	var last error
-	for _, p := range candidates {
-		b, err := os.ReadFile(p)
-		if err == nil {
-			return b, nil
-		}
-		last = err
-	}
-	return nil, last
-}
-
 // policyFileForAction returns the policy file that grants action, or "".
 // Prefer the base file when both list it.
 func policyFileForAction(action string) string {
-	loadPolicyActions()
 	if policyBase[action] {
 		return policyFileBase
 	}

@@ -324,7 +324,8 @@ func runDefault(args []string) int {
 	}
 	// The run record last: -creators' CloudTrail calls are calls too.
 	rep.Run = &report.RunInfo{ID: run.ID, UserAgent: run.UserAgent(), Caller: aws.ToString(who.Arn),
-		Started: started, Finished: time.Now(), Calls: run.Calls()}
+		Started: started, Finished: time.Now(), Calls: run.Calls(),
+		CallerAccount: account, RegionalCalls: run.RegionalCalls()}
 	fullReport := rep
 	if *redact {
 		// Only what is printed or sent is redacted: the saved history keeps the full report.
@@ -358,8 +359,8 @@ func runDefault(args []string) int {
 			return 1
 		}
 	}
-	if no := report.PresentableNotOffered(rep.NotOffered, rep.Skipped, rep.BlockedRegions); len(no) > 0 {
-		report.WriteNotOffered(os.Stderr, no)
+	if len(rep.NotOffered) > 0 {
+		report.WriteNotOffered(os.Stderr, rep.NotOffered)
 	}
 	if *asJSON {
 		if err := rep.JSON(os.Stdout); err != nil {
@@ -519,6 +520,7 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 		go func() {
 			defer wg.Done()
 			for region := range jobs {
+				ctx := runlog.InRegion(ctx, region)
 				c := cfg.Copy()
 				c.Region = region
 				inv := inventory.Load(ctx, region, account, inventory.Clients{
@@ -746,6 +748,7 @@ type settings struct {
 // scanAccount runs the whole pipeline for one account: regions, checks, Cost
 // Optimization Hub, report, history.
 func scanAccount(ctx context.Context, cfg aws.Config, account string, st settings) (*report.Report, error) {
+	ctx = runlog.WithAccount(ctx, account)
 	regions, err := pickRegions(ctx, cfg, st.regionsFlag)
 	if err != nil {
 		return nil, fmt.Errorf("can't list regions (%s); pass -regions to choose them yourself", inventory.ShortError(err))

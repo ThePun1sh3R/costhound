@@ -1,0 +1,60 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ProServicesReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "comprehend:ListEndpoints",
+        "ce:GetCostAndUsage",
+        "ce:GetReservationUtilization",
+        "ce:GetSavingsPlansUtilizationDetails",
+        "application-autoscaling:DescribeScalingPolicies",
+        "autoscaling:DescribeScheduledActions",
+        "ecs:ListContainerInstances",
+        "ecs:DescribeContainerInstances",
+        "ecs:DescribeCapacityProviders",
+        "elasticloadbalancing:DescribeLoadBalancerAttributes",
+        "elasticloadbalancing:DescribeTargetGroupAttributes",
+        "elasticmapreduce:ListInstances",
+        "elasticmapreduce:GetAutoTerminationPolicy",
+        "emr-serverless:ListApplications",
+        "emr-serverless:GetApplication",
+        "emr-serverless:ListJobRuns",
+        "emr-serverless:ListTagsForResource",
+        "neptune-graph:ListGraphs",
+        "neptune-graph:GetGraph",
+        "neptune-graph:ListTagsForResource",
+        "rds:DescribeGlobalClusters",
+        "rds:DescribeDBProxies",
+        "rds:DescribeDBProxyTargets",
+        "dax:DescribeClusters",
+        "cloudhsm:DescribeClusters",
+        "airflow:ListEnvironments",
+        "airflow:GetEnvironment",
+        "redshift:DescribeClusterSnapshots",
+        "wafv2:ListWebACLs",
+        "wafv2:ListResourcesForWebACL",
+        "wafv2:GetWebACL",
+        "logs:DescribeSubscriptionFilters",
+        "ec2:DescribeSpotPriceHistory",
+        "eks:DescribeNodegroup",
+        "s3:GetMetricsConfiguration"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "KeyspacesMetadata",
+      "Effect": "Allow",
+      "Action": [
+        "cassandra:Select"
+      ],
+      "Resource": [
+        "arn:*:cassandra:*:*:/keyspace/system/*",
+        "arn:*:cassandra:*:*:/keyspace/system_schema/*",
+        "arn:*:cassandra:*:*:/keyspace/system_schema_mcs/*",
+        "arn:*:cassandra:*:*:/keyspace/system_multiregion_info/*"
+      ]
+    }
+  ]
+}

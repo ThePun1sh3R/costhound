@@ -25,6 +25,8 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/smithy-go"
+
+	"github.com/ThePun1sh3R/costhound/internal/runlog"
 )
 
 // SecretsAPI, ECRAPI and LambdaAPI are the calls the extra free checks use.
@@ -372,7 +374,8 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API) 
 				}
 			}
 		}
-		lc, err := forRegion(b.Region).GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: aws.String(b.Name)})
+		regional := runlog.InRegion(ctx, b.Region)
+		lc, err := forRegion(b.Region).GetBucketLifecycleConfiguration(regional, &s3.GetBucketLifecycleConfigurationInput{Bucket: aws.String(b.Name)})
 		var api smithy.APIError
 		switch {
 		case err == nil:
@@ -405,7 +408,7 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API) 
 			skips = append(skips, Skip{Region: b.Region, What: "s3:GetLifecycleConfiguration", Error: ShortError(err)})
 			b.HasLifecycle, b.AbortsMPU, b.ExpiresNoncurrent = true, true, true // unknown: don't flag it
 		}
-		loadVersioning(ctx, b, forRegion(b.Region), &skips)
+		loadVersioning(regional, b, forRegion(b.Region), &skips)
 	}
 	return out, skips
 }

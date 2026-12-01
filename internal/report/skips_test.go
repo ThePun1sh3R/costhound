@@ -2,14 +2,34 @@ package report
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ThePun1sh3R/costhound/internal/inventory"
 	"github.com/ThePun1sh3R/costhound/internal/runlog"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
+	logtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
+	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
+	"github.com/aws/aws-sdk-go-v2/service/lightsail"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/aws-sdk-go-v2/service/wafv2"
+	waftypes "github.com/aws/aws-sdk-go-v2/service/wafv2/types"
+	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
 )
 
 func dnsDownRegion(region string, extra ...inventory.Skip) []inventory.Skip {
@@ -119,9 +139,9 @@ func TestPresentSkipsHideBlockedRegions(t *testing.T) {
 		inventory.Skip{Region: "global", What: "ce:GetReservationUtilization", Error: "reservation list unreadable in eu-north-1: AccessDenied"},
 	)
 	r := New("v", "1", time.Now(), regions, nil, skips, 0)
-	rows := PresentableSkips(r.Regions, r.Skipped, r.BlockedRegions)
+	rows := PresentableSkips(r.Regions, r.skipsForDisplay(), r.blockedForDisplay())
 	var b bytes.Buffer
-	writeSkips(&b, r.Regions, r.Skipped, r.BlockedRegions)
+	writeSkips(&b, r.Regions, r.skipsForDisplay(), r.blockedForDisplay())
 	out := b.String()
 	if strings.Contains(out, "reservation list unreadable in ap-northeast-1") {
 		t.Fatalf("blocked ce line still shown:\n%s", out)
@@ -147,7 +167,7 @@ func TestPresentSkipsFoldNoSuchHost(t *testing.T) {
 	if len(rows) != 1 || rows[0].What != "logs:DescribeLogGroups" {
 		t.Fatalf("not-offered DNS must leave Couldn't check: %+v skipped=%+v not_offered=%+v", rows, r.Skipped, r.NotOffered)
 	}
-	no := PresentableNotOffered(r.NotOffered, r.Skipped, r.BlockedRegions)
+	no := r.NotOffered
 	if len(no) != 1 || no[0].Region != "eu-west-1" {
 		t.Fatalf("not offered = %+v", no)
 	}
@@ -249,6 +269,40 @@ func TestPresentSkipsTerminalCap12(t *testing.T) {
 	}
 }
 
+func TestPresentSkipsNeverCapsAccessDenied(t *testing.T) {
+	for _, count := range []int{1, 13} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			const home = "eu-north-1"
+			var skips []inventory.Skip
+			for i := range 12 {
+				skips = append(skips, inventory.Skip{Region: home, What: fmt.Sprintf("api%02d:List", i), Error: "Throttling"})
+			}
+			regions := []string{home}
+			for i := range count {
+				region, op := home, "logs:DescribeLogGroups"
+				if count > 1 {
+					region = fmt.Sprintf("region-%02d", i)
+					regions = append(regions, region)
+					op = fmt.Sprintf("logs:Describe%02d", i)
+				}
+				skips = append(skips, inventory.Skip{Region: region, What: op, Error: "AccessDenied"})
+			}
+			var b bytes.Buffer
+			writeSkips(&b, regions, skips, nil)
+			out := b.String()
+			if got := strings.Count(out, accessDeniedReason); got != count {
+				t.Errorf("showed %d of %d denials:\n%s", got, count, out)
+			}
+			if throttle := strings.Index(out, "Throttling"); throttle >= 0 && strings.LastIndex(out, accessDeniedReason) > throttle {
+				t.Errorf("denials must precede throttling:\n%s", out)
+			}
+			if got, want := strings.Count(out, "Throttling"), max(0, 12-count); got != want {
+				t.Errorf("showed %d throttled rows, want %d:\n%s", got, want, out)
+			}
+		})
+	}
+}
+
 func TestPresentSkipsCompactAccessDenied(t *testing.T) {
 	skips := []inventory.Skip{
 		{Region: "eu-north-1", What: "acm-pca:ListCertificateAuthorities", Error: "AccessDeniedException"},
@@ -257,14 +311,16 @@ func TestPresentSkipsCompactAccessDenied(t *testing.T) {
 		{Region: "eu-north-1", What: "dms:DescribeReplicationInstances", Error: "AccessDeniedException"},
 		{Region: "global", What: "ce:GetReservationUtilization", Error: "reservation list unreadable in eu-north-1: AccessDenied"},
 		{Region: "global", What: "compute-optimizer:GetEnrollmentStatus", Error: "AccessDeniedException"},
+		{Region: "global", What: "savingsplans:DescribeSavingsPlans", Error: "AccessDeniedException"},
 	}
 	var b bytes.Buffer
 	writeSkips(&b, []string{"eu-north-1"}, skips, nil)
 	out := b.String()
-	if !strings.Contains(out, "Couldn't check 5 services in eu-north-1: "+accessDeniedCompactReason) {
+	if !strings.Contains(out, "Couldn't check 4 services in eu-north-1: "+accessDeniedCompactReason) ||
+		!strings.Contains(out, "Couldn't check 2 account-wide services: "+accessDeniedCompactReason) {
 		t.Fatalf("compact header:\n%s", out)
 	}
-	if !strings.Contains(out, "acm-pca, airflow, ce, compute-optimizer, dms") {
+	if !strings.Contains(out, "acm-pca, airflow, ce, dms") || !strings.Contains(out, "compute-optimizer, savingsplans") {
 		t.Fatalf("service list (deduped prefixes):\n%s", out)
 	}
 	if strings.Contains(out, "acm-pca:ListCertificateAuthorities") {
@@ -370,10 +426,14 @@ func TestPresentSkipsKeepsDenialInPartiallyBlockedRegion(t *testing.T) {
 		{Region: "eu-north-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
 	}
 	r := New("v", "1", time.Now(), []string{"eu-west-1", "eu-north-1"}, nil, skips, 0)
-	if len(r.BlockedRegions) != 0 {
-		t.Fatalf("eu-west-1 had successful reads, must not be blocked: %+v", r.BlockedRegions)
+	blocked := r.blockedForDisplay()
+	if len(blocked) != 0 {
+		t.Fatalf("eu-west-1 had successful reads, must not appear blocked: %+v", blocked)
 	}
-	rows := PresentableSkips(r.Regions, r.Skipped, r.BlockedRegions)
+	rows := PresentableSkips(r.Regions, r.skipsForDisplay(), blocked)
+	if !slices.ContainsFunc(rows, func(row SkipRow) bool { return row.What == "ec2:DescribeVolumes" }) {
+		t.Fatalf("regional volume denial missing: %+v", rows)
+	}
 	var where string
 	for _, row := range rows {
 		if row.What == "logs:DescribeLogGroups" {
@@ -382,6 +442,43 @@ func TestPresentSkipsKeepsDenialInPartiallyBlockedRegion(t *testing.T) {
 	}
 	if where != "all scanned regions" && !strings.Contains(where, "eu-west-1") {
 		t.Fatalf("logs denial must still name eu-west-1: rows=%+v", rows)
+	}
+}
+
+func TestSkipJSONKeepsPerCallRegionRestrictions(t *testing.T) {
+	const region = "eu-west-1"
+	const other = "eu-north-1"
+	denied := inventory.Skip{Region: region, What: "ec2:DescribeVolumes", Error: "UnauthorizedOperation"}
+	timeout := inventory.Skip{Region: region, What: "logs:DescribeLogGroups", Error: "RequestLimitExceeded"}
+	global := inventory.Skip{Region: "global", What: "iam:ListRoles", Error: "AccessDenied"}
+	regions := []string{region, other}
+	for _, fullyBlocked := range []bool{false, true} {
+		input := []inventory.Skip{denied, timeout, global}
+		wantCalls := []string{denied.What}
+		if fullyBlocked {
+			for _, call := range alwaysCalled {
+				if call != denied.What {
+					input = append(input, inventory.Skip{Region: region, What: call, Error: denied.Error})
+					wantCalls = append(wantCalls, call)
+				}
+			}
+		}
+		slices.Sort(wantCalls)
+		r := New("v", "1", time.Time{}, regions, nil, input, 0)
+		var b bytes.Buffer
+		if err := r.JSON(&b); err != nil {
+			t.Fatal(err)
+		}
+		var decoded Report
+		if err := json.Unmarshal(b.Bytes(), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if len(decoded.BlockedRegions) != 1 || decoded.BlockedRegions[0].Region != region || !slices.Equal(decoded.BlockedRegions[0].Calls, wantCalls) {
+			t.Errorf("fully blocked %t: blocked_regions = %+v, want %s %v", fullyBlocked, decoded.BlockedRegions, region, wantCalls)
+		}
+		if !slices.Equal(decoded.Skipped, []inventory.Skip{timeout, global}) {
+			t.Errorf("fully blocked %t: skipped = %+v, want %v", fullyBlocked, decoded.Skipped, []inventory.Skip{timeout, global})
+		}
 	}
 }
 
@@ -415,11 +512,6 @@ func TestPresentSkipsDNSNetworkErrorsStayVisible(t *testing.T) {
 			t.Fatalf("want network error reason, got %+v", row)
 		}
 	}
-	no := PresentableNotOffered(r.NotOffered, r.Skipped, r.BlockedRegions)
-	if len(no) != 0 {
-		t.Fatalf("must not fold unread DNS into not offered: %+v", no)
-	}
-
 	global := []inventory.Skip{{Region: "global", What: "s3:ListAllMyBuckets", Error: inventory.NoSuchHost}}
 	grow := PresentableSkips([]string{"eu-north-1"}, global, nil)
 	if len(grow) != 1 || grow[0].Reason != "network error (no such host)" {
@@ -461,6 +553,147 @@ func TestPresentSkipsGroupsResourceNotesBeforeCap(t *testing.T) {
 	}
 }
 
+func TestPresentSkipsCountsEKSClustersByAccountAndRegion(t *testing.T) {
+	first := inventory.Skip{Region: "111111111111/eu-north-1", What: "cloudwatch:ContainerInsights", Resource: "prod", Error: "Container Insights not installed"}
+	second, third := first, first
+	second.Region = "111111111111/eu-west-1"
+	third.Region = "222222222222/eu-north-1"
+	regions := []string{"eu-north-1", "eu-west-1"}
+	for _, tc := range []struct {
+		skips []inventory.Skip
+		want  string
+	}{
+		{[]inventory.Skip{first, first, second}, "2 EKS clusters"},
+		{[]inventory.Skip{first, third}, "2 EKS clusters"},
+	} {
+		rows := PresentableSkips(regions, tc.skips, nil)
+		if len(rows) != 1 || rows[0].What != tc.want {
+			t.Errorf("EKS rows = %+v, want one row for %s", rows, tc.want)
+		}
+	}
+}
+
+func TestSkipPolicyHintsOutsideCheckout(t *testing.T) {
+	const child = "COSTHOUND_TEST_POLICY_HINTS"
+	if os.Getenv(child) != "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, "-test.run=^TestSkipPolicyHintsOutsideCheckout$")
+		cmd.Dir = t.TempDir()
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("policy hints from an empty directory: %v\n%s", err, out)
+		}
+		return
+	}
+	for _, tc := range []struct {
+		actions []string
+		base    bool
+		pro     bool
+	}{
+		{[]string{"logs:DescribeLogGroups", "lambda:ListFunctions"}, true, false},
+		{[]string{"airflow:ListEnvironments"}, false, skipPolicyAllowProFile()},
+		{[]string{"logs:DescribeLogGroups", "airflow:ListEnvironments"}, true, skipPolicyAllowProFile()},
+	} {
+		hint := skipPolicyHintForActions(tc.actions)
+		if strings.Contains(hint, "iam-policy.json") != tc.base ||
+			strings.Contains(hint, "iam-policy-pro-services.json") != tc.pro {
+			t.Errorf("hint for %v = %q, want base=%t and Pro=%t", tc.actions, hint, tc.base, tc.pro)
+		}
+	}
+	var out bytes.Buffer
+	writeSkips(&out, []string{"eu-west-1"}, []inventory.Skip{
+		{Region: "eu-west-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
+	}, nil)
+	if !strings.Contains(out.String(), "iam-policy.json") || strings.Contains(out.String(), "iam-policy-pro-services.json") {
+		t.Errorf("single Logs denial must name the base policy: %s", out.String())
+	}
+}
+
+func TestEmbeddedSkipPoliciesMatchDistributedFiles(t *testing.T) {
+	for name, embedded := range map[string]string{
+		policyFileBase: policyBaseJSON,
+		policyFilePro:  policyProJSON,
+	} {
+		if name == policyFilePro && !skipPolicyAllowProFile() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("..", "..", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != embedded {
+			t.Errorf("embedded %s has drifted, run go generate ./internal/report", name)
+		}
+	}
+}
+
+func TestRegionalLogsSuccessKeepsEC2RegionBlocked(t *testing.T) {
+	const region, home = "eu-west-1", "eu-north-1"
+	for _, tc := range []struct {
+		name string
+		ops  []string
+		logs []logtypes.LogGroup
+	}{
+		{name: "empty logs and one other denied service", ops: []string{"lambda:ListFunctions"}},
+		{name: "logs inventory despite broad denials", ops: []string{"lambda:ListFunctions", "rds:DescribeDBInstances"},
+			logs: []logtypes.LogGroup{{LogGroupName: aws.String("regional-group")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var skips []inventory.Skip
+			for _, op := range alwaysCalled {
+				skips = append(skips, inventory.Skip{Region: region, What: op, Error: "UnauthorizedOperation"})
+			}
+			for _, op := range tc.ops {
+				skips = append(skips, inventory.Skip{Region: region, What: op, Error: "AccessDeniedException"})
+			}
+			r := New("v", "111111111111", time.Time{}, []string{region, home}, nil, skips, 0)
+			log := runlog.New()
+			ctx := runlog.WithAccount(t.Context(), r.Account)
+			recordScanCall(t, log, runlog.InRegion(ctx, home), home, "EC2", "DescribeVolumes", nil, nil)
+			recordScanCall(t, log, runlog.InRegion(ctx, region), region, "CloudWatch Logs", "DescribeLogGroups", &cloudwatchlogs.DescribeLogGroupsOutput{LogGroups: tc.logs}, nil)
+			r.Run = &RunInfo{CallerAccount: r.Account, Calls: log.Calls(), RegionalCalls: log.RegionalCalls()}
+			blocked := r.blockedForDisplay()
+			if len(blocked) != 1 || blocked[0].Region != region {
+				t.Errorf("blocked regions = %+v, want %s despite the successful Logs read", blocked, region)
+			}
+			rows := PresentableSkips(r.Regions, r.skipsForDisplay(), blocked)
+			if len(rows) != 0 {
+				t.Errorf("visible rows = %+v, want every regional denial hidden", rows)
+			}
+			var b bytes.Buffer
+			r.Text(&b, false)
+			if out := b.String(); !strings.Contains(out, "Not scanned, 1 region(s) blocked") || !strings.Contains(out, region) || strings.Contains(out, "Couldn't check") {
+				t.Errorf("want %s listed as not scanned with no skip rows:\n%s", region, out)
+			}
+			if len(r.BlockedRegions) != 1 || len(r.BlockedRegions[0].Calls) != len(skips) || len(r.Skipped) != 0 {
+				t.Errorf("JSON classification changed: blocked=%+v skips=%+v", r.BlockedRegions, r.Skipped)
+			}
+		})
+	}
+}
+
+func TestRegionRestrictionRequiresWorkingEC2InAnotherRegion(t *testing.T) {
+	const region, other = "eu-west-1", "eu-north-1"
+	skips := []inventory.Skip{{Region: region, What: "lambda:ListFunctions", Error: "AccessDeniedException"}}
+	for _, probe := range alwaysCalled {
+		skips = append(skips,
+			inventory.Skip{Region: region, What: probe, Error: "UnauthorizedOperation"},
+			inventory.Skip{Region: other, What: probe, Error: "context deadline exceeded"},
+		)
+	}
+	r := New("v", "1", time.Time{}, []string{region, other}, nil, skips, 0)
+	if blocked := r.blockedForDisplay(); len(blocked) != 0 {
+		t.Fatalf("blocked regions = %+v, want none when every EC2 probe failed", blocked)
+	}
+	rows := PresentableSkips(r.Regions, r.skipsForDisplay(), r.blockedForDisplay())
+	if !slices.ContainsFunc(rows, func(row SkipRow) bool { return row.What == "lambda:ListFunctions" && row.Where == region }) {
+		t.Fatalf("regional Lambda denial missing: %+v", rows)
+	}
+}
+
 // Finding 6: policy hint names the file(s) that actually grant the APIs.
 func TestPresentSkipsPolicyHintPerAPI(t *testing.T) {
 	hint := skipPolicyHintForActions([]string{"logs:DescribeLogGroups", "lambda:ListFunctions"})
@@ -490,12 +723,17 @@ func TestPresentSkipsPolicyHintPerAPI(t *testing.T) {
 // blocked denial count must include every denial in those regions.
 func TestRegionRestrictionHidesAllBlockedSkips(t *testing.T) {
 	home := "eu-north-1"
-	blockedRegions := []string{
-		"ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1",
-		"ap-southeast-1", "ap-southeast-2", "ca-central-1", "eu-central-1",
-		"eu-west-1", "eu-west-2", "eu-west-3", "sa-east-1",
-		"us-east-1", "us-east-2", "us-west-1", "us-west-2",
+	denialsByRegion := map[string]int{
+		"ap-northeast-1": 84, "ap-northeast-2": 82, "ap-northeast-3": 74, "ap-south-1": 84,
+		"ap-southeast-1": 84, "ap-southeast-2": 84, "ca-central-1": 83, "eu-central-1": 83,
+		"eu-west-1": 84, "eu-west-2": 84, "eu-west-3": 82, "sa-east-1": 81,
+		"us-east-1": 78, "us-east-2": 84, "us-west-1": 74, "us-west-2": 85,
 	}
+	blockedRegions := make([]string, 0, len(denialsByRegion))
+	for region := range denialsByRegion {
+		blockedRegions = append(blockedRegions, region)
+	}
+	slices.Sort(blockedRegions)
 	regions := append([]string{home}, blockedRegions...)
 	homeDenied := []string{
 		"acm-pca:ListCertificateAuthorities",
@@ -519,33 +757,94 @@ func TestRegionRestrictionHidesAllBlockedSkips(t *testing.T) {
 		for _, c := range alwaysCalled {
 			skips = append(skips, inventory.Skip{Region: region, What: c, Error: "UnauthorizedOperation"})
 		}
-		skips = append(skips, inventory.Skip{Region: region, What: "logs:DescribeLogGroups", Error: "AccessDeniedException"})
+		for _, op := range []string{"lambda:ListFunctions", "rds:DescribeDBInstances"} {
+			skips = append(skips, inventory.Skip{Region: region, What: op, Error: "AccessDeniedException"})
+		}
+		if region != "us-east-1" {
+			skips = append(skips,
+				inventory.Skip{Region: region, What: "kms:ListKeys", Error: "AccessDeniedException"},
+				inventory.Skip{Region: region, What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
+			)
+		}
 	}
 	skips = append(skips, blockedOnly...)
 	for _, what := range homeDenied {
 		skips = append(skips, inventory.Skip{Region: home, What: what, Error: "AccessDeniedException"})
 	}
+	for _, op := range []string{"compute-optimizer:GetEnrollmentStatus", "globalaccelerator:ListAccelerators", "savingsplans:DescribeSavingsPlans", "shield:DescribeSubscription"} {
+		skips = append(skips, inventory.Skip{Region: "global", What: op, Error: "AccessDeniedException"})
+	}
 
 	r := New("v", "1", time.Now(), regions, nil, skips, 0)
-	if len(r.BlockedRegions) != 16 {
-		t.Fatalf("blocked = %d %+v", len(r.BlockedRegions), r.BlockedRegions)
-	}
-	for _, s := range r.Skipped {
-		if s.Region != home {
-			t.Fatalf("skip leaked from blocked region: %+v", s)
-		}
-	}
-
-	var calls []runlog.Call
+	log := runlog.New()
+	ctx := runlog.WithAccount(t.Context(), r.Account)
+	denial := &smithy.GenericAPIError{Code: "AccessDenied"}
 	for _, region := range blockedRegions {
-		calls = append(calls, runlog.Call{Service: "EC2", Operation: "DescribeVolumes", Region: region, Outcome: "denied", Count: 5})
-		calls = append(calls, runlog.Call{Service: "AppRunner", Operation: "ListServices", Region: region, Outcome: "denied", Count: 1})
+		regional := runlog.InRegion(ctx, region)
+		for _, probe := range alwaysCalled {
+			_, op, _ := strings.Cut(probe, ":")
+			recordScanCall(t, log, regional, region, "EC2", op, nil, denial)
+		}
+		for range denialsByRegion[region] - len(alwaysCalled) - 1 {
+			recordScanCall(t, log, regional, region, "EC2", "DescribeVolumes", nil, denial)
+		}
+		recordScanCall(t, log, regional, region, "AppRunner", "ListServices", nil, denial)
 	}
-	calls = append(calls, runlog.Call{Service: "ACMPCA", Operation: "ListCertificateAuthorities", Region: home, Outcome: "denied", Count: 2})
-	r.Run = &RunInfo{ID: "run4", UserAgent: "costhound/test", Calls: calls}
-	blockedDenied := 16 * (5 + 1)
-	if n := r.Run.DeniedInBlocked(r.BlockedRegions); n != blockedDenied {
-		t.Fatalf("DeniedInBlocked = %d, want %d", n, blockedDenied)
+	homeCtx := runlog.InRegion(ctx, home)
+	recordScanCall(t, log, homeCtx, home, "EC2", "DescribeVolumes", nil, nil)
+	for range 15 {
+		recordScanCall(t, log, homeCtx, home, "ACMPCA", "ListCertificateAuthorities", nil, denial)
+	}
+	for range 4 {
+		recordScanCall(t, log, ctx, home, "Global Accelerator", "ListAccelerators", nil, denial)
+	}
+	// These fixed-endpoint reads are part of the call audit, including when
+	// their configured endpoint is a blocked region.
+	recordScanCall(t, log, ctx, "us-east-1", "CloudFront", "ListDistributions", nil, nil)
+	recordScanCall(t, log, ctx, "us-east-1", "Route 53", "ListHealthChecks", nil, nil)
+	recordScanCall(t, log, ctx, "us-east-1", "Route 53", "ListHostedZones", nil, nil)
+	recordScanCall(t, log, runlog.InRegion(ctx, "us-east-1"), "us-east-1", "Pricing", "GetProducts", nil, nil)
+	recordScanCall(t, log, ctx, "us-east-1", "WAFV2", "ListWebACLs", &wafv2.ListWebACLsOutput{}, nil)
+	recordScanCall(t, log, ctx, "us-west-2", "S3", "ListBuckets", nil, nil)
+	// The live audit also had these successes in the regional inventory pass.
+	for _, region := range []string{"us-east-1", "us-west-2"} {
+		recordScanCall(t, log, runlog.InRegion(ctx, region), region, "KMS", "ListAliases", &kms.ListAliasesOutput{
+			Aliases: []kmstypes.AliasListEntry{{AliasName: aws.String("alias/aws/ebs")}},
+		}, nil)
+	}
+	east := runlog.InRegion(ctx, "us-east-1")
+	recordScanCall(t, log, east, "us-east-1", "CloudWatch", "DescribeAlarms", &cloudwatch.DescribeAlarmsOutput{}, nil)
+	recordScanCall(t, log, east, "us-east-1", "CloudWatch", "ListMetrics", &cloudwatch.ListMetricsOutput{
+		Metrics: []cwtypes.Metric{{Namespace: aws.String("AWS/Billing"), MetricName: aws.String("EstimatedCharges")}},
+	}, nil)
+	recordScanCall(t, log, east, "us-east-1", "CloudWatch Logs", "DescribeLogGroups", &cloudwatchlogs.DescribeLogGroupsOutput{
+		LogGroups: []logtypes.LogGroup{{LogGroupName: aws.String("regional-group")}},
+	}, nil)
+	recordScanCall(t, log, east, "us-east-1", "Lightsail", "GetDisks", &lightsail.GetDisksOutput{}, nil)
+	recordScanCall(t, log, east, "us-east-1", "Lightsail", "GetInstances", &lightsail.GetInstancesOutput{}, nil)
+	recordScanCall(t, log, east, "us-east-1", "Lightsail", "GetLoadBalancers", &lightsail.GetLoadBalancersOutput{}, nil)
+	recordScanCall(t, log, east, "us-east-1", "Lightsail", "GetStaticIps", &lightsail.GetStaticIpsOutput{}, nil)
+	recordScanCall(t, log, east, "us-east-1", "WAFV2", "ListWebACLs", &wafv2.ListWebACLsOutput{
+		WebACLs: []waftypes.WebACLSummary{{Name: aws.String("example-acl")}},
+	}, nil)
+	recordScanCall(t, log, east, "us-east-1", "KMS", "ListKeys", &kms.ListKeysOutput{
+		Keys: []kmstypes.KeyListEntry{{KeyId: aws.String("example")}},
+	}, nil)
+	recordScanCall(t, log, east, "us-east-1", "S3", "ListBuckets", &s3.ListBucketsOutput{
+		Buckets: []s3types.Bucket{{Name: aws.String("example-bucket")}},
+	}, nil)
+	r.Run = &RunInfo{ID: "run5", UserAgent: log.UserAgent(), Calls: log.Calls(), CallerAccount: r.Account, RegionalCalls: log.RegionalCalls()}
+	blocked := r.blockedForDisplay()
+	if len(blocked) != 16 {
+		t.Errorf("blocked = %d, want 16", len(blocked))
+	}
+	const blockedDenied = 1310
+	if n := r.Run.DeniedInBlocked(blocked); n != blockedDenied {
+		t.Errorf("DeniedInBlocked = %d, want %d", n, blockedDenied)
+	}
+	r.Regions = append(slices.Clone(blockedRegions), home)
+	if region := r.CloudTrailRegion(); region != home {
+		t.Errorf("CloudTrail region = %q, want %s", region, home)
 	}
 
 	var b bytes.Buffer
@@ -554,13 +853,16 @@ func TestRegionRestrictionHidesAllBlockedSkips(t *testing.T) {
 	if !strings.Contains(out, "16 region(s) blocked for this account by a region restriction") {
 		t.Fatalf("blocked banner missing:\n%s", out)
 	}
-	if !strings.Contains(out, fmt.Sprintf("%d in blocked regions", blockedDenied)) {
+	if !strings.Contains(out, "1329 of them denied (1310 in blocked regions)") {
 		t.Fatalf("blocked denial count missing:\n%s", out)
 	}
 	if !strings.Contains(out, "Couldn't check 5 services in eu-north-1") {
 		t.Fatalf("home access-denied block missing or wrong count:\n%s", out)
 	}
-	for _, leak := range []string{"apprunner", "appstream", "kendra", "workspaces", "network error", "ap-northeast-3", "us-west-1"} {
+	if !strings.Contains(out, "Couldn't check 4 account-wide services: "+accessDeniedCompactReason) {
+		t.Fatalf("account-wide access-denied block missing:\n%s", out)
+	}
+	for _, leak := range []string{"apprunner", "appstream", "kendra", "workspaces", "network error", "ap-northeast-3", "us-west-1", "us-east-1", "us-west-2"} {
 		if idx := strings.Index(out, "Couldn't check"); idx >= 0 {
 			chunk := out[idx:]
 			if end := strings.Index(chunk, "Not scanned"); end > 0 {
@@ -575,5 +877,24 @@ func TestRegionRestrictionHidesAllBlockedSkips(t *testing.T) {
 		if !strings.Contains(out, svc) {
 			t.Fatalf("home service %q missing:\n%s", svc, out)
 		}
+	}
+}
+
+func recordScanCall(t *testing.T, log *runlog.Log, ctx context.Context, region, service, op string, result any, callErr error) {
+	t.Helper()
+	var cfg aws.Config
+	log.Attach(&cfg)
+	stack := middleware.NewStack(op, func() any { return nil })
+	for _, option := range cfg.APIOptions {
+		if err := option(stack); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx = awsmiddleware.SetRegion(awsmiddleware.SetServiceID(awsmiddleware.SetOperationName(ctx, op), service), region)
+	_, _, err := stack.Initialize.HandleMiddleware(ctx, nil, middleware.HandlerFunc(func(context.Context, any) (any, middleware.Metadata, error) {
+		return result, middleware.Metadata{}, callErr
+	}))
+	if err != callErr {
+		t.Fatalf("%s %s: got %v, want %v", service, op, err, callErr)
 	}
 }

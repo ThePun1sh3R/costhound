@@ -10,12 +10,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	"github.com/aws/aws-sdk-go-v2/service/pricing"
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
 )
@@ -31,12 +33,43 @@ type Call struct {
 	Count     int    `json:"count"`
 }
 
+// AccountRegion identifies one account's regional scan.
+type AccountRegion struct {
+	Account string
+	Region  string
+}
+
+// RegionActivity summarizes the outcomes used in the human report.
+type RegionActivity struct {
+	Succeeded bool
+	Denied    int
+}
+
+type scanScopeKey struct{}
+
+// WithAccount identifies the account whose resources the scan is reading.
+func WithAccount(ctx context.Context, account string) context.Context {
+	return context.WithValue(ctx, scanScopeKey{}, AccountRegion{Account: account})
+}
+
+// InRegion marks reads of regional resources. An empty region marks a global
+// read, even when the SDK sends it to a regional endpoint.
+func InRegion(ctx context.Context, region string) context.Context {
+	scope, ok := ctx.Value(scanScopeKey{}).(AccountRegion)
+	if !ok {
+		return ctx
+	}
+	scope.Region = region
+	return context.WithValue(ctx, scanScopeKey{}, scope)
+}
+
 // Log is one run's record.
 type Log struct {
 	ID      string
 	mu      sync.Mutex
 	n       map[Call]int    // Count unset in the key
 	allowed map[string]bool // opt-in reads this run's flags allow
+	regions map[AccountRegion]RegionActivity
 }
 
 // New starts a run record with a random ID.
@@ -45,7 +78,7 @@ func New() *Log {
 	if _, err := rand.Read(b); err != nil {
 		b = []byte("norand")
 	}
-	return &Log{ID: hex.EncodeToString(b), n: map[Call]int{}}
+	return &Log{ID: hex.EncodeToString(b), n: map[Call]int{}, regions: map[AccountRegion]RegionActivity{}}
 }
 
 // UserAgent is the part of every request's user agent that names this run.
@@ -67,19 +100,41 @@ func (l *Log) handle(ctx context.Context, in middleware.InitializeInput, next mi
 	c := Call{Service: awsmiddleware.GetServiceID(ctx), Operation: awsmiddleware.GetOperationName(ctx), Region: awsmiddleware.GetRegion(ctx)}
 	if why := l.refused(c.Operation); why != "" {
 		c.Outcome = "refused"
-		l.add(c)
+		l.add(ctx, c)
 		return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("costhound refused to call %s %s: %s", c.Service, c.Operation, why)
 	}
 	out, md, err := next.HandleInitialize(ctx, in)
 	c.Outcome = outcome(err)
-	l.add(c)
+	l.add(ctx, c)
 	return out, md, err
 }
 
-func (l *Log) add(c Call) {
+func (l *Log) add(ctx context.Context, c Call) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.n[c]++
-	l.mu.Unlock()
+	scope, _ := ctx.Value(scanScopeKey{}).(AccountRegion)
+	// Price List reads use a shared endpoint even inside a region scan.
+	if scope.Region == "" || scope.Region == "global" || scope.Region != c.Region || c.Service == pricing.ServiceID {
+		return
+	}
+	activity := l.regions[scope]
+	switch c.Outcome {
+	case "ok":
+		activity.Succeeded = true
+	case "denied":
+		activity.Denied++
+	default:
+		return
+	}
+	l.regions[scope] = activity
+}
+
+// RegionalCalls returns the per-account regional activity for presentation.
+func (l *Log) RegionalCalls() map[AccountRegion]RegionActivity {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return maps.Clone(l.regions)
 }
 
 // Calls lists what the run called, by service, operation, region and outcome.

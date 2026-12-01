@@ -164,9 +164,21 @@ func TestRegionRestrictionIsOneParagraph(t *testing.T) {
 	for _, s := range r.Skipped {
 		real = append(real, s.Region+" "+s.What+" "+s.Error)
 	}
-	want := "eu-north-1 ec2:DescribeImages UnauthorizedOperation,eu-north-1 ec2:DescribeSnapshots RequestLimitExceeded,eu-north-1 logs:DescribeLogGroups AccessDeniedException"
-	if got := strings.Join(real, ","); got != want {
-		t.Errorf("real skips =\n  %s\nwant\n  %s", got, want)
+	want := []string{
+		"ap-south-1 ec2:DescribeImages UnauthorizedOperation",
+		"ap-south-1 ec2:DescribeImages UnauthorizedOperation",
+		"ap-south-1 ec2:DescribeSnapshots UnauthorizedOperation",
+		"ap-south-1 logs:DescribeLogGroups AccessDeniedException",
+		"eu-north-1 ec2:DescribeImages UnauthorizedOperation",
+		"eu-north-1 ec2:DescribeSnapshots RequestLimitExceeded",
+		"eu-north-1 logs:DescribeLogGroups AccessDeniedException",
+		"us-east-1 ec2:DescribeImages UnauthorizedOperation",
+		"us-east-1 ec2:DescribeImages UnauthorizedOperation",
+		"us-east-1 ec2:DescribeSnapshots UnauthorizedOperation",
+		"us-east-1 logs:DescribeLogGroups AccessDeniedException",
+	}
+	if strings.Join(real, "\n") != strings.Join(want, "\n") {
+		t.Errorf("real skips =\n%v\nwant\n%v", real, want)
 	}
 
 	var b bytes.Buffer
