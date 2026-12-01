@@ -6,8 +6,7 @@ import (
 	"testing"
 )
 
-// TestMain runs the tests from the module root: they read the README, the
-// docs and the IAM policy files that live there.
+// TestMain runs the tests from the module root for access to the docs and IAM policies.
 func TestMain(m *testing.M) {
 	if err := os.Chdir(filepath.Join("..", "..")); err != nil {
 		panic(err)

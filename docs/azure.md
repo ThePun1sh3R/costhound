@@ -1,6 +1,6 @@
 # Azure setup (preview)
 
-First-time setup for scanning Azure with costhound. Pro and Team only; the report is labelled Azure (preview).
+Pro and Team can run 107 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -11,7 +11,7 @@ First-time setup for scanning Azure with costhound. Pro and Team only; the repor
 
 ## 2. Least-privilege access
 
-Grant the built-in **Reader** role on each subscription you will scan. costhound only sends GET requests to Azure Resource Manager from a fixed allowlist, and never reads data inside resources.
+Grant the built-in **Reader** role on each subscription you will scan. Owner and Contributor include Reader access. costhound sends allowlisted GET requests to Azure Resource Manager and reads resource metadata and metrics.
 
 The one read outside ARM is a fixed query of each workspace's Usage table (how many GB each table took per day, no log content) on `api.loganalytics.azure.com`; Reader includes it (`Microsoft.OperationalInsights/workspaces/query/read`). A workspace whose data access mode needs a data role, or a query that fails, is reported as not read.
 
@@ -35,14 +35,20 @@ Reservations and savings plans are tenant-wide commitments. Subscription Reader 
 
 ## 3. Check your setup
 
-Works on every plan, including free and no license. No findings; access only.
+After `az login`, find your tenant and subscription IDs.
+
+```
+az account show --query "{tenant:tenantId, subscription:id}" -o table
+```
+
+`-check` verifies read-only access on every plan, even without a license.
 
 ```
 costhound azure -check -auth cli -tenant <tenant-guid> -subscriptions <sub-guid>[,…]
 costhound azure -check -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -json
 ```
 
-Exit 0 when access is ready, 1 when any line is FIX.
+Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. A NOTE may say your key does not cover the subscription.
 
 | Status | Meaning | Example |
 |---|---|---|
@@ -61,9 +67,46 @@ costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -html 
 costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -out fixes
 ```
 
-Useful flags: `-snapshot-age` (default 90), `-no-history`, `-history-dir` (default `<config dir>/costhound/runs`), `-timeout` (default 10m), `-license`.
+Separate multiple subscription IDs with commas. To pass every subscription you can see, use `-subscriptions $(az account list --query "[].id" -o tsv | paste -sd, -)`.
 
-Each complete run is compared with the last scan of the same subscription set, and confirmed fixes go into the verified-savings ledger. `-no-history` skips both.
+<details>
+<summary><b>Show every Azure flag</b></summary>
+
+| Flag | Default | What it does |
+|---|---|---|
+| `-auth` | required | credential mode (`cli` or `service-principal`) |
+| `-tenant` | required | Microsoft Entra tenant ID |
+| `-subscriptions` | required | comma-separated Azure subscription IDs |
+| `-client-id` | | service-principal application ID (pass its secret via `$AZURE_CLIENT_SECRET`) |
+| `-json` | off | print the scan or setup check as JSON |
+| `-check` | off | verify access only (no findings); works on every plan, including free and no license |
+| `-html` | | Pro: write the interactive HTML report to this file |
+| `-slack-webhook` | | Team: post a summary to this webhook (also `$COSTHOUND_SLACK_WEBHOOK`) |
+| `-fail-over` | | Team: exit with code 3 when waste is at least this many $/month |
+| `-fail-on-new` | off | Team: exit with code 3 when there is new priced waste since the last run |
+| `-fail-on-unowned` | | Team: exit with code 3 when waste on resources with no owner tag is at least this many $/month |
+| `-fail-scope` | all | Team, with `-tf-state`: the CI gates count only the waste in those state files (`terraform`) or in none of them (`outside`) |
+| `-tf-state` | | Team: a Terraform/OpenTofu state file, or a folder of them, to mark what is managed in code (repeat for more) |
+| `-ignore-file` | `./.costhound.yaml` | acknowledged findings (same file format as AWS; Azure finding IDs work in it); `none` turns it off |
+| `-min-usd` | 0.50 | hide priced findings under this many dollars a month (the report says how many it hid, by check) |
+| `-no-fix` | off | hide the fix commands |
+| `-redact` | off | Pro: print a shareable copy (tenant, subscription, resource group, ARM IDs, names, addresses and owners become keyed tokens; fix commands are left out) |
+| `-redact-full` | | Pro: with `-redact`, also save the full JSON report to a new file; the redacted copy holds its SHA-256 |
+| `-redact-key` | your config folder | Pro: the key `-redact` uses, made on first use |
+| `-redact-map` | | Pro: with `-redact`, also write token → original to this file |
+| `-sign` | | Pro: also write the JSON report to this file, and its signature to `<file>.sig` |
+| `-sign-key` | your config folder | Pro: the signing key for `-sign` (make it with `costhound keygen`) |
+| `-snapshot-age` | 90 | report managed-disk snapshots older than this many days (must be at least 1) |
+| `-out` | | write a fix bundle to this new or empty folder |
+| `-concurrency` | 4 | subscriptions scanned at the same time |
+| `-no-history` | off | don't save this run or compare it with the last one |
+| `-history-dir` | | where runs are saved (default: `<config dir>/costhound/runs`) |
+| `-timeout` | 10m | give up after this long |
+| `-license` | `$COSTHOUND_LICENSE`, then `<config dir>/costhound/license` | license key or key file |
+
+</details>
+
+Each complete run is compared with the last scan of the same subscription set. The verified-savings ledger records each confirmed fix once and shows what it has saved so far. `-no-history` skips both.
 
 ```
 costhound savings
@@ -80,9 +123,11 @@ costhound azure … -slack-webhook https://hooks.slack.com/...
 costhound azure … -fail-over 500
 costhound azure … -fail-on-new
 costhound azure … -fail-on-unowned 200
+costhound azure … -tf-state infra/
+costhound azure … -tf-state prod.tfstate -fail-scope terraform
 ```
 
-`$COSTHOUND_SLACK_WEBHOOK` works instead of `-slack-webhook`. A failed Slack post warns and does not change the exit code. The CI gates exit 3. `-fail-on-new` with `-no-history` or no previous run fails nothing and prints why.
+`$COSTHOUND_SLACK_WEBHOOK` works instead of `-slack-webhook`. A failed Slack post warns and does not change the exit code. The CI gates exit 3. `-fail-on-new` with `-no-history` or no previous run fails nothing and prints why. Ignored findings leave the totals, the CI gates and Slack, as on AWS. See [CI setup](ci.md).
 
 ```
 costhound serve
@@ -92,23 +137,25 @@ Local dashboard on `http://127.0.0.1:8090` over saved runs (AWS, Azure and GCP).
 
 ## 6. Fix bundles
 
-`-out` writes `apply.sh` and `rollback.sh`. costhound runs none of them unless you pick them in `costhound apply -from <folder>`, which lists them in plain words and asks twice. Every apply re-checks the resource live (still exists and still stopped, unattached, unused or empty, with the reported size or SKU and the same tags), asks first, and changes nothing if anything differs.
+`-out` writes `apply.sh` and `rollback.sh` for ten kinds of finding. You can pick which scripts to run in `costhound apply -from <folder>`, which lists them in plain words and asks twice. Each apply script prompts first and re-checks that the resource exists and still has the expected state, size or SKU, and tags. The script stops if anything differs.
 
 | Finding | apply.sh | rollback.sh | Undo |
 |---|---|---|---|
 | Stopped-but-allocated VM | deallocate | start the VM | reversible |
-| Unattached managed disk | incremental snapshot, then delete | recreate disk from snapshot (same name, SKU, size, zone, tags) | restorable |
+| Unattached managed disk | check `uniqueId`, take an incremental snapshot, then delete once the snapshot succeeds and `lastOwnershipUpdateTime` and `Unattached` are unchanged | recreate disk from snapshot (same name, SKU, size, zone, tags) | restorable |
 | Unused Standard public IP | delete | new Standard static IP, same name/zones/tags, **different address** | one-way |
-| Empty App Service plan (Linux or Windows) | delete | recreate empty plan (same SKU, workers, OS, tags; Windows without `--is-linux`) | restorable |
-| Empty Functions Premium plan (EP1–EP3) | delete | recreate empty plan (same SKU, instance count, tags) | restorable |
-| Idle PostgreSQL/MySQL flexible server (not a replica, HA off) | stop | start the server | reversible |
+| Empty App Service plan (Linux or Windows) | delete | recreate empty plan (same SKU, workers, OS, tags), passing `--is-linux true` or `--is-linux false` and verifying `properties.reserved` | restorable |
+| Empty Functions Premium plan (EP1–EP3) | delete | recreate empty plan (same SKU, minimum instances, OS, tags) | restorable |
+| Idle PostgreSQL/MySQL flexible server (not a replica, HA off) | stop (compute savings end when Azure restarts it after seven days; storage stays billed) | start the server | reversible |
 | Idle Synapse dedicated SQL pool (workspace or standalone DataWarehouse) | pause | resume (storage stays billed while paused) | reversible |
-| Idle Container Instances group | stop | start (local disk is lost; public IP may change) | reversible |
+| Idle Container Instances group | stop and deallocate (data outside mounted storage is lost) | start (public IP may change) | reversible |
 | Idle Consumption Container App with minimum replicas | set minimum replicas to zero | restore the scanned minimum | reversible |
-| Unused Azure Hybrid Benefit (Windows VM, Uniform scale set, SQL VM, SQL database, elastic pool or managed instance) | re-check the billing flag and apply the benefit | restore the PAYG billing flag | reversible |
+| Unused Azure Hybrid Benefit (Windows VM, Uniform scale set, SQL VM, provisioned vCore single database or elastic pool, or SQL Managed Instance) | re-check the billing flag and apply the benefit (eligible licenses required); for databases, pools and managed instances set `BasePrice` | restore the PAYG flag (`LicenseIncluded` for databases, pools and managed instances) | reversible |
 | Idle Azure OpenAI provisioned deployment (review only, not one of the ten) | print recreation settings and a commented delete command | — | review only |
 
-Disks with a customer-managed key, Azure Disk Encryption, Trusted Launch or confidential VM security type, or private-link-only access need a decision (exit 4). Ultra Disk and Premium SSD v2 stay review steps. Everything else is review-only; the bundle README says why (for example a disk kept by a deallocated VM, an empty load balancer, or an idle NAT gateway).
+Disks with a customer-managed key, Azure Disk Encryption, Trusted Launch or confidential VM security type, or private-link-only access need a decision (exit 4). Ultra Disk, Premium SSD v2 and shared disks (`maxShares > 1`) stay review steps.
+
+The bundle README explains each review step. Detaching a disk from a deallocated VM changes the VM. An empty load balancer's frontends, probes and rules cannot all be restored. Removing an idle NAT gateway changes its subnets, and rebuilding it requires its public IPs to still be available.
 
 Oversized provisioned Gen5 vCore SQL database findings are also review-only: online scale-down can drop connections at the switch, and Business Critical read scale-out load is not in the primary metrics.
 
@@ -124,6 +171,8 @@ DTU SQL database resizing is review-only. Connections can briefly drop at the en
 ## 7. Prices
 
 USD list prices from the public Azure Retail Prices API (`prices.azure.com`). A missing or ambiguous meter leaves a finding unpriced.
+
+Azure PAYG VM pricing looks up Linux and Windows rates by region and VM size. Resize suggestions use the regional Azure SKU catalog. Burstable, GPU, HPC, confidential, SAP/M-series and constrained-vCPU sizes need a person's judgment and are excluded from suggestions.
 
 | Check | What it finds |
 |---|---|
@@ -247,4 +296,123 @@ GET-only to an allowlisted set of ARM routes. Metadata and metrics only; never d
 | `Retail Prices API: unreachable` | Allow HTTPS to `prices.azure.com` |
 | Provider NOTE, not FIX | Provider not registered; nothing to scan there |
 
-See also the [Azure (preview)](../README.md#azure-preview) section in the README for the full check list.
+## What it scans
+
+<details>
+<summary><b>Show the 107 Azure checks</b></summary>
+
+| Check | What it finds |
+|---|---|
+| Unattached managed disks | Disks in diskState Unattached, billed for capacity until deleted |
+| Stopped-but-allocated VMs | VMs in PowerState/stopped that still incur compute; deallocate stops that charge (disks stay billed) |
+| Disks kept on deallocated VMs | Managed disks still attached to a PowerState/deallocated VM |
+| Premium SSD disks that fit Standard SSD | Premium_LRS/ZRS disks on running VMs whose composite IOPS and throughput peaks fit the same-size Standard SSD tier (50% headroom); prices capacity gap minus Standard SSD transactions |
+| Busy Premium SSD data disks cheaper as Premium SSD v2 | Premium_LRS data disks on zonal running VMs (P15+) whose peaks fit Premium SSD v2 at provisioned IOPS and MB/s with 50% headroom; prices Premium tier capacity minus v2 capacity and billable performance |
+| Premium SSD v2 or Ultra disks over-provisioned | PremiumV2_LRS or UltraSSD_LRS disks on running VMs whose provisioned IOPS and MB/s exceed composite disk peaks (50% headroom); prices billable provisioned performance |
+| Idle running VMs | Running VMs with covered low CPU, network and disk ops over the metric window; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set |
+| Idle Uniform virtual machine scale sets | Uniform scale sets with capacity and covered low CPU, network and disk ops on the set resource |
+| Non-production scale set or AKS node pool without Spot | Uniform scale sets or AKS user node pools tagged non-production that still run regular-priority VMs; priced at today's Spot list-price delta; does not read tenant reservations or savings plans |
+| Non-production VMs idle at the same hours every week | Running non-production VMs idle on the same weekly schedule for at least two weeks (hourly CPU and network from Azure Monitor); priced at pay-as-you-go for the deallocated hours unless an active tenant savings plan or a same-region VM reservation for that series covers them; auto-shutdown fix comments only |
+| Non-production scale sets idle at the same hours every week | Uniform non-production scale sets (not AKS or other service-owned) idle on the same weekly schedule for at least two weeks (hourly busiest-instance CPU and network from Azure Monitor); priced at pay-as-you-go for the instance-hours at capacity 0 unless an active tenant savings plan or a matching reservation may cover them; skipped when an autoscale schedule already targets the set |
+| Azure ML clusters with idle minimum nodes | Azure Machine Learning compute clusters whose minimum keeps dedicated nodes running that no job used in 14 days; prices the unused nodes at the VM list rate |
+| Azure VM backups still billed after the VM was deleted | Recovery Services vault VM backup items whose source VM is gone, last recovery point at least 7 days old; prices protected-instance and vault storage when the vault holds only those orphans |
+| Reservations and savings plans paid for but not used | Tenant-wide reservations and savings plans with low 30-day utilization; priced VM reservations and USD hourly savings plans |
+| Compute savings plans Azure Cost Management recommends buying | Subscription-scoped Compute savings plan purchase advice from Cost Management benefit recommendations (30-day lookback); not waste, not in the total or ledger |
+| Reservations Azure Cost Management recommends buying | VM, SQL, Cosmos DB and App Service reservation purchase advice from Consumption reservation recommendations (30-day lookback, Single scope); not waste, not in the total or ledger |
+| Managed HSM pools nobody uses | Pools awaiting activation for at least 7 days or with zero service API hits across 14 full UTC days. |
+| Deleted Managed HSM pools still billed until purge | Soft-deleted pools that can be purged early. Estimates the charges through the scheduled purge date, capped at 730 hours. |
+| Azure scale set one size too big | Every instance in a Uniform scale set has enough CPU, memory, disk and network headroom to move one size down in the same family. Skips idle sets and sets with autoscale. |
+| AMD sibling for Intel D/E scale sets | Uniform scale sets on Intel D- and E-series sizes whose AMD sibling costs less per instance with the same gates on every instance; skips sets flagged idle, oversized or Spot-candidate in the same scan |
+| Oversized running VMs | Running VMs whose peaks fit the next smaller available size in the same Azure SKU family; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set |
+| AMD sibling for Intel D/E VMs | Running Intel D- and E-series VMs whose AMD sibling with the same vCPUs and memory costs at least $10 and 3% less at pay-as-you-go; prices before Monitor; skips VMs flagged idle, oversized, stopped-allocated, previous-generation or off-hours in the same scan |
+| Previous-generation running VMs | Standalone running VMs on v1–v3 sizes Microsoft has announced for retirement when a cheaper D/E v5 size in the same region has at least the same vCPUs and memory; skips Ultra or ephemeral OS disks and VMs flagged idle, oversized or stopped-allocated in the same scan |
+| Unused Standard static public IPv4 | Standard static public IPv4 addresses with no IP configuration or NAT gateway |
+| Idle NAT gateways | Standard NAT gateways with no subnets, or with covered zero ByteCount |
+| Empty Standard load balancers | Standard regional internal or public LBs with billable rules and empty backends |
+| Idle Application Gateway v2 | Standard_v2 / WAF_v2 gateways with covered zero requests and bytes |
+| VPN gateways with no connections | VPN gateways with zero connections and no point-to-site pool |
+| Idle Basic Bastion | Basic Bastion hosts with covered zero sessions |
+| Empty paid Linux App Service plans | Paid dedicated Linux plans with a complete empty site list |
+| Empty Azure Functions Premium plans | Elastic Premium (EP1–EP3) plans with no apps; always-on instance billing continues |
+| Idle paid Linux App Service plans | Paid dedicated Linux plans whose sites show covered idle traffic and low plan CPU |
+| Idle DTU SQL databases | Basic, Standard and Premium single databases with covered low DTU usage, no sessions and zero successful connections |
+| Oversized DTU SQL databases | Standard and Premium single databases whose usage peaks and configured size fit the next smaller size in the same tier |
+| Empty Standard DTU SQL elastic pools | Active Standard DTU pools with a complete empty database list |
+| Idle Standard DTU SQL elastic pools | Active Standard DTU pools with databases listed but covered low pool DTU, no pool sessions and zero successful connections on every database |
+| Oversized Gen5 vCore SQL elastic pools | General Purpose or Business Critical Gen5 elastic pools whose pool-level metric peaks fit one vCore size down in the same tier |
+| Unused Azure Hybrid Benefit (`azure-hybrid-benefit-unused`) | Windows VMs and Uniform scale sets paying Windows Server rates, plus SQL VMs, provisioned vCore single databases, vCore elastic pools and SQL Managed Instances paying the SQL license meter. Savings require eligible licenses. |
+| Idle Standard/Premium Azure Firewalls | Standard or Premium Firewalls with covered zero DataProcessed |
+| Premium Azure Firewalls on Standard fit | Premium firewalls with a policy chain showing no TLS inspection, IDPS or URL filtering and busiest-hour DataProcessed under Standard headroom; prices Premium minus Standard deployment hours |
+| Idle PostgreSQL/MySQL flexible servers | Running flexible servers with covered low CPU and zero active connections |
+| Non-production PostgreSQL and MySQL flexible servers idle at the same hours every week | Running non-production flexible servers idle on the same weekly schedule for at least two weeks (hourly CPU and connections from Azure Monitor); priced at compute for the stopped hours; stop/start fix comments only |
+| Oversized PostgreSQL/MySQL flexible servers | General Purpose and Memory Optimized servers whose covered CPU, memory, I/O and connection peaks fit the next smaller SKU in the same series |
+| High availability on non-production PostgreSQL/MySQL flexible servers | Running General Purpose or Memory Optimized flexible servers with zone-redundant or same-zone HA and common dev/staging tags; prices the standby compute (and notes standby storage) |
+| Idle Azure Cache for Redis | Caches with covered zero clients and commands processed |
+| Oversized Azure Cache for Redis | Standard C2–C6 and Premium P2–P5 caches whose per-shard memory, server load and connection peaks fit one size down in the same tier |
+| Empty AKS Standard clusters | AKS Standard clusters with every node pool at zero nodes and no autoscaling growth |
+| Idle AKS clusters | Running VMSS-backed AKS clusters with no ready pods outside system namespaces over the covered idle window |
+| AKS nodes the autoscaler marks unneeded held by pool minimums | Autoscaled pools at their minimum while cluster autoscaler unneeded-node counts stay positive over the metric window |
+| AKS node pools on retiring VM sizes | Running VMSS node pools on sizes Microsoft announced for retirement when a cheaper same-shape v5 size fits; pool move is review-only |
+| AKS node pools with billable managed OS disks | Running VMSS pools on Managed OS disks when the node size fits the same ephemeral OS size on cache or temp disk |
+| Manually scaled AKS node pools with low CPU and memory use | Running VMSS pools with the autoscaler off whose 14-day node metrics show fewer nodes could carry peak use; savings are removable nodes at retail VM rates; review-only (requests not visible) |
+| Non-production AKS clusters on the paid Standard tier | Standard Base-tier clusters with non-production cluster tags and 1–9 running nodes; prices the Standard versus Free tier management gap |
+| Idle Event Hubs Premium namespaces | Premium Event Hubs namespaces with covered zero incoming and outgoing messages |
+| Oversized Event Hubs Premium namespaces | Premium namespaces with two or more processing units whose covered CPU and memory peaks fit one step down |
+| Idle Service Bus Premium namespaces | Premium Service Bus namespaces with covered zero incoming and outgoing messages |
+| Oversized Service Bus Premium namespaces | Premium namespaces with two or more messaging units (non-partitioned) whose covered CPU and memory peaks fit one step down |
+| Premium Container Registry on Standard fit | Premium registries with no Premium-only ARM settings whose hourly Transactions and StorageUsed fit Standard; prices tier gap minus extra Standard storage |
+| Unused Standard public IP prefixes | Standard public IP prefixes with no allocated addresses |
+| Old managed-disk snapshots | Snapshots older than `-snapshot-age` days; unpriced (Azure bills used size, which ARM does not expose) |
+| Premium managed-disk snapshots | Non-incremental Premium_LRS / Premium_ZRS snapshots younger than `-snapshot-age` days; unpriced (rate gap in evidence; Azure bills used size) |
+| Idle provisioned Gen5 vCore SQL databases | Single General Purpose / Business Critical Gen5 databases with covered low CPU, no sessions and zero successful connections |
+| Oversized provisioned Gen5 vCore SQL databases | Single General Purpose / Business Critical Gen5 databases whose covered metric peaks fit one vCore size down in the same tier |
+| Business Critical SQL databases for General Purpose | Single Business Critical Gen5 databases whose 30-day IO, log and in-memory peaks fit General Purpose at the same vCores; skips databases flagged idle or oversized |
+| Provisioned General Purpose SQL databases for serverless | Single Gen5 General Purpose databases idle enough over 4 weeks of hourly metrics that serverless auto-pause would cost less; skips auto-pause blockers and databases flagged idle |
+| Single General Purpose SQL databases for elastic pool | Two or more Gen5 General Purpose singles on one server (same licence type and zone redundancy) whose summed hourly peaks fit a smaller vCore elastic pool; skips databases flagged idle, oversized or serverless |
+| Idle SQL Managed Instances | Ready instances with 14 covered days of low peak CPU and at most 1 GiB of writes |
+| Oversized Gen5 SQL Managed Instances | Instances whose 30-day CPU peak and reserved storage fit the next smaller vCore size |
+| Empty paid Windows App Service plans | Paid dedicated Windows plans with a complete empty site list |
+| Idle paid Windows App Service plans | Paid dedicated Windows plans whose sites show covered idle traffic and low plan CPU |
+| Oversized paid App Service plans | Paid dedicated Linux or Windows plans with three or more workers whose covered CPU and memory peaks fit fewer workers |
+| Empty App Service Environments v3 | Succeeded ASEv3 with no App Service plans (the full plan list read), billed as one Windows I1v2 instance. Zone-redundant ASEs and ASEs on dedicated hosts are skipped |
+| App Service plans on Premium v2 | Paid dedicated Linux or Windows Premium v2 plans (P1v2–P3v2) priced against the same-shape Premium v3 worker rate in the region |
+| Idle ExpressRoute circuits | Provisioned service-provider circuits with covered zero BitsIn/BitsOut; prices the monthly circuit fee from the peering location's Retail Prices zone |
+| Unprovisioned ExpressRoute circuits still billing | Service-provider circuits the provider has not provisioned; bills from service-key issue until delete; priced on the circuit monthly fee |
+| Large Hot storage without lifecycle | Storage accounts with ≥1 TiB Hot blob data and no lifecycle policy; cost-only (shows Hot spend, does not guess Cool/Cold savings) |
+| Hot blob data with no reads for 30 days | StorageV2 accounts with a Hot default tier, no lifecycle policy and no data-reading blob API calls for 30 days (metadata calls and writes don't count): priced as the Hot bill minus the Cool bill for the data that would move, with smart tier on zone-redundant accounts or a last-access lifecycle rule otherwise; from $5 a month |
+| Geo-redundant storage on a non-production account | StorageV2 accounts tagged as non-production. Estimates block blob savings from dropping the copy in the paired region while keeping the current local or zone redundancy. |
+| Premium v1 file shares over-provisioned | Premium_LRS/ZRS FileStorage shares whose provisioned quota exceeds data and baseline IOPS/throughput need (30-day PT1H metrics); priced on provisioned GiB; ledger books when quota is at or under the target |
+| Idle Front Door Standard/Premium | Standard_AzureFrontDoor / Premium_AzureFrontDoor profiles with covered zero RequestCount; prices the monthly base fee only |
+| Idle API Management | GA-tier services (Developer/Basic/Standard/Premium and GA v2) with covered zero Requests; prices capacity units |
+| Idle Azure AI Search | Paid dedicated services with covered zero SearchQueriesPerSecond and DocumentsProcessedCount; prices SU hours for basic/S1/S2/S3 |
+| Idle Synapse dedicated SQL pools | Online Synapse (and standalone DataWarehouse) pools with covered zero activity; prices DWU-hours; pause stops compute (storage keeps billing) |
+| Idle Container Instances | Running container groups with covered near-zero CPU and zero network; prices Linux Standard/Spot vCPU+memory hours |
+| Idle Azure-SSIS integration runtimes | Started Azure-SSIS runtimes in Data Factory with 14 days of zero package runs, zero starts and CPU at or under 5%; prices every node at the SSIS list rate (SSISDB on Azure SQL bills separately) |
+| Idle Azure OpenAI provisioned throughput deployments | Global, Data Zone and Regional provisioned OpenAI deployments with zero requests on all 14 days. Prices PTU hours and flags the effect of prepaid reservations. |
+| Azure OpenAI provisioned throughput deployments whose 30-day peak utilization fits on fewer PTUs | Provisioned deployments whose daily peak AzureOpenAIProvisionedManagedUtilizationV2 fits a smaller supported PTU count with peak under 80%; prices removable PTU-hours. |
+| Idle Consumption Container Apps with minimum replicas | Apps with ingress and HTTP-only scaling that kept replicas warm with zero requests on all 30 days. Prices idle CPU and memory before the free grant. |
+| Unused DDoS Network Protection plans | DDoS Network Protection plans with no associated VNets (or public IPs) visible; prices the Network Protection Plan meter |
+| Unused private endpoints | Private endpoints with no Approved private link connection |
+| Unused private DNS zones | Private DNS zones with no virtual network links and only the SOA record; priced at the marginal Zone 1 tier (0.50 first 25 zones, then 0.10) |
+| Empty public DNS zones | Public zones with only their SOA and NS records ($0.50 a month each for the first 25 zones). Medium confidence: a zone may be waiting for delegation |
+| Empty Standard virtual WAN hubs | Standard Virtual WAN hubs with no VNet connection, gateway, firewall, NVA or BGP peer; Route Server and Basic hubs skipped; prices the Standard Hub Unit hourly meter |
+| Empty dedicated hosts | Available dedicated hosts with no virtualMachines listed; prices the host SKU Dedicated Host meter (VMSS placement UNCONFIRMED → medium confidence) |
+| Unused capacity reservations | On-demand capacity reservations with unused units (sku.capacity minus allocated); skips Block, future-dated and shared groups; prices unused units at Linux PAYG |
+| NetApp capacity pools with unallocated space | Auto-QoS pools whose size is well above volume quotas; prices the shrink down to max(min pool, volume sum rounded to 4 TiB); Flexible/StandardZRS unpriced |
+| ExpressRoute gateways with no connections | ExpressRoute virtual network gateways with an empty connections list; prices by gateway SKU; deleting does not touch the circuit |
+| Idle Stream Analytics jobs | Running Cloud jobs with covered zero InputEvents (and heartbeat); prices SU × Standard / Standard V2 tier-0; stop loses window state |
+| Idle Azure Data Explorer clusters | Running clusters with covered zero queries and ingestion; unpriced (markup per-vCore UNCONFIRMED) |
+| Cosmos DB overprovisioned throughput | Manual RU/s far above peak NormalizedRUConsumption; prices the shrink to max(minimumThroughput, peak×1.3); skips serverless/autoscale/free |
+| Cosmos DB throughput billing mode | Manual or autoscale SQL throughput when 30 days of hourly metrics show the other mode saves ≥15% at list price; skips resources overprovisioned already flags |
+| Non-production Cosmos DB extra regions | Tagged dev/test/staging and replicated to multiple regions; prices removing extra regions' provisioned throughput (lower bound) |
+| Idle Analysis Services servers | Running (Succeeded) servers with covered idle metrics; prices by SKU; pausing stops compute (model persistence UNCONFIRMED) |
+| Azure Advisor Cost recommendations nothing else covers | Advisor's own cost recommendations for resources no other check reports, priced from Advisor's own estimate |
+| Log Analytics workspaces on the wrong pricing tier | Pay-as-you-go or commitment-tier workspaces whose last 31 days of Analytics ingestion fit a cheaper tier or pay-as-you-go |
+| Log Analytics tables paying for interactive retention | Analytics tables keeping data past the free retention window when long-term retention is cheaper |
+| Big Log Analytics tables that could use Basic | Analytics tables on the fixed Basic list (ContainerLogV2, AppTraces, StorageBlobLogs, StorageFileLogs, AKSAudit, AKSControlPlane) on pay-as-you-go |
+
+</details>
+
+Azure Advisor Cost recommendations are read too. When one matches a costhound finding on the same resource and charge, costhound's finding wins and shows Advisor's advice; otherwise they appear as `azure-advisor` findings priced from Advisor savings fields when monthly vs annual is unambiguous (never booked as fixes); subscription-scoped reservation and savings-plan advice stays purchase advice outside the waste total. `azure-savings-plan-to-buy` reads the same savings-plan estimates from Cost Management benefit recommendations and supersedes Advisor's duplicate savings-plan purchase advice when that read succeeds. `azure-reservation-to-buy` adds subscription-scoped VM, SQL, Cosmos DB and App Service reservation estimates from Consumption reservation recommendations; Advisor reservation advice is kept.
+
+App Service plan regions are stored as ARM names (for example `westeurope`, not `west europe`), so each App Service finding gets a new ID once after upgrading past that change.

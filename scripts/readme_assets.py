@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate the README images in docs/assets (run: python3 scripts/readme_assets.py).
+"""Generate the README and usage guide images (run: python3 scripts/readme_assets.py).
 
 Plain SVG with CSS animations (GitHub shows them through <img>; no scripts).
 Every animation stops for viewers who ask for reduced motion. Colors follow the
 site (accent orange, green for verified savings); dark and light variants are
-picked with <picture> in the README.
+picked with <picture> in the README and usage guide.
 """
 import os
 from html import escape

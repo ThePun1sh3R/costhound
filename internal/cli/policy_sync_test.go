@@ -430,13 +430,17 @@ func TestStrictPolicyLeavesOutSecretCapableReads(t *testing.T) {
 			t.Errorf("statement %d: conditions differ", i)
 		}
 	}
-	readme, _ := os.ReadFile("README.md")
+	b, err := os.ReadFile("docs/permissions.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	permissions := string(b)
 	for _, a := range append(secretCapableReads, "apigateway:GetStages") {
 		if !seen[a] && a != "apigateway:GetStages" {
 			t.Errorf("%s isn't in the base or supplemental policy: take it off secretCapableReads", a)
 		}
-		if op := a[strings.Index(a, ":")+1:]; !strings.Contains(string(readme), op) {
-			t.Errorf("README must name %s among the calls that can answer with secrets", op)
+		if op := a[strings.Index(a, ":")+1:]; !strings.Contains(permissions, op) {
+			t.Errorf("docs/permissions.md must name %s among the calls that can answer with secrets", op)
 		}
 	}
 }

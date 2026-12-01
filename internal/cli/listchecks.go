@@ -39,7 +39,7 @@ func checksListTo(args []string, stdout, stderr io.Writer) int {
 	cloud := fs.String("cloud", "", "only this cloud: aws, azure or gcp")
 	plan := fs.String("plan", "", "only checks whose cheapest plan is free, pro or team")
 	asJSON := fs.Bool("json", false, "print JSON instead of text")
-	asMD := fs.Bool("markdown", false, "print a markdown table (for the README or site)")
+	asMD := fs.Bool("markdown", false, "print a markdown table (for the docs or site)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
