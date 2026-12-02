@@ -168,9 +168,12 @@ for run in (before, partial, fixed, deleted):
     assert all(c.get("outcome") != "refused" for c in calls), calls
     assert not any(s.get("what") == "pricing:GetProducts" for s in run.get("skipped") or []), run.get("skipped")
     observed = (run.get("off_hours_ecs") or {}).get("|" + region, {})
-    expected = {busy_arn: False, prod_arn: False}
+    # The report omits false stop and non_prod fields.
+    expected = {busy_arn: {"non_prod": True}, prod_arn: {}}
     if run is not deleted:
-        expected[idle_arn] = run is fixed
+        expected[idle_arn] = {"non_prod": True}
+        if run is fixed:
+            expected[idle_arn]["stop"] = True
     assert {arn: observed[arn] for arn in arns if arn in observed} == expected, observed
 
 found = fixture_findings(before.get("findings"))
