@@ -343,14 +343,9 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 
 // LoadBuckets lists the account's buckets once and reads each one's lifecycle
 // rules with a client for its region (forRegion). Buckets are returned with
-// their region so each lands in that region's report. When regions is non-empty,
-// only buckets in those regions are returned and read (list is still account-wide).
-func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API, regions ...string) ([]Bucket, []Skip) {
-	allow := map[string]bool{}
-	for _, r := range regions {
-		allow[r] = true
-	}
-	filter := len(regions) > 0
+// their region so each lands in that region's report. allow nil means every
+// region; a non-nil map (even empty) limits reads to those regions only.
+func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API, allow map[string]bool) ([]Bucket, []Skip) {
 	var out []Bucket
 	var skips []Skip
 	p := s3.NewListBucketsPaginator(list, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1000)})
@@ -381,7 +376,7 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API, 
 				}
 			}
 		}
-		if filter && !allow[b.Region] {
+		if allow != nil && !allow[b.Region] {
 			continue
 		}
 		regional := runlog.InRegion(ctx, b.Region)

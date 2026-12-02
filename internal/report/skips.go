@@ -181,15 +181,16 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 			break
 		}
 	}
-	// A fully EC2-blocked region is not scanned for other APIs (upfront skip).
-	// Treat it as neither success nor failure for those calls so an omitted
-	// denial there cannot make a working region's denial look region-restricted.
+	// When EC2 worked somewhere, fully EC2-blocked regions were skipped up front
+	// and other APIs were not attempted there: do not treat that omission as
+	// success. When EC2 worked nowhere, every region was still scanned, so the
+	// usual per-call comparison applies.
 	worksSomewhere := func(call string) bool {
 		for _, r := range regions {
 			if isGlobalRegion(r) {
 				continue
 			}
-			if allBaselineDenied[r] && !isBaselineEC2Call(call) {
+			if ec2Worked && allBaselineDenied[r] && !isBaselineEC2Call(call) {
 				continue
 			}
 			if !failedIn[call][r] {

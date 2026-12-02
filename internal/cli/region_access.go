@@ -15,9 +15,8 @@ import (
 	"github.com/ThePun1sh3R/costhound/internal/runlog"
 )
 
-// regionProbeTimeout caps one region's baseline EC2 probe so a hung or
-// retrying blocked region cannot spend the whole scan deadline before open
-// regions are inventoried. Tests may shorten it.
+// regionProbeTimeout caps one region's baseline EC2 probe when the parent
+// context has no deadline. Tests may shorten it.
 var regionProbeTimeout = 45 * time.Second
 
 // newRegionProbeEC2 builds the EC2 client used for the upfront probe. Tests
@@ -42,10 +41,43 @@ func uniqueRegions(regions []string) []string {
 	return out
 }
 
-// regionsForPaidReads are the regions Cost Explorer reservation lists still
-// cover after the inventory fan-out skips EC2-blocked ones: an RI can live in
-// a blocked region while its service API still answers there.
-func regionsForPaidReads(all, _ []string) []string { return all }
+// regionsForPaidReads are the regions Cost Explorer reservation lists may
+// touch after the inventory fan-out: blocked regions get no further calls.
+func regionsForPaidReads(_, open []string) []string { return open }
+
+// inventoryRegions are the regions the per-region inventory fan-out may enter.
+// Blocked regions stay out so a mistaken "scan everything" wiring fails tests.
+func inventoryRegions(open, _ []string) []string { return open }
+
+// probeDeadline returns the per-region probe timeout. With a parent deadline it
+// uses at most half the remaining time, split across worker waves, so a stalled
+// probe cannot spend the budget the inventory pass needs.
+func probeDeadline(ctx context.Context, regions, workers int) time.Duration {
+	per := regionProbeTimeout
+	if workers < 1 {
+		workers = 1
+	}
+	if regions < 1 {
+		return per
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return per
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return time.Millisecond
+	}
+	waves := (regions + workers - 1) / workers
+	share := remaining / 2 / time.Duration(waves)
+	if share < time.Millisecond {
+		share = time.Millisecond
+	}
+	if share < per {
+		return share
+	}
+	return per
+}
 
 // probeAccountRegions runs the baseline EC2 reads in every region before the
 // per-region fan-out. Regions that are fully blocked by a region restriction
@@ -64,6 +96,7 @@ func probeAccountRegions(ctx context.Context, cfg aws.Config, regions []string, 
 		workers = len(regions)
 	}
 	fmt.Fprintf(os.Stderr, "costhound: checking region access (%d region(s))...\n", len(regions))
+	perProbe := probeDeadline(ctx, len(regions), workers)
 
 	var mu sync.Mutex
 	jobs := make(chan string)
@@ -73,7 +106,7 @@ func probeAccountRegions(ctx context.Context, cfg aws.Config, regions []string, 
 		go func() {
 			defer wg.Done()
 			for region := range jobs {
-				pctx, cancel := context.WithTimeout(ctx, regionProbeTimeout)
+				pctx, cancel := context.WithTimeout(ctx, perProbe)
 				r := inventory.ProbeEC2(runlog.InRegion(pctx, region), region, newRegionProbeEC2(pctx, cfg, region))
 				cancel()
 				mu.Lock()

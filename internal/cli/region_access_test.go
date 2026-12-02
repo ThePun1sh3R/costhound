@@ -149,15 +149,22 @@ func TestProbeAccountRegionsCapsSlowRegion(t *testing.T) {
 	}
 	t.Cleanup(func() { newRegionProbeEC2 = old })
 	oldTimeout := regionProbeTimeout
-	regionProbeTimeout = 30 * time.Millisecond
+	regionProbeTimeout = time.Hour
 	t.Cleanup(func() { regionProbeTimeout = oldTimeout })
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// concurrency 1 + short parent deadline: the stalled second probe must not
+	// spend the whole deadline before the healthy region is probed, and must
+	// leave budget for the inventory pass.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	_, open, blocked, _ := probeAccountRegions(ctx, aws.Config{}, []string{"eu-north-1", "eu-west-1"}, 1)
-	if time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("slow probe held the scan for %s", time.Since(start))
+	elapsed := time.Since(start)
+	if elapsed > 150*time.Millisecond {
+		t.Fatalf("probe phase used %s, want under half of the 200ms deadline", elapsed)
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 50*time.Millisecond {
+		t.Fatalf("probe phase left only %s for the scan", time.Until(dl))
 	}
 	if slices.Contains(blocked, "eu-west-1") {
 		t.Fatalf("timeout must not count as a region block: blocked=%v", blocked)
@@ -170,11 +177,22 @@ func TestProbeAccountRegionsCapsSlowRegion(t *testing.T) {
 	}
 }
 
-func TestRegionsForPaidReadsKeepBlocked(t *testing.T) {
+func TestRegionsForPaidReadsSkipBlocked(t *testing.T) {
 	all := []string{"eu-west-1", "eu-north-1"}
 	open := []string{"eu-north-1"}
-	if got := regionsForPaidReads(all, open); !slices.Equal(got, all) {
-		t.Fatalf("paid reads regions = %v, want all regions %v", got, all)
+	if got := regionsForPaidReads(all, open); !slices.Equal(got, open) {
+		t.Fatalf("paid reads regions = %v, want open only %v (no other calls in blocked regions)", got, open)
+	}
+}
+
+func TestInventoryRegionsExcludeBlocked(t *testing.T) {
+	open, blocked := []string{"eu-north-1"}, []string{"eu-west-1"}
+	got := inventoryRegions(open, blocked)
+	if !slices.Equal(got, open) {
+		t.Fatalf("inventory regions = %v, want open %v (full scan must not get blocked regions)", got, open)
+	}
+	if slices.Contains(got, "eu-west-1") {
+		t.Fatalf("blocked region leaked into inventory fan-out: %v", got)
 	}
 }
 

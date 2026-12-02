@@ -464,12 +464,10 @@ func loadBuckets(ctx context.Context, cfg aws.Config, regions []string) bucketsB
 		clients[region] = s3.NewFromConfig(c)
 		return clients[region]
 	}
-	all, skips := inventory.LoadBuckets(ctx, forRegion(cfg.Region), forRegion, regions...)
+	all, skips := inventory.LoadBuckets(ctx, forRegion(cfg.Region), forRegion, scanned)
 	out := bucketsByRegion{by: map[string][]inventory.Bucket{}}
 	for _, b := range all {
-		if scanned[b.Region] {
-			out.by[b.Region] = append(out.by[b.Region], b)
-		}
+		out.by[b.Region] = append(out.by[b.Region], b)
 	}
 	out.skips = append(out.skips, skips...)
 	return out
@@ -762,8 +760,9 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 		return nil, fmt.Errorf("can't list regions (%s); pass -regions to choose them yourself", inventory.ShortError(err))
 	}
 	regions = uniqueRegions(regions)
-	baselines, openRegions, _, blockedSkips := probeAccountRegions(ctx, cfg, regions, st.concurrency)
-	fmt.Fprintf(os.Stderr, "costhound: scanning account %s in %d region(s)...\n", account, len(openRegions))
+	baselines, openRegions, blockedRegions, blockedSkips := probeAccountRegions(ctx, cfg, regions, st.concurrency)
+	scanRegions := inventoryRegions(openRegions, blockedRegions)
+	fmt.Fprintf(os.Stderr, "costhound: scanning account %s in %d region(s)...\n", account, len(scanRegions))
 	natShareAssets := map[string]report.NATShareAssets{}
 	rdsDeployments := map[string]map[string]report.RDSDeployment{}
 	eksNodes := map[string]map[string]int{}                         // account/region → EKS cluster → running nodes
@@ -774,7 +773,7 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	natTraffic := map[string]inventory.NATTraffic{} // region → NAT gateway bytes CloudWatch measured (data-transfer-spend)
 	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, regions, st.o, st.concurrency, loadBuckets(ctx, cfg, regions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, offHoursECS, offHoursEC2, offHoursDBs, natTraffic)
 	natTraffic := map[string]inventory.NATTraffic{}                 // region → NAT gateway bytes CloudWatch measured (data-transfer-spend)
-	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, openRegions, st.o, st.concurrency, loadBuckets(ctx, cfg, openRegions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, natTraffic, baselines)
+	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, scanRegions, st.o, st.concurrency, loadBuckets(ctx, cfg, scanRegions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, natTraffic, baselines)
 	skipped = append(blockedSkips, skipped...)
 	gf, gs, gu, g := globalFindings(ctx, cfg, st.o, st.owners)
 	// Orphan alarms a Route 53 health check reads are left out, now that the health checks are read.
@@ -785,7 +784,8 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	findings, skipped = append(findings, af...), append(skipped, as...)
 	paid := license.Rank(st.o.Plan) >= license.Rank(license.PlanPro)
 	var parked []string
-	findings, cliffs, skipped, parked, ceReq, activeCommitments := paidAccountWithReservations(ctx, cfg, st, account, openRegions, regionsForPaidReads(regions, openRegions), findings, cliffs, skipped, asgMembers, natTraffic)
+	paidRegions := regionsForPaidReads(regions, openRegions)
+	findings, cliffs, skipped, parked, ceReq, activeCommitments := paidAccountWithReservations(ctx, cfg, st, account, paidRegions, paidRegions, findings, cliffs, skipped, asgMembers, natTraffic)
 	if ceReq > 0 {
 		fmt.Fprintln(os.Stderr, inventory.CostExplorerNote(ceReq))
 	}

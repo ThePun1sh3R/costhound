@@ -694,6 +694,30 @@ func TestRegionRestrictionRequiresWorkingEC2InAnotherRegion(t *testing.T) {
 	}
 }
 
+// When EC2 is denied in every region, every region is still fully scanned.
+// A Lambda denial in only one of them must stay a per-call region restriction
+// in blocked_regions (partial), not move to skipped.
+func TestLambdaRegionRestrictionWhenEC2DeniedEverywhere(t *testing.T) {
+	const a, b = "eu-west-1", "eu-north-1"
+	var skips []inventory.Skip
+	for _, region := range []string{a, b} {
+		for _, c := range alwaysCalled {
+			skips = append(skips, inventory.Skip{Region: region, What: c, Error: "UnauthorizedOperation"})
+		}
+	}
+	skips = append(skips, inventory.Skip{Region: a, What: "lambda:ListFunctions", Error: "AccessDeniedException"})
+	r := New("v", "1", time.Time{}, []string{a, b}, nil, skips, 0)
+	if len(r.blockedForDisplay()) != 0 {
+		t.Fatalf("no full region block when EC2 failed everywhere: %+v", r.blockedForDisplay())
+	}
+	if len(r.BlockedRegions) != 1 || r.BlockedRegions[0].Region != a || !slices.Equal(r.BlockedRegions[0].Calls, []string{"lambda:ListFunctions"}) {
+		t.Fatalf("blocked_regions = %+v, want partial %s lambda denial", r.BlockedRegions, a)
+	}
+	if slices.ContainsFunc(r.Skipped, func(s inventory.Skip) bool { return s.What == "lambda:ListFunctions" }) {
+		t.Fatalf("lambda denial moved to skipped: %+v", r.Skipped)
+	}
+}
+
 // Upfront skip omits non-EC2 calls in a fully blocked region. Absence must not
 // count as success, or a denial in the open region is misfiled into
 // blocked_regions and the ledger treats that whole region as unread.

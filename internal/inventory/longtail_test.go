@@ -676,7 +676,7 @@ func (c *countingRegionS3) GetBucketVersioning(_ context.Context, in *s3.GetBuck
 
 func TestLoadBucketsSkipsReadsOutsideScannedRegions(t *testing.T) {
 	c := &countingRegionS3{}
-	all, skips := LoadBuckets(context.Background(), c, func(string) S3API { return c }, "eu-north-1")
+	all, skips := LoadBuckets(context.Background(), c, func(string) S3API { return c }, map[string]bool{"eu-north-1": true})
 	if len(skips) != 0 {
 		t.Fatalf("skips = %+v", skips)
 	}
@@ -688,9 +688,20 @@ func TestLoadBucketsSkipsReadsOutsideScannedRegions(t *testing.T) {
 	}
 }
 
+func TestLoadBucketsEmptyAllowReadsNothing(t *testing.T) {
+	c := &countingRegionS3{}
+	all, skips := LoadBuckets(context.Background(), c, func(string) S3API { return c }, map[string]bool{})
+	if len(all) != 0 || len(skips) != 0 {
+		t.Fatalf("empty allow must not read buckets: all=%+v skips=%+v lifecycle=%v", all, skips, c.lifecycle)
+	}
+	if len(c.lifecycle) != 0 || len(c.version) != 0 {
+		t.Fatalf("empty allow still issued regional reads: lifecycle=%v version=%v", c.lifecycle, c.version)
+	}
+}
+
 func TestLoadBucketVersioning(t *testing.T) {
 	c := &fakeS3{}
-	all, skips := LoadBuckets(context.Background(), c, func(string) S3API { return c })
+	all, skips := LoadBuckets(context.Background(), c, func(string) S3API { return c }, nil)
 	got := map[string]Bucket{}
 	for _, b := range all {
 		got[b.Name] = b
