@@ -343,8 +343,14 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 
 // LoadBuckets lists the account's buckets once and reads each one's lifecycle
 // rules with a client for its region (forRegion). Buckets are returned with
-// their region so each lands in that region's report.
-func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API) ([]Bucket, []Skip) {
+// their region so each lands in that region's report. When regions is non-empty,
+// only buckets in those regions are returned and read (list is still account-wide).
+func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API, regions ...string) ([]Bucket, []Skip) {
+	allow := map[string]bool{}
+	for _, r := range regions {
+		allow[r] = true
+	}
+	filter := len(regions) > 0
 	var out []Bucket
 	var skips []Skip
 	p := s3.NewListBucketsPaginator(list, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1000)})
@@ -355,6 +361,7 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API) 
 	}); err != nil {
 		return nil, []Skip{{Region: "global", What: "s3:ListAllMyBuckets", Error: ShortError(err)}}
 	}
+	kept := out[:0:0]
 	for i := range out {
 		b := &out[i]
 		if b.Region == "" {
@@ -373,6 +380,9 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API) 
 					b.Region = c
 				}
 			}
+		}
+		if filter && !allow[b.Region] {
+			continue
 		}
 		regional := runlog.InRegion(ctx, b.Region)
 		lc, err := forRegion(b.Region).GetBucketLifecycleConfiguration(regional, &s3.GetBucketLifecycleConfigurationInput{Bucket: aws.String(b.Name)})
@@ -409,8 +419,9 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API) 
 			b.HasLifecycle, b.AbortsMPU, b.ExpiresNoncurrent = true, true, true // unknown: don't flag it
 		}
 		loadVersioning(regional, b, forRegion(b.Region), &skips)
+		kept = append(kept, *b)
 	}
-	return out, skips
+	return kept, skips
 }
 
 // lifecycleRuleWholeBucket is true when a lifecycle rule applies to every

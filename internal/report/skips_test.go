@@ -694,6 +694,75 @@ func TestRegionRestrictionRequiresWorkingEC2InAnotherRegion(t *testing.T) {
 	}
 }
 
+// Upfront skip omits non-EC2 calls in a fully blocked region. Absence must not
+// count as success, or a denial in the open region is misfiled into
+// blocked_regions and the ledger treats that whole region as unread.
+func TestOmittedCallInFullyBlockedRegionDoesNotBlockOpenRegion(t *testing.T) {
+	const blocked, home = "eu-west-1", "eu-north-1"
+	var skips []inventory.Skip
+	for _, c := range alwaysCalled {
+		skips = append(skips, inventory.Skip{Region: blocked, What: c, Error: "UnauthorizedOperation"})
+	}
+	skips = append(skips, inventory.Skip{Region: home, What: "lambda:ListFunctions", Error: "AccessDeniedException"})
+	r := New("v", "1", time.Time{}, []string{blocked, home}, nil, skips, 0)
+	for _, b := range r.BlockedRegions {
+		if bareRegion(b.Region) == home {
+			t.Fatalf("open region wrongly listed in blocked_regions: %+v", r.BlockedRegions)
+		}
+	}
+	if !slices.ContainsFunc(r.Skipped, func(s inventory.Skip) bool {
+		return s.Region == home && s.What == "lambda:ListFunctions"
+	}) {
+		t.Fatalf("home Lambda denial must stay in skipped: skipped=%+v blocked=%+v", r.Skipped, r.BlockedRegions)
+	}
+	if len(r.blockedForDisplay()) != 1 || r.blockedForDisplay()[0].Region != blocked {
+		t.Fatalf("display blocked = %+v, want only %s", r.blockedForDisplay(), blocked)
+	}
+}
+
+func TestFullyBlockedRegionsUpfront(t *testing.T) {
+	home := "eu-north-1"
+	blocked := []string{
+		"ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1",
+		"ap-southeast-1", "ap-southeast-2", "ca-central-1", "eu-central-1",
+		"eu-west-1", "eu-west-2", "eu-west-3", "sa-east-1",
+		"us-east-1", "us-east-2", "us-west-1", "us-west-2",
+	}
+	regions := append([]string{home}, blocked...)
+	var skips []inventory.Skip
+	for _, region := range blocked {
+		for _, c := range alwaysCalled {
+			skips = append(skips, inventory.Skip{Region: region, What: c, Error: "UnauthorizedOperation"})
+		}
+	}
+	got := FullyBlockedRegions(regions, skips)
+	if !slices.Equal(got, sortedCopy(blocked)) {
+		t.Fatalf("FullyBlockedRegions = %v, want %v", got, blocked)
+	}
+
+	allDenied := slices.Clone(skips)
+	for _, c := range alwaysCalled {
+		allDenied = append(allDenied, inventory.Skip{Region: home, What: c, Error: "UnauthorizedOperation"})
+	}
+	if got := FullyBlockedRegions(regions, allDenied); len(got) != 0 {
+		t.Fatalf("EC2 denied everywhere must skip nothing up front: %v", got)
+	}
+
+	net := slices.Clone(skips)
+	for i := range alwaysCalled {
+		net[i] = inventory.Skip{Region: blocked[0], What: alwaysCalled[i], Error: "context deadline exceeded"}
+	}
+	if got := FullyBlockedRegions(regions, net); slices.Contains(got, blocked[0]) {
+		t.Fatalf("network probe error must not block %s: %v", blocked[0], got)
+	}
+}
+
+func sortedCopy(in []string) []string {
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return out
+}
+
 // Finding 6: policy hint names the file(s) that actually grant the APIs.
 func TestPresentSkipsPolicyHintPerAPI(t *testing.T) {
 	hint := skipPolicyHintForActions([]string{"logs:DescribeLogGroups", "lambda:ListFunctions"})

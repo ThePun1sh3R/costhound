@@ -651,6 +651,43 @@ func (f *fakeS3) GetObjectLockConfiguration(_ context.Context, in *s3.GetObjectL
 	return nil, &smithy.GenericAPIError{Code: "ObjectLockConfigurationNotFoundError"}
 }
 
+type countingRegionS3 struct {
+	fakeS3
+	lifecycle []string
+	version   []string
+}
+
+func (c *countingRegionS3) ListBuckets(context.Context, *s3.ListBucketsInput, ...func(*s3.Options)) (*s3.ListBucketsOutput, error) {
+	return &s3.ListBucketsOutput{Buckets: []s3types.Bucket{
+		{Name: aws.String("open-bucket"), BucketRegion: aws.String("eu-north-1")},
+		{Name: aws.String("blocked-bucket"), BucketRegion: aws.String("eu-west-1")},
+	}}, nil
+}
+
+func (c *countingRegionS3) GetBucketLifecycleConfiguration(_ context.Context, in *s3.GetBucketLifecycleConfigurationInput, _ ...func(*s3.Options)) (*s3.GetBucketLifecycleConfigurationOutput, error) {
+	c.lifecycle = append(c.lifecycle, aws.ToString(in.Bucket))
+	return nil, &smithy.GenericAPIError{Code: "NoSuchLifecycleConfiguration"}
+}
+
+func (c *countingRegionS3) GetBucketVersioning(_ context.Context, in *s3.GetBucketVersioningInput, _ ...func(*s3.Options)) (*s3.GetBucketVersioningOutput, error) {
+	c.version = append(c.version, aws.ToString(in.Bucket))
+	return &s3.GetBucketVersioningOutput{}, nil
+}
+
+func TestLoadBucketsSkipsReadsOutsideScannedRegions(t *testing.T) {
+	c := &countingRegionS3{}
+	all, skips := LoadBuckets(context.Background(), c, func(string) S3API { return c }, "eu-north-1")
+	if len(skips) != 0 {
+		t.Fatalf("skips = %+v", skips)
+	}
+	if len(all) != 1 || all[0].Name != "open-bucket" || all[0].Region != "eu-north-1" {
+		t.Fatalf("buckets = %+v, want only open-bucket", all)
+	}
+	if strings.Join(c.lifecycle, " ") != "open-bucket" || strings.Join(c.version, " ") != "open-bucket" {
+		t.Fatalf("blocked-region bucket still read: lifecycle=%v version=%v", c.lifecycle, c.version)
+	}
+}
+
 func TestLoadBucketVersioning(t *testing.T) {
 	c := &fakeS3{}
 	all, skips := LoadBuckets(context.Background(), c, func(string) S3API { return c })

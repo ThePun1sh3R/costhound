@@ -136,6 +136,10 @@ func paidAccount(_ context.Context, _ aws.Config, _ settings, _ string, _ []stri
 	return findings, cliffs, skipped, nil, 0, nil
 }
 
+func paidAccountWithReservations(ctx context.Context, cfg aws.Config, st settings, account string, regions, _ []string, findings []checks.Finding, cliffs []checks.Cliff, skipped []inventory.Skip, asgMembers map[string]map[string]string, natTraffic map[string]inventory.NATTraffic) ([]checks.Finding, []checks.Cliff, []inventory.Skip, []string, int, map[string]string) {
+	return paidAccount(ctx, cfg, st, account, regions, findings, cliffs, skipped, asgMembers, natTraffic)
+}
+
 // orgPlans: source builds don't scan Organizations.
 type orgPlans struct{}
 

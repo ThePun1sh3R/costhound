@@ -464,22 +464,19 @@ func loadBuckets(ctx context.Context, cfg aws.Config, regions []string) bucketsB
 		clients[region] = s3.NewFromConfig(c)
 		return clients[region]
 	}
-	all, skips := inventory.LoadBuckets(ctx, forRegion(cfg.Region), forRegion)
+	all, skips := inventory.LoadBuckets(ctx, forRegion(cfg.Region), forRegion, regions...)
 	out := bucketsByRegion{by: map[string][]inventory.Bucket{}}
 	for _, b := range all {
 		if scanned[b.Region] {
 			out.by[b.Region] = append(out.by[b.Region], b)
 		}
 	}
-	for _, sk := range skips {
-		if sk.Region == "global" || scanned[sk.Region] {
-			out.skips = append(out.skips, sk)
-		}
-	}
+	out.skips = append(out.skips, skips...)
 	return out
 }
 
 func scan(ctx context.Context, cfg aws.Config, account string, regions []string, o checks.Options, workers int, buckets bucketsByRegion, owners owner.Keys, natShareAssets map[string]report.NATShareAssets, rdsDeployments map[string]map[string]report.RDSDeployment, eksNodes map[string]map[string]int, offHoursASGs map[string]map[string]report.OffHoursASGState, offHoursECS map[string]map[string]report.OffHoursECSState, offHoursEC2 map[string]map[string]report.OffHoursEC2State, offHoursDBs map[string]map[string]report.OffHoursDBState, natTraffic map[string]inventory.NATTraffic) ([]checks.Finding, []checks.Cliff, []checks.Option, []inventory.Skip, map[string]string, []string, []string, []string, map[string]map[string]string, map[string]inventory.NodeGroup, map[string]inventory.Warehouse, map[string]map[string]report.EC2SQLServerInstance, map[string]map[string]report.EBSVolumePerformance, map[string]map[string]string, map[string]map[string]int, map[string]map[string]string, map[string]map[string]string, map[string]int, map[string]map[string]string, map[string]report.EKSNodeGroupLists, map[string]map[string]bool, map[string]map[string]report.S3BucketTiering, map[string]map[string]bool) {
+func scan(ctx context.Context, cfg aws.Config, account string, regions []string, o checks.Options, workers int, buckets bucketsByRegion, owners owner.Keys, natShareAssets map[string]report.NATShareAssets, rdsDeployments map[string]map[string]report.RDSDeployment, eksNodes map[string]map[string]int, offHoursASGs map[string]map[string]report.OffHoursASGState, natTraffic map[string]inventory.NATTraffic, baselines map[string]*inventory.Region) ([]checks.Finding, []checks.Cliff, []checks.Option, []inventory.Skip, map[string]string, []string, []string, []string, map[string]map[string]string, map[string]inventory.NodeGroup, map[string]inventory.Warehouse, map[string]map[string]report.EC2SQLServerInstance, map[string]map[string]report.EBSVolumePerformance, map[string]map[string]string, map[string]map[string]int, map[string]map[string]string, map[string]map[string]string, map[string]int, map[string]map[string]string, map[string]report.EKSNodeGroupLists, map[string]map[string]bool, map[string]map[string]report.S3BucketTiering, map[string]map[string]bool) {
 	var (
 		mu          sync.Mutex
 		findings    []checks.Finding
@@ -523,7 +520,7 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 				ctx := runlog.InRegion(ctx, region)
 				c := cfg.Copy()
 				c.Region = region
-				inv := inventory.Load(ctx, region, account, inventory.Clients{
+				clients := inventory.Clients{
 					EC2:         ec2.NewFromConfig(c),
 					Logs:        cloudwatchlogs.NewFromConfig(c),
 					ELB:         elb.NewFromConfig(c),
@@ -561,7 +558,13 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 					RolesAnywhere: rolesanywhere.NewFromConfig(c),
 					ACM:           acm.NewFromConfig(c),
 					WorkSpaces:    workspaces.NewFromConfig(c),
-				})
+				}
+				var inv *inventory.Region
+				if baseline := baselines[region]; baseline != nil {
+					inv = inventory.LoadAfterProbe(ctx, account, baseline, clients)
+				} else {
+					inv = inventory.Load(ctx, region, account, clients)
+				}
 				inv.Buckets = buckets.by[region]
 				loadPaid(ctx, c, inv, o, account, priceList) // paid plans: usage, the Price List, commitments
 				f := checks.Run(inv, o)
@@ -758,7 +761,9 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	if err != nil {
 		return nil, fmt.Errorf("can't list regions (%s); pass -regions to choose them yourself", inventory.ShortError(err))
 	}
-	fmt.Fprintf(os.Stderr, "costhound: scanning account %s in %d region(s)...\n", account, len(regions))
+	regions = uniqueRegions(regions)
+	baselines, openRegions, _, blockedSkips := probeAccountRegions(ctx, cfg, regions, st.concurrency)
+	fmt.Fprintf(os.Stderr, "costhound: scanning account %s in %d region(s)...\n", account, len(openRegions))
 	natShareAssets := map[string]report.NATShareAssets{}
 	rdsDeployments := map[string]map[string]report.RDSDeployment{}
 	eksNodes := map[string]map[string]int{}                         // account/region → EKS cluster → running nodes
@@ -768,6 +773,9 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	offHoursDBs := map[string]map[string]report.OffHoursDBState{}
 	natTraffic := map[string]inventory.NATTraffic{} // region → NAT gateway bytes CloudWatch measured (data-transfer-spend)
 	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, regions, st.o, st.concurrency, loadBuckets(ctx, cfg, regions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, offHoursECS, offHoursEC2, offHoursDBs, natTraffic)
+	natTraffic := map[string]inventory.NATTraffic{}                 // region → NAT gateway bytes CloudWatch measured (data-transfer-spend)
+	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, openRegions, st.o, st.concurrency, loadBuckets(ctx, cfg, openRegions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, natTraffic, baselines)
+	skipped = append(blockedSkips, skipped...)
 	gf, gs, gu, g := globalFindings(ctx, cfg, st.o, st.owners)
 	// Orphan alarms a Route 53 health check reads are left out, now that the health checks are read.
 	var hcParked []string
@@ -777,7 +785,7 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	findings, skipped = append(findings, af...), append(skipped, as...)
 	paid := license.Rank(st.o.Plan) >= license.Rank(license.PlanPro)
 	var parked []string
-	findings, cliffs, skipped, parked, ceReq, activeCommitments := paidAccount(ctx, cfg, st, account, regions, findings, cliffs, skipped, asgMembers, natTraffic) // paid plans: the hub, commitments, Savings Plans
+	findings, cliffs, skipped, parked, ceReq, activeCommitments := paidAccountWithReservations(ctx, cfg, st, account, openRegions, regionsForPaidReads(regions, openRegions), findings, cliffs, skipped, asgMembers, natTraffic)
 	if ceReq > 0 {
 		fmt.Fprintln(os.Stderr, inventory.CostExplorerNote(ceReq))
 	}

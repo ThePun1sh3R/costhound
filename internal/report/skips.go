@@ -106,14 +106,29 @@ func IsDeniedCode(code string) bool {
 // alwaysCalled are free-plan EC2 reads Load always makes in every region. If
 // any of them is missing from that region's skips, the call succeeded and the
 // region was reached — even when the account is empty and there are no findings.
-var alwaysCalled = []string{
-	"ec2:DescribeVolumes",
-	"ec2:DescribeInstances",
-	"ec2:DescribeAddresses",
-	"ec2:DescribeSnapshots",
-	"ec2:DescribeImages",
-	"ec2:DescribeNatGateways",
-	"ec2:DescribeVpcEndpoints",
+var alwaysCalled = inventory.BaselineEC2Calls
+
+func isBaselineEC2Call(call string) bool {
+	for _, c := range alwaysCalled {
+		if c == call {
+			return true
+		}
+	}
+	return false
+}
+
+// FullyBlockedRegions are regions whose baseline EC2 probes were all denied
+// while EC2 worked in at least one other region of the same account. The scan
+// uses this before fanning out so blocked regions get no further calls.
+func FullyBlockedRegions(regions []string, skipped []inventory.Skip) []string {
+	_, blocked, _, _ := splitSkips(regions, skipped)
+	out := make([]string, 0, len(blocked))
+	for _, b := range blocked {
+		if !b.partial {
+			out = append(out, b.Region)
+		}
+	}
+	return out
 }
 
 // splitSkips keeps the per-call classification used by JSON and the ledger:
@@ -127,14 +142,6 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 			failedIn[s.What] = map[string]bool{}
 		}
 		failedIn[s.What][s.Region] = true
-	}
-	worksSomewhere := func(call string) bool {
-		for _, r := range regions {
-			if !failedIn[call][r] {
-				return true
-			}
-		}
-		return false
 	}
 
 	byRegion := map[string][]inventory.Skip{}
@@ -173,6 +180,23 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 			ec2Worked = true
 			break
 		}
+	}
+	// A fully EC2-blocked region is not scanned for other APIs (upfront skip).
+	// Treat it as neither success nor failure for those calls so an omitted
+	// denial there cannot make a working region's denial look region-restricted.
+	worksSomewhere := func(call string) bool {
+		for _, r := range regions {
+			if isGlobalRegion(r) {
+				continue
+			}
+			if allBaselineDenied[r] && !isBaselineEC2Call(call) {
+				continue
+			}
+			if !failedIn[call][r] {
+				return true
+			}
+		}
+		return false
 	}
 
 	blockedBy := map[string][]string{}

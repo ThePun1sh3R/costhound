@@ -274,80 +274,18 @@ type Clients struct {
 // are dropped even if the API returned them, so costhound can never suggest
 // deleting something the account doesn't own.
 func Load(ctx context.Context, region, account string, c Clients) *Region {
-	r := &Region{Name: region}
+	return LoadAfterProbe(ctx, account, ProbeEC2(ctx, region, c.EC2), c)
+}
+
+// LoadAfterProbe finishes a region's inventory after ProbeEC2, reusing the
+// baseline EC2 results so those reads are not repeated.
+func LoadAfterProbe(ctx context.Context, account string, r *Region, c Clients) *Region {
+	if r == nil {
+		r = &Region{}
+	}
+	region := r.Name
 	skip := func(what string, err error) {
 		r.Skipped = append(r.Skipped, Skip{Region: region, What: what, Error: ShortError(err)})
-	}
-
-	p1 := ec2.NewDescribeVolumesPaginator(c.EC2, &ec2.DescribeVolumesInput{})
-	if err := drain(ctx, p1.HasMorePages, p1.NextPage, func(o *ec2.DescribeVolumesOutput) {
-		r.Volumes = append(r.Volumes, o.Volumes...)
-	}); err != nil {
-		skip("ec2:DescribeVolumes", err)
-	} else {
-		r.exists("VolumeId", liveIDs(r.Volumes, func(v ec2types.Volume) (string, bool) {
-			return aws.ToString(v.VolumeId), v.State != ec2types.VolumeStateDeleting && v.State != ec2types.VolumeStateDeleted
-		}))
-	}
-
-	p2 := ec2.NewDescribeInstancesPaginator(c.EC2, &ec2.DescribeInstancesInput{})
-	if err := drain(ctx, p2.HasMorePages, p2.NextPage, func(o *ec2.DescribeInstancesOutput) {
-		for _, res := range o.Reservations {
-			r.Instances = append(r.Instances, res.Instances...)
-		}
-	}); err != nil {
-		skip("ec2:DescribeInstances", err)
-	} else {
-		r.exists("InstanceId", liveIDs(r.Instances, func(in ec2types.Instance) (string, bool) {
-			gone := in.State != nil && (in.State.Name == ec2types.InstanceStateNameTerminated || in.State.Name == ec2types.InstanceStateNameShuttingDown)
-			return aws.ToString(in.InstanceId), !gone
-		}))
-	}
-
-	if out, err := c.EC2.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{}); err != nil {
-		skip("ec2:DescribeAddresses", err)
-	} else {
-		r.Addresses = out.Addresses
-	}
-
-	// OwnerIds=self is essential: without it EC2 returns every public snapshot.
-	p3 := ec2.NewDescribeSnapshotsPaginator(c.EC2, &ec2.DescribeSnapshotsInput{OwnerIds: []string{"self"}})
-	if err := drain(ctx, p3.HasMorePages, p3.NextPage, func(o *ec2.DescribeSnapshotsOutput) {
-		r.Snapshots = append(r.Snapshots, o.Snapshots...)
-	}); err != nil {
-		skip("ec2:DescribeSnapshots", err)
-	}
-
-	// Our own AMIs, including deprecated and disabled ones: they all keep their
-	// snapshots alive, so those snapshots must not be reported as deletable.
-	p4 := ec2.NewDescribeImagesPaginator(c.EC2, &ec2.DescribeImagesInput{
-		Owners:            []string{"self"},
-		IncludeDeprecated: aws.Bool(true),
-		IncludeDisabled:   aws.Bool(true),
-	})
-	if err := drain(ctx, p4.HasMorePages, p4.NextPage, func(o *ec2.DescribeImagesOutput) {
-		r.Images = append(r.Images, o.Images...)
-	}); err != nil {
-		skip("ec2:DescribeImages", err)
-	}
-
-	p5 := ec2.NewDescribeNatGatewaysPaginator(c.EC2, &ec2.DescribeNatGatewaysInput{})
-	if err := drain(ctx, p5.HasMorePages, p5.NextPage, func(o *ec2.DescribeNatGatewaysOutput) {
-		r.NatGateways = append(r.NatGateways, o.NatGateways...)
-	}); err != nil {
-		skip("ec2:DescribeNatGateways", err)
-	} else {
-		r.exists("NatGatewayId", liveIDs(r.NatGateways, func(n ec2types.NatGateway) (string, bool) {
-			s := n.State
-			return aws.ToString(n.NatGatewayId), s != ec2types.NatGatewayStateDeleted && s != ec2types.NatGatewayStateDeleting && s != ec2types.NatGatewayStateFailed
-		}))
-	}
-
-	p6 := ec2.NewDescribeVpcEndpointsPaginator(c.EC2, &ec2.DescribeVpcEndpointsInput{})
-	if err := drain(ctx, p6.HasMorePages, p6.NextPage, func(o *ec2.DescribeVpcEndpointsOutput) {
-		r.VpcEndpoints = append(r.VpcEndpoints, o.VpcEndpoints...)
-	}); err != nil {
-		skip("ec2:DescribeVpcEndpoints", err)
 	}
 
 	if c.Logs != nil {

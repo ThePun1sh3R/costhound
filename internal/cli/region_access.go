@@ -1,0 +1,115 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+
+	"github.com/ThePun1sh3R/costhound/internal/inventory"
+	"github.com/ThePun1sh3R/costhound/internal/report"
+	"github.com/ThePun1sh3R/costhound/internal/runlog"
+)
+
+// regionProbeTimeout caps one region's baseline EC2 probe so a hung or
+// retrying blocked region cannot spend the whole scan deadline before open
+// regions are inventoried. Tests may shorten it.
+var regionProbeTimeout = 45 * time.Second
+
+// newRegionProbeEC2 builds the EC2 client used for the upfront probe. Tests
+// replace it with fakes.
+var newRegionProbeEC2 = func(ctx context.Context, cfg aws.Config, region string) inventory.EC2API {
+	c := cfg.Copy()
+	c.Region = region
+	return ec2.NewFromConfig(c)
+}
+
+// uniqueRegions keeps the first occurrence of each region name.
+func uniqueRegions(regions []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, region := range regions {
+		if seen[region] {
+			continue
+		}
+		seen[region] = true
+		out = append(out, region)
+	}
+	return out
+}
+
+// regionsForPaidReads are the regions Cost Explorer reservation lists still
+// cover after the inventory fan-out skips EC2-blocked ones: an RI can live in
+// a blocked region while its service API still answers there.
+func regionsForPaidReads(all, _ []string) []string { return all }
+
+// probeAccountRegions runs the baseline EC2 reads in every region before the
+// per-region fan-out. Regions that are fully blocked by a region restriction
+// are returned separately so the scan makes no further calls there; their
+// probe skips still feed blocked_regions in the report.
+func probeAccountRegions(ctx context.Context, cfg aws.Config, regions []string, workers int) (baselines map[string]*inventory.Region, open, blocked []string, skips []inventory.Skip) {
+	regions = uniqueRegions(regions)
+	baselines = make(map[string]*inventory.Region, len(regions))
+	if len(regions) == 0 {
+		return baselines, nil, nil, nil
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(regions) {
+		workers = len(regions)
+	}
+	fmt.Fprintf(os.Stderr, "costhound: checking region access (%d region(s))...\n", len(regions))
+
+	var mu sync.Mutex
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for region := range jobs {
+				pctx, cancel := context.WithTimeout(ctx, regionProbeTimeout)
+				r := inventory.ProbeEC2(runlog.InRegion(pctx, region), region, newRegionProbeEC2(pctx, cfg, region))
+				cancel()
+				mu.Lock()
+				baselines[region] = r
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, region := range regions {
+		jobs <- region
+	}
+	close(jobs)
+	wg.Wait()
+
+	for _, region := range regions {
+		skips = append(skips, baselines[region].Skipped...)
+	}
+	blocked = report.FullyBlockedRegions(regions, skips)
+	blockedSet := map[string]bool{}
+	for _, region := range blocked {
+		blockedSet[region] = true
+	}
+	for _, region := range regions {
+		if blockedSet[region] {
+			continue
+		}
+		open = append(open, region)
+	}
+	if len(blocked) > 0 {
+		fmt.Fprintf(os.Stderr, "costhound: skipping %d blocked region(s) up front\n", len(blocked))
+	}
+	// Only the blocked regions' probe skips are needed outside the open-region
+	// LoadAfterProbe path; open regions keep theirs on the baseline Region.
+	skips = skips[:0]
+	for _, region := range blocked {
+		skips = append(skips, baselines[region].Skipped...)
+	}
+	return baselines, open, blocked, skips
+}
