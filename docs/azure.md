@@ -1,6 +1,6 @@
 # Azure setup (preview)
 
-Pro and Team can run 107 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
+Pro and Team can run 108 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -301,7 +301,7 @@ GET-only to an allowlisted set of ARM routes. Metadata and metrics only; never d
 ## What it scans
 
 <details>
-<summary><b>Show the 107 Azure checks</b></summary>
+<summary><b>Show the 108 Azure checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -357,6 +357,7 @@ GET-only to an allowlisted set of ARM routes. Metadata and metrics only; never d
 | AKS node pools on retiring VM sizes | Running VMSS node pools on sizes Microsoft announced for retirement when a cheaper same-shape v5 size fits; pool move is review-only |
 | AKS node pools with billable managed OS disks | Running VMSS pools on Managed OS disks when the node size fits the same ephemeral OS size on cache or temp disk |
 | Manually scaled AKS node pools with low CPU and memory use | Running VMSS pools with the autoscaler off whose 14-day node metrics show fewer nodes could carry peak use; savings are removable nodes at retail VM rates; review-only (requests not visible) |
+| Non-production AKS user node pools idle at the same hours every week | Four weeks of node CPU peaks show recurring idle stretches in non-production user pools. Estimates VM compute savings from scaling to zero on a schedule. |
 | Non-production AKS clusters on the paid Standard tier | Standard Base-tier clusters with non-production cluster tags and 1–9 running nodes; prices the Standard versus Free tier management gap |
 | Idle Event Hubs Premium namespaces | Premium Event Hubs namespaces with covered zero incoming and outgoing messages |
 | Oversized Event Hubs Premium namespaces | Premium namespaces with two or more processing units whose covered CPU and memory peaks fit one step down |

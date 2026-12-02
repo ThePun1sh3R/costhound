@@ -35,7 +35,7 @@
       "ResourceType=volume,Tags=[{Key=Name,Value=$ec2_name-root},{Key=e2e-fixture,Value=pro30c}]" \
     --query 'Instances[0].InstanceId')
 
-  # --- off-hours kind redshift (offhours.go offHoursRedshiftPlan): available,
+  # --- off-hours kind redshift (offhours.go offHoursRedshiftPlan): available, tagged non-prod,
   # Pausable (RA3/RG/DC2, in a VPC, automated snapshots on, no HSM).
   # DatabaseConnections Maximum, Period 3600, AWS/Redshift, dimension
   # ClusterIdentifier (loadOffHours). Idle all week is idle-redshift's.
@@ -53,7 +53,7 @@
   rs=e2e-pro30c-rs
   p29 redshift create-cluster --cluster-identifier "$rs" --node-type ra3.xlplus \
     --number-of-nodes 2 --master-username e2e --master-user-password e2e-rs-pwd-1 \
-    --cluster-subnet-group-name e2e-pro30c-rs-subg --tags "$tag" > /dev/null
+    --cluster-subnet-group-name e2e-pro30c-rs-subg --tags "$tag" Key=env,Value=dev > /dev/null
   rs_arn="arn:aws:redshift:${region}:123456789012:cluster:${rs}"
 
   python3 - "$dir" "$inst" "$rs" <<'PY'

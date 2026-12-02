@@ -35,6 +35,8 @@ costhound needs read-only access. Use the minimal policy in [`iam-policy.json`](
 
 For the Pro checks covering underused Savings Plans and Reserved Instances and data-transfer charges (Cost Explorer), non-production Spot candidates, Comprehend endpoints, EMR previous-generation instances, EMR Serverless, Neptune Analytics, Keyspaces, RDS Proxies, DAX, Redshift snapshots and WAFv2 web ACLs, attach [`iam-policy-pro-services.json`](../iam-policy-pro-services.json) alongside the base policy. AWS limits each managed policy to 6,144 characters. Keyspaces listings use `cassandra:Select` scoped to AWS system keyspaces. Spot pricing uses `ec2:DescribeSpotPriceHistory`, and EKS node group capacity and tags use `eks:DescribeNodegroup`.
 
+The supplemental policy also supports the Team Fargate ECS off-hours check. It uses `ecs:DescribeClusters` to read cluster tags and `application-autoscaling:DescribeScheduledActions` to check for existing schedules.
+
 ```sh
 aws iam create-policy --policy-name costhound-pro-services --policy-document file://iam-policy-pro-services.json
 ```

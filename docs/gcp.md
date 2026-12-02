@@ -1,6 +1,6 @@
 # Google Cloud setup (preview)
 
-Pro and Team can run 82 Google Cloud preview checks. The report is labelled GCP (preview). See [what it scans](#what-it-scans).
+Pro and Team can run 84 Google Cloud preview checks. The report is labelled GCP (preview). See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -243,7 +243,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 ## What it scans
 
 <details>
-<summary><b>Show the 82 Google Cloud checks</b></summary>
+<summary><b>Show the 84 Google Cloud checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -261,6 +261,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 | Underused Compute Engine resource commitments | Compares commitments with at least 30 days left against eligible running VMs in the scanned projects. Flags at least 2 unused vCPUs and at least 10% unused. Estimated cost stays outside the waste total. |
 | Idle managed instance groups | Fixed-size managed instance groups whose every member is idle by the same VM metrics; resize to zero |
 | Managed instance group one size too big | Fixed-size MIGs whose every member fits the next-smaller machine type in the zone, including the same egress cap rule as oversized VMs; roll out a smaller template |
+| Non-production managed instance groups idle at the same hours every week | Non-production zonal and regional MIGs whose members are idle on a repeating weekly schedule. Savings cover member vCPU and memory. Disks keep billing. |
 | Idle pd-ssd that fit pd-balanced | pd-ssd disks on running VMs whose covered IOPS/throughput fit pd-balanced limits |
 | Idle Public NAT gateways | Public NATs with no attributable subnets, or with covered zero NAT bytes |
 | Idle HTTP(S) forwarding rules | Global external HTTP(S) forwarding rules with empty backends or covered zero requests |
@@ -282,6 +283,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 | GKE node pool without autoscaling whose pods request far less than its nodes offer | Single-pool Standard clusters where pod requests fit on fewer nodes at 70% of allocatable CPU and memory |
 | Fixed-size GKE node pools in multi-pool clusters whose nodes use a small part of their CPU and memory | Multi-pool Standard clusters where node CPU and non-evictable memory use fit on fewer fixed-size nodes at 60% headroom |
 | Autoscaled GKE node pools at their minimum whose nodes use a small part of their CPU and memory | Multi-pool Standard clusters whose autoscaled pools sat at their minimum while hourly node use fits a lower minimum at 60% headroom |
+| Non-production GKE Standard node pools idle at the same hours every week | Labelled non-production pools in multi-pool Standard clusters that are idle on a weekly schedule for four weeks. Savings use the vCPU and memory cost of stopped node-hours. |
 | GKE Standard clusters whose nodes are held by requests pods do not use | Standard clusters whose pod requests fill at least 60% of the nodes while use stays at half of the requests or less, even in the busiest 5 minutes: priced as the share of the node bill that requests sized to use would free, after the node-pool and Spot findings on the same pools |
 | Non-production MIGs and GKE node pools that may fit Spot | Managed instance groups and GKE node pools labelled non-production that still run standard VMs, priced at the Spot gap from the catalog snapshot; does not read commitments or reservations; groups labelled protect, keep, do-not-delete, standby or replica are skipped |
 | GKE clusters in extended support | Extended release channel clusters on a minor version past standard support, billed the extended period cluster management fee until upgraded; minors that leave standard support within 180 days are a forecast |

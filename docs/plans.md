@@ -3,14 +3,14 @@
 | | Checks | Plans |
 |---|---|---|
 | **AWS** | 43 free, 103 more on Pro, 3 more on Team | Free, Pro, Team |
-| **Azure** (preview) | 107 | Pro, Team |
-| **Google Cloud** (preview) | 82 | Pro, Team |
-| **Total** | 338 | |
+| **Azure** (preview) | 108 | Pro, Team |
+| **Google Cloud** (preview) | 84 | Pro, Team |
+| **Total** | 341 | |
 
 | | Free | Pro | Team |
 |---|---|---|---|
 | **For** | anyone | one person: up to 3 slots (AWS accounts, Azure subscriptions or GCP projects) | a company: every account |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (107 checks) and Google Cloud (82 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week |
+| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (108 checks) and Google Cloud (84 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
 | **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
@@ -200,7 +200,9 @@ In the official release, a free scan ends with an invite. `costhound -pro-previe
 |---|---|
 | Savings Plans and Reserved Instances to buy | Commitment recommendations, shown separately: rightsize first, then commit |
 | Reserved Instances and Savings Plans about to end | EC2, RDS, ElastiCache, OpenSearch and Redshift reservations and Savings Plans that end within 30 days, or ended within the last 30, unless a renewal is queued for all of it: not waste, but a cliff in next month's bill (Cost Explorer utilization for underused commitments is a Pro check; about $0.01 per request, only when active commitments exist) |
-| Databases, non-production EC2 instances and Auto Scaling groups idle at the same hours every week | RDS instances and Redshift clusters with no connections, EC2 instances tagged dev, test, qa, staging or sandbox, and non-production On-Demand Auto Scaling groups (not EKS, ECS, Beanstalk, EMR or Karpenter) with no warm pool and no recurring schedule already, idle in the same stretches of every week (nights, weekends) over the last four weeks, read hour by hour by group or instance, and busy at other hours: what a stop-and-start or scale-to-0 schedule saves (instance hours only), with the schedule's commands and their rollback. Ones a reservation, a Savings Plan or a Capacity Reservation bills anyway are flagged, not priced |
+| Non-production databases (incl. Aurora clusters), EC2 instances, Auto Scaling groups and Fargate ECS services idle at the same hours every week | RDS instances, provisioned Aurora DB clusters and Redshift clusters with no connections during the idle hours use the same non-production tags as EC2, such as `env=dev`, `env=test`, `env=qa`, `env=staging` or `env=sandbox`. The check also covers non-production On-Demand Auto Scaling groups with no warm pool or recurring schedule (excluding EKS, ECS, Beanstalk, EMR and Karpenter). Hourly reads by group, instance or cluster member show recurring idle stretches over four weeks and activity at other hours. The check estimates compute savings from scheduling stop/start or scaling to zero and includes schedule and rollback commands. Findings covered by a reservation, Savings Plan or Capacity Reservation are unpriced. Stop/start applies to the whole Aurora cluster. The check skips global database members, cross-Region replicas, Limitless, Serverless v2 members and Multi-AZ DB clusters. AWS restarts a stopped Aurora cluster after seven days. |
+
+For Fargate ECS, the check covers On-Demand REPLICA services with a non-production tag on the service or cluster and no existing Application Auto Scaling scheduled actions. It proposes UTC scale-to-zero and restart actions for idle stretches of at least six hours that repeat across four weeks. During those stretches, hourly CPU and memory peaks must be at most 5% and 10% respectively. Estimates use the desired task count and regional Fargate compute rates. An active Compute Savings Plan leaves the finding unpriced.
 
 CI gates for GitHub Actions (AWS, Azure, GCP): [CI gates](ci.md).
 
