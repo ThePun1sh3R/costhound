@@ -2,6 +2,8 @@
 
 costhound runs read-only on your machine, finds AWS resources you pay for and don't use, and estimates the waste in dollars. Pro adds Azure and Google Cloud.
 
+[Website](https://costhound.dev) · [Live demo report](https://costhound.dev/demo.html) · [Pricing](https://costhound.dev/pricing)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
