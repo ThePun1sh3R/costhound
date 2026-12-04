@@ -1,27 +1,74 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="230" viewBox="0 0 880 230" role="img" aria-label="costhound: find cloud waste, fix it safely, prove what you saved">
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="270" viewBox="0 0 880 270" role="img" aria-label="costhound: find the waste on your cloud bill, fix it safely, prove what you saved. Example run: estimated waste $1,248.20 a month, $702.40 saved so far.">
 <style>
 .mark{animation:pop .7s ease-out both}
-.sweep{animation:sweep 2.4s ease-in-out .4s both}
-.tag{animation:fade .8s ease-out .5s both}
+.tag{animation:fade .8s ease-out .4s both}
 .chip{animation:rise .6s ease-out both}
-.c0{animation-delay:.9s} .c1{animation-delay:1.05s} .c2{animation-delay:1.2s}
-.coin{animation:coin 3.2s ease-in-out 1.6s infinite both;transform-origin:62px 62px}
+.c0{animation-delay:.7s} .c1{animation-delay:.85s} .c2{animation-delay:1s}
+.coin{animation:coin 3.2s ease-in-out 4.8s infinite both;transform-origin:66px 74px}
+.panel{animation:fade .6s ease-out .2s both}
+.meta{animation:fade .5s ease-out 1.6s both}
+.scan{animation:scan 1.3s ease-in-out 1.8s both;transform-origin:548px 0}
+.total{animation:rise .6s ease-out 3.1s both}
+.r0{animation:rise .5s ease-out 3.5s both} .r1{animation:rise .5s ease-out 3.8s both}
+.saved{animation:rise .6s ease-out 4.3s both}
+.cursor{animation:blink 1s steps(1) infinite}
 @keyframes pop{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-@keyframes sweep{from{transform:scaleX(0)}to{transform:scaleX(1)}}
 @keyframes fade{from{opacity:0}to{opacity:1}}
-@keyframes rise{from{opacity:0;transform:translateY(10px)}}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes scan{from{transform:scaleX(0)}to{transform:scaleX(1)}}
 @keyframes coin{0%,70%,100%{transform:none}80%{transform:rotate(-12deg)}90%{transform:rotate(8deg)}}
+@keyframes blink{50%{opacity:0}}
 @media (prefers-reduced-motion: reduce){*{animation:none!important}}
 </style>
-<g class="mark" transform="translate(0,26)">
+<defs>
+  <clipPath id="typing">
+    <rect x="546" y="34" height="24" width="0">
+      <animate attributeName="width" begin="0.6s" dur="0.8s" values="0;96" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines="0.4 0 0.6 1"/>
+    </rect>
+  </clipPath>
+</defs>
+<rect x="0.5" y="0.5" width="879" height="269" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+
+<!-- brand -->
+<g class="mark">
   <g class="coin">
-    <circle cx="62" cy="62" r="44" fill="none" stroke="#c2410c" stroke-width="6"/>
-    <path d="M94 94 L122 122" stroke="#c2410c" stroke-width="10" stroke-linecap="round"/>
-    <text x="62" y="80" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="52" font-weight="700" fill="#c2410c">$</text>
+    <circle cx="66" cy="74" r="32" fill="none" stroke="#ea580c" stroke-width="5"/>
+    <path d="M90 98 L110 118" stroke="#ea580c" stroke-width="8" stroke-linecap="round"/>
+    <text x="66" y="87" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="38" font-weight="700" fill="#ea580c">$</text>
   </g>
-  <text x="150" y="74" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="64" font-weight="800" letter-spacing="-1.5" fill="#1f2328"><tspan fill="#c2410c">cost</tspan>hound</text>
-  <rect class="sweep" x="152" y="88" width="300" height="5" rx="2.5" fill="#c2410c" style="transform-origin:152px 90px"/>
-  <text class="tag" x="152" y="126" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="21" fill="#59636e">Find the waste on your cloud bill, fix it safely, prove what you saved.</text>
+  <text x="122" y="92" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="50" font-weight="800" letter-spacing="-1.2" fill="#1f2328"><tspan fill="#ea580c">cost</tspan>hound</text>
 </g>
-<g transform="translate(152,180)"><g class="chip c0" transform="translate(0,0)"><rect width="199" height="34" rx="17" fill="#eef1f4" stroke="#d1d9e0"/><circle cx="17" cy="17" r="4" fill="#c2410c"/><text x="28" y="22" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#1f2328">AWS<tspan font-weight="400" fill="#59636e"> · Free, Pro, Team</tspan></text></g><g class="chip c1" transform="translate(211,0)"><rect width="155" height="34" rx="17" fill="#eef1f4" stroke="#d1d9e0"/><circle cx="17" cy="17" r="4" fill="#c2410c"/><text x="28" y="22" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#1f2328">Azure<tspan font-weight="400" fill="#59636e"> · preview</tspan></text></g><g class="chip c2" transform="translate(378,0)"><rect width="224" height="34" rx="17" fill="#eef1f4" stroke="#d1d9e0"/><circle cx="17" cy="17" r="4" fill="#c2410c"/><text x="28" y="22" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#1f2328">Google Cloud<tspan font-weight="400" fill="#59636e"> · preview</tspan></text></g></g>
+<g class="tag" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="17" fill="#59636e">
+  <text x="34" y="156">Find the waste on your cloud bill,</text>
+  <text x="34" y="180">fix it safely, prove what you saved.</text>
+</g>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5">
+  <g class="chip c0" transform="translate(34,212)"><rect width="164" height="28" rx="4" fill="#f6f8fa" stroke="#d0d7de"/><rect x="10" y="11" width="6" height="6" rx="1" fill="#ea580c"/><text x="24" y="18.5" font-weight="600" fill="#1f2328">AWS<tspan font-weight="400" fill="#59636e"> · Free, Pro, Team</tspan></text></g>
+  <g class="chip c1" transform="translate(206,212)"><rect width="124" height="28" rx="4" fill="#f6f8fa" stroke="#d0d7de"/><rect x="10" y="11" width="6" height="6" rx="1" fill="#ea580c"/><text x="24" y="18.5" font-weight="600" fill="#1f2328">Azure<tspan font-weight="400" fill="#59636e"> · preview</tspan></text></g>
+  <g class="chip c2" transform="translate(338,212)"><rect width="180" height="28" rx="4" fill="#f6f8fa" stroke="#d0d7de"/><rect x="10" y="11" width="6" height="6" rx="1" fill="#ea580c"/><text x="24" y="18.5" font-weight="600" fill="#1f2328">Google Cloud<tspan font-weight="400" fill="#59636e"> · preview</tspan></text></g>
+</g>
+
+<!-- example run -->
+<g class="panel">
+  <rect x="530" y="22" width="328" height="226" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="846" y="40" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" fill="#59636e">example numbers</text>
+</g>
+<g clip-path="url(#typing)">
+  <text x="548" y="51" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="13" fill="#1f2328"><tspan fill="#c2410c">$</tspan> costhound</text>
+</g>
+<rect class="cursor" x="548" y="40" width="7" height="14" fill="#ea580c" fill-opacity="0.85">
+  <animate attributeName="x" begin="0.6s" dur="0.8s" values="548;638" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines="0.4 0 0.6 1"/>
+</rect>
+<text class="meta" x="548" y="74" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">17 regions · read-only</text>
+<rect x="548" y="84" width="292" height="3" rx="1.5" fill="#d0d7de"/>
+<rect class="scan" x="548" y="84" width="292" height="3" rx="1.5" fill="#ea580c"/>
+<g class="total">
+  <text x="548" y="112" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">Estimated waste</text>
+  <text x="548" y="138" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="24" font-weight="700" fill="#1f2328">$1,248.20<tspan font-size="13" font-weight="400" fill="#59636e"> / month</tspan></text>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="11.5">
+  <g class="r0"><rect x="548" y="153" width="3" height="30" rx="1" fill="#ea580c"/><text x="559" y="164" fill="#1f2328"><tspan font-weight="700">$584.00/mo</tspan>  orders-db</text><text x="559" y="179" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">RDS extended support · fix: upgrade to 8.4</text></g>
+  <g class="r1"><rect x="548" y="191" width="3" height="30" rx="1" fill="#ea580c"/><text x="559" y="202" fill="#1f2328"><tspan font-weight="700">$250.00/mo</tspan>  vol-0a1b2c3d4e5f</text><text x="559" y="217" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">Unattached EBS volume · snapshot, delete, verify</text></g>
+</g>
+<text class="saved" x="548" y="239" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#1a7f37">✓ $702.40 saved so far</text>
 </svg>

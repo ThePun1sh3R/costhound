@@ -1,15 +1,34 @@
-# costhound
-
-costhound runs read-only on your machine, finds AWS resources you pay for and don't use, and estimates the waste in dollars. Pro adds Azure and Google Cloud.
-
-[Website](https://costhound.dev) · [Live demo report](https://costhound.dev/demo.html) · [Pricing](https://costhound.dev/pricing)
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-    <img src="docs/assets/banner-light.svg" width="880" alt="costhound cloud cost report">
+    <img src="docs/assets/banner-light.svg" width="880" alt="costhound: find the waste on your cloud bill, fix it safely, prove what you saved">
   </picture>
 </p>
+
+<p align="center">
+  <a href="https://github.com/ThePun1sh3R/costhound/releases"><img src="https://img.shields.io/github/v/release/ThePun1sh3R/costhound?style=flat-square&color=fb923c&label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/github/go-mod/go-version/ThePun1sh3R/costhound?style=flat-square&logo=go&logoColor=white" alt="Go version">
+  <img src="https://img.shields.io/badge/scans-read--only-2ea44f?style=flat-square" alt="Read-only scans">
+  <img src="https://img.shields.io/badge/telemetry-none-2ea44f?style=flat-square" alt="No telemetry">
+  <img src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-57606a?style=flat-square" alt="Linux, macOS, Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/free%20code-MIT-57606a?style=flat-square" alt="MIT license for the free code"></a>
+</p>
+
+<p align="center">
+  costhound runs read-only on your machine, finds AWS resources you pay for and don't use,<br>
+  and estimates the waste in dollars. Pro adds Azure and Google Cloud.
+</p>
+
+<p align="center">
+  <a href="https://costhound.dev"><b>Website</b></a> ·
+  <a href="https://costhound.dev/demo.html"><b>Live demo report</b></a> ·
+  <a href="https://costhound.dev/pricing"><b>Pricing</b></a> ·
+  <a href="docs/usage.md"><b>Docs</b></a>
+</p>
+
+| 🔍 Scan | 💲 Price | 🧰 Fix | ✅ Prove |
+|---|---|---|---|
+| Read-only API calls, on your own machine. | From the cloud's own price list. | A fix command for every finding. Pro writes scripts that back up, verify and roll back. | Pro and Team: the next scan confirms each fix and counts the saving once. |
 
 ## Install
 
