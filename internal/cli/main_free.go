@@ -24,9 +24,12 @@ import (
 const proOnly = "is in the official costhound release (Pro/Team), not in builds from source"
 const proOnlyPlural = "are in the official costhound release (Pro/Team), not in builds from source"
 
+// cloudProOnly is shown when a free build is asked to scan Azure or GCP.
+const cloudProOnly = "costhound: Azure and GCP are Pro features. See " + license.RenewURL + "."
+
 func run(args []string) int {
 	if len(args) > 0 && (args[0] == "azure" || args[0] == "gcp") {
-		fmt.Fprintln(os.Stderr, "costhound: Azure and GCP are Pro/Team features, not in builds from source.")
+		fmt.Fprintln(os.Stderr, cloudProOnly)
 		return 2
 	}
 	return runDefault(args)

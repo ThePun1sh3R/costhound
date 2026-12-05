@@ -108,9 +108,7 @@ func resolveBuyAccounts(ctx context.Context, profile string, org bool) ([]string
 	if err != nil {
 		return nil, errors.New(configHelp(err))
 	}
-	if cfg.Region == "" {
-		cfg.Region = "us-east-1"
-	}
+	applyAWSRegion(&cfg, "")
 	who, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 	if err != nil {
 		return nil, errors.New(loginHelp(err))

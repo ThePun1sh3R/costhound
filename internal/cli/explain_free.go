@@ -18,11 +18,9 @@ func historyDirLabel(dir string) string {
 // Free/source builds have no Azure/GCP fix bundles.
 func explainFixHint(string) string { return "" }
 
-const cloudExplainProOnly = "costhound: Azure and GCP are Pro/Team features, not in builds from source."
-
 // explainCloudFromJSON: source builds cannot explain Azure/GCP findings.
 func explainCloudFromJSON(_ []byte, _ string, _ io.Writer) int {
-	fmt.Fprintln(os.Stderr, cloudExplainProOnly)
+	fmt.Fprintln(os.Stderr, cloudProOnly)
 	return 2
 }
 

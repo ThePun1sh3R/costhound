@@ -215,9 +215,7 @@ func runDefault(args []string) int {
 		fmt.Fprintln(os.Stderr, configHelp(err))
 		return 1
 	}
-	if cfg.Region == "" {
-		cfg.Region = "us-east-1"
-	}
+	applyAWSRegion(&cfg, *regionsFlag)
 	// Every client made from cfg from here on records its calls, refuses
 	// writes and secret reads, and names this run in its user agent.
 	run := runlog.New()

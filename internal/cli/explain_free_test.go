@@ -31,7 +31,7 @@ func TestExplainAzureGCPFreeBuildMessage(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit %d, want 2", code)
 	}
-	if !strings.Contains(errBuf.String(), "Azure and GCP are Pro/Team features") {
+	if !strings.Contains(errBuf.String(), "Azure and GCP are Pro features") || !strings.Contains(errBuf.String(), "https://costhound.dev") {
 		t.Fatalf("free message missing:\n%s", errBuf.String())
 	}
 	if out.Len() != 0 {
