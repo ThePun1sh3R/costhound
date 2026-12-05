@@ -90,12 +90,16 @@ Resources:
                   - ecr:GetLifecyclePolicy
                   - lambda:ListFunctions
                   - s3:ListAllMyBuckets
+                  - s3:ListBucketMultipartUploads
+                  - s3:ListMultipartUploadParts
+                  - s3:ListBucketVersions
                   - s3:GetBucketLocation
                   - s3:GetLifecycleConfiguration
                   - s3:GetIntelligentTieringConfiguration
                   - s3:GetMetricsConfiguration
                   - s3:GetBucketVersioning
                   - s3:GetBucketObjectLockConfiguration
+                  - pricing:GetProducts
                   - elasticache:DescribeCacheClusters
                   - dynamodb:ListTables
                   - dynamodb:DescribeTable
@@ -165,7 +169,6 @@ Resources:
                   - compute-optimizer:GetECSServiceRecommendations
                   - compute-optimizer:GetIdleRecommendations
                   - organizations:ListAccounts
-                  - pricing:GetProducts
                   - dms:DescribeReplicationInstances
                   - dms:DescribeReplicationTasks
                   - dms:DescribeReplicationConfigs

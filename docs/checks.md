@@ -34,8 +34,8 @@
 | aws | `rds-graviton` | free | RDS databases that could run on Graviton | live list price | no |
 | aws | `rds-old-class` | free | RDS databases on previous-generation classes | live list price | no |
 | aws | `rds-orphan-snapshot` | free | RDS snapshots of deleted databases | live list price | no |
-| aws | `s3-abort-mpu` | free | Buckets that keep failed uploads forever | unpriced | yes |
-| aws | `s3-versions-no-expiry` | free | Versioned buckets that keep every old version | unpriced | no |
+| aws | `s3-abort-mpu` | free | Buckets that keep failed uploads forever | live list price | yes |
+| aws | `s3-versions-no-expiry` | free | Versioned buckets that keep every old version | live list price | no |
 | aws | `stopped-instance` | free | Stopped instances still paying for disks | live list price | yes |
 | aws | `unattached-ebs` | free | Unattached EBS volumes | live list price | yes |
 | aws | `unused-ami` | free | AMIs nobody launches | live list price | no |

@@ -189,6 +189,14 @@ type Bucket struct {
 	MFADelete         bool   // MFA Delete is on: S3 runs no lifecycle rules on the bucket
 	ExpiresNoncurrent bool   // an enabled rule expires noncurrent versions (or the rules couldn't be read)
 	ObjectLock        string // "Enabled", "" (none), "?" (unread); read only for versioned buckets that keep every version
+
+	IncompleteUploadStorage, NoncurrentVersionStorage S3RetainedStorage
+}
+
+// KeepsNoncurrentVersions reports whether the bucket is versioned and lacks
+// an enabled expiration rule for old versions.
+func (b Bucket) KeepsNoncurrentVersions() bool {
+	return (b.Versioning == "Enabled" || b.Versioning == "Suspended") && !b.ExpiresNoncurrent
 }
 
 func loadExtras(ctx context.Context, r *Region, c Clients, skip func(string, error)) {
@@ -450,7 +458,7 @@ func loadVersioning(ctx context.Context, b *Bucket, c S3API, skips *[]Skip) {
 		return
 	}
 	b.Versioning, b.MFADelete = string(v.Status), v.MFADelete == s3types.MFADeleteStatusEnabled
-	if (b.Versioning != "Enabled" && b.Versioning != "Suspended") || b.ExpiresNoncurrent {
+	if !b.KeepsNoncurrentVersions() {
 		return
 	}
 	ol, err := c.GetObjectLockConfiguration(ctx, &s3.GetObjectLockConfigurationInput{Bucket: aws.String(b.Name)})

@@ -817,6 +817,42 @@ func TestS3NoAbortMPU(t *testing.T) {
 	}
 }
 
+func TestS3RetainedStorageFindingPrices(t *testing.T) {
+	const gib = 1 << 30
+	r := &inventory.Region{Name: "eu-west-1", Buckets: []inventory.Bucket{
+		{Name: "bare", Versioning: "Enabled"},
+		{Name: "rules", HasLifecycle: true, IncompleteUploadStorage: inventory.S3RetainedStorage{Incomplete: true}},
+		{Name: "empty", AbortsMPU: true},
+	}}
+	before := S3NoAbortMPU(r, opts())
+	if len(before) != 2 {
+		t.Fatalf("findings with no known sizes: %+v", before)
+	}
+	for _, finding := range before {
+		if finding.Priced || finding.MonthlyUSD != 0 || len(finding.Evidence) != 0 {
+			t.Errorf("finding with no known sizes: %+v", finding)
+		}
+	}
+	r.Buckets[0].IncompleteUploadStorage = inventory.S3RetainedStorage{
+		Bytes: 2 * gib, PricedBytes: 2 * gib, MonthlyUSD: 0.067, Capped: true,
+	}
+	r.Buckets[0].NoncurrentVersionStorage = inventory.S3RetainedStorage{
+		Bytes: 4 * gib, PricedBytes: 4 * gib, MonthlyUSD: 0.124, Capped: true,
+	}
+	uploads := S3NoAbortMPU(r, opts())
+	if f := uploads[0]; f.Key != before[0].Key || !f.Priced || f.MonthlyUSD != 0.067 ||
+		!strings.Contains(f.Detail, "at least $0.06/month") || !strings.Contains(strings.Join(f.Evidence, " "), "2147483648 bytes before the 20-call") {
+		t.Errorf("capped upload finding: %+v", f)
+	}
+	if f := uploads[1]; f.Priced || f.MonthlyUSD != 0 || f.Detail != before[1].Detail {
+		t.Errorf("denied upload finding: %+v", f)
+	}
+	if f := S3VersionsNoExpiry(r, opts())[0]; !f.Priced || f.MonthlyUSD != 0.124 ||
+		!strings.Contains(f.Detail, "at least $0.12/month") || !strings.Contains(strings.Join(f.Evidence, " "), "4294967296 bytes before the 20-call") {
+		t.Errorf("capped version finding: %+v", f)
+	}
+}
+
 func TestPaidS3Endpoint(t *testing.T) {
 	got := byResource(PaidS3Endpoint(fixture(), opts()))
 	if len(got) != 1 {

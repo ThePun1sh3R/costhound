@@ -19,7 +19,7 @@ import (
 )
 
 // PriceNote is printed with every report.
-const PriceNote = "Prices are approximate us-east-1 list prices; most other regions cost the same or up to ~20% more."
+const PriceNote = "Built-in prices are approximate us-east-1 list prices. The S3 lifecycle checks can use regional storage rates."
 
 // SafetyNote is printed with every text report.
 const SafetyNote = "costhound only reads your account and never changes anything. The fix commands are for you to review and run."

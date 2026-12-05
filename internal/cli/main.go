@@ -560,7 +560,8 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 				} else {
 					inv = inventory.Load(ctx, region, account, clients)
 				}
-				inv.Buckets = buckets.by[region]
+				inv.Buckets = slices.Clone(buckets.by[region])
+				inventory.LoadS3RetainedStorage(ctx, inv, s3.NewFromConfig(c), priceList)
 				loadPaid(ctx, c, inv, o, account, priceList) // paid plans: usage, the Price List, commitments
 				f := checks.Run(inv, o)
 				cl := checks.Cliffs(inv, o)

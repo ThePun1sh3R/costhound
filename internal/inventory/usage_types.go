@@ -106,17 +106,18 @@ type S3StandardUsage struct {
 // S3ColdStandard is s3-cold-standard-bucket's evidence: a whole-bucket request
 // metrics configuration whose GetRequests stayed at zero for S3ColdDays.
 type S3ColdStandard struct {
-	FilterID      string    // the metrics configuration's Id (the FilterId dimension)
-	From          time.Time // the window's first day
-	Unknown       bool      // a configuration or metric read failed, or the metrics don't cover the window
-	Gets          float64   // GetRequests over the window
-	Objects       float64   // NumberOfObjects, all storage types
-	EligibleBytes float64   // Standard bytes minus 128 KiB per object: at least this much can tier down
-	StandardUSD   float64   // the eligible bytes' monthly Standard cost, at the bucket's top tiers
-	MonthlyUSD    float64
-	Priced        bool
-	Unpriced      string // why there is no price
-	Rates         S3ColdRates
+	FilterID                string    // the metrics configuration's Id (the FilterId dimension)
+	From                    time.Time // the window's first day
+	Unknown                 bool      // a configuration or metric read failed, or the metrics don't cover the window
+	Gets                    float64   // GetRequests over the window
+	Objects                 float64   // NumberOfObjects, all storage types
+	NoncurrentStandardBytes float64   // Standard bytes already counted by the version expiry finding
+	EligibleBytes           float64   // remaining Standard bytes minus 128 KiB per object
+	StandardUSD             float64   // the eligible bytes' monthly Standard cost, at the bucket's top tiers
+	MonthlyUSD              float64
+	Priced                  bool
+	Unpriced                string // why there is no price
+	Rates                   S3ColdRates
 }
 
 // S3ColdRates are per unit as the AWS Price List lists them.

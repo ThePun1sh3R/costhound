@@ -27,11 +27,15 @@
         "ecr:DescribeImages",
         "ecr:GetLifecyclePolicy",
         "s3:ListAllMyBuckets",
+        "s3:ListBucketMultipartUploads",
+        "s3:ListMultipartUploadParts",
+        "s3:ListBucketVersions",
         "s3:GetBucketLocation",
         "s3:GetLifecycleConfiguration",
         "s3:GetIntelligentTieringConfiguration",
         "s3:GetBucketVersioning",
         "s3:GetBucketObjectLockConfiguration",
+        "pricing:GetProducts",
         "elasticache:DescribeCacheClusters",
         "dynamodb:ListTables",
         "dynamodb:DescribeTable",
@@ -109,7 +113,6 @@
         "compute-optimizer:GetECSServiceRecommendations",
         "compute-optimizer:GetIdleRecommendations",
         "organizations:ListAccounts",
-        "pricing:GetProducts",
         "transfer:ListServers",
         "transfer:ListUsers",
         "appstream:DescribeFleets",
@@ -177,7 +180,6 @@
       "Resource": "*"
     },
     {
-      "Sid": "CosthoundApiGatewayListReadOnly",
       "Effect": "Allow",
       "Action": [
         "apigateway:GET"
@@ -187,7 +189,6 @@
       ]
     },
     {
-      "Sid": "OnlyThroughEC2AMIReferenceCheck",
       "Effect": "Allow",
       "Action": [
         "ec2:DescribeLaunchTemplates",

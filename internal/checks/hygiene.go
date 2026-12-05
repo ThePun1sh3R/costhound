@@ -2,6 +2,7 @@ package checks
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -235,14 +236,17 @@ func LambdaOnX86(r *inventory.Region, o Options) []Finding {
 // don't show up in a normal object listing. One finding per region.
 func S3NoAbortMPU(r *inventory.Region, o Options) []Finding {
 	var bare, withRules []string
+	var bareStorage, rulesStorage inventory.S3RetainedStorage
 	for _, b := range r.Buckets {
 		if b.AbortsMPU {
 			continue
 		}
 		if b.HasLifecycle {
 			withRules = append(withRules, b.Name)
+			addS3RetainedStorage(&rulesStorage, b.IncompleteUploadStorage)
 		} else {
 			bare = append(bare, b.Name)
+			addS3RetainedStorage(&bareStorage, b.IncompleteUploadStorage)
 		}
 	}
 	var out []Finding
@@ -256,16 +260,18 @@ func S3NoAbortMPU(r *inventory.Region, o Options) []Finding {
 			}
 			fix = append(fix, fmt.Sprintf(`aws s3api put-bucket-lifecycle-configuration --region %s --bucket %s --lifecycle-configuration '{"Rules":[{"ID":"abort-incomplete-uploads","Status":"Enabled","Filter":{},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":7}}]}'`, r.Name, b))
 		}
-		out = append(out, Finding{
+		f := Finding{
 			Check: "s3-abort-mpu", Region: r.Name, Key: "buckets-without-rules", Resource: fmt.Sprintf("%d bucket(s) with no lifecycle rules", len(bare)),
 			Detail: listSome(bare, 5) + ": parts of failed multipart uploads are billed forever and don't show in normal listings",
 			Fix:    fix,
 			Facts:  facts("buckets", strings.Join(bare, " "), "has_rules", "false"),
-		})
+		}
+		applyS3RetainedStorage(&f, bareStorage, "S3 ListMultipartUploads and ListParts")
+		out = append(out, f)
 	}
 	if len(withRules) > 0 {
 		sort.Strings(withRules)
-		out = append(out, Finding{
+		f := Finding{
 			Check: "s3-abort-mpu", Region: r.Name, Key: "buckets-rules-without-abort", Resource: fmt.Sprintf("%d bucket(s) whose rules don't abort failed uploads", len(withRules)),
 			Detail: listSome(withRules, 5) + ": they have lifecycle rules, but none cleans up incomplete multipart uploads",
 			Fix: []string{
@@ -273,7 +279,9 @@ func S3NoAbortMPU(r *inventory.Region, o Options) []Finding {
 				fmt.Sprintf("aws s3api get-bucket-lifecycle-configuration --region %s --bucket %s > rules.json", r.Name, withRules[0]),
 			},
 			Facts: facts("buckets", strings.Join(withRules, " "), "has_rules", "true"),
-		})
+		}
+		applyS3RetainedStorage(&f, rulesStorage, "S3 ListMultipartUploads and ListParts")
+		out = append(out, f)
 	}
 	return out
 }
@@ -281,13 +289,12 @@ func S3NoAbortMPU(r *inventory.Region, o Options) []Finding {
 // S3VersionsNoExpiry finds versioned buckets (versioning on, or suspended
 // with the versions it made still there) with no lifecycle rule that expires
 // noncurrent versions: every overwrite and delete keeps the old copy, billed
-// forever. Unpriced: the size of old versions isn't readable through the API
-// without S3 Inventory or a Storage Lens export.
+// forever.
 func S3VersionsNoExpiry(r *inventory.Region, o Options) []Finding {
 	const rule = `{"ID":"expire-old-versions","Status":"Enabled","Filter":{},"NoncurrentVersionExpiration":{"NoncurrentDays":30,"NewerNoncurrentVersions":3}}`
 	var out []Finding
 	for _, b := range r.Buckets {
-		if (b.Versioning != "Enabled" && b.Versioning != "Suspended") || b.ExpiresNoncurrent {
+		if !b.KeepsNoncurrentVersions() {
 			continue
 		}
 		f := Finding{
@@ -299,7 +306,10 @@ func S3VersionsNoExpiry(r *inventory.Region, o Options) []Finding {
 		if b.Versioning == "Suspended" {
 			f.Detail = "bucket with versioning suspended that still keeps every old version it made, with no rule to expire them"
 		}
-		f.Detail += " (unpriced: their size isn't readable without S3 Inventory or a Storage Lens export)"
+		applyS3RetainedStorage(&f, b.NoncurrentVersionStorage, "S3 ListObjectVersions (noncurrent versions)")
+		if !f.Priced {
+			f.Detail += " (unpriced: no noncurrent version bytes could be priced)"
+		}
 		fix := []string{"# expiring old versions deletes them for good: this rule keeps the 3 newest old versions of each object and expires the rest 30 days after they're replaced"}
 		if b.HasLifecycle {
 			fix = append(fix, "# put-bucket-lifecycle-configuration REPLACES all rules: read them, add this rule, then put them all back",
@@ -321,6 +331,38 @@ func S3VersionsNoExpiry(r *inventory.Region, o Options) []Finding {
 		out = append(out, f)
 	}
 	return out
+}
+
+func addS3RetainedStorage(total *inventory.S3RetainedStorage, storage inventory.S3RetainedStorage) {
+	total.Bytes += storage.Bytes
+	total.PricedBytes += storage.PricedBytes
+	total.PricedStandardBytes += storage.PricedStandardBytes
+	total.MonthlyUSD += storage.MonthlyUSD
+	total.Capped = total.Capped || storage.Capped
+	total.Incomplete = total.Incomplete || storage.Incomplete
+}
+
+func applyS3RetainedStorage(f *Finding, storage inventory.S3RetainedStorage, source string) {
+	if storage.Bytes > 0 || storage.Capped {
+		evidence := fmt.Sprintf("%s counted %d bytes", source, storage.Bytes)
+		if storage.PricedBytes < storage.Bytes {
+			evidence += fmt.Sprintf(" (%d bytes with a known storage rate)", storage.PricedBytes)
+		}
+		if storage.Capped {
+			evidence += fmt.Sprintf(" before the %d-call per-bucket limit", inventory.S3StorageListLimit)
+		}
+		f.Evidence = append(f.Evidence, evidence)
+	}
+	if storage.MonthlyUSD <= 0 {
+		return
+	}
+	f.MonthlyUSD, f.Priced = storage.MonthlyUSD, true
+	if storage.Capped || storage.Incomplete {
+		// Round the displayed lower bound down to whole cents.
+		f.Detail += fmt.Sprintf(". Counted storage costs at least $%.2f/month at S3 list rates", math.Floor(storage.MonthlyUSD*100)/100)
+	} else {
+		f.Detail += fmt.Sprintf(". Counted storage costs about $%.2f/month at S3 list rates", storage.MonthlyUSD)
+	}
 }
 
 // shellQuote quotes a value for a POSIX shell when it needs it.

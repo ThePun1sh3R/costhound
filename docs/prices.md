@@ -1,6 +1,8 @@
 # How prices are estimated
 
-On the free plan, prices are us-east-1 on-demand list prices built into the tool; most other regions cost the same or up to about 20% more. Pro and Team read each scanned region's prices from the AWS Price List where they can, and use the built-in ones for the rest. Cost Optimization Hub findings use AWS's own estimate at your real prices. Snapshot storage is incremental, so a group of snapshots is priced only when every snapshot of that volume can be deleted. Use the numbers to rank where your money goes; your bill will differ.
+Most free checks use built-in us-east-1 on-demand list prices. Pro and Team read regional prices from the AWS Price List where available. Cost Optimization Hub findings use AWS's own estimate at your real prices. Snapshot storage is incremental, so a group of snapshots is priced only when every snapshot of that volume can be deleted.
+
+The S3 incomplete upload and old version checks use regional storage list prices on every plan. Each check reads at most 20 S3 list requests per bucket. The estimate covers the bytes counted at known rates. When the request limit leaves more bytes to read, the finding shows a lower bound. If the AWS Price List is unavailable, S3 Standard in us-east-1 can use the built-in rate.
 
 The Pro Spot check looks at tagged non-production Auto Scaling groups and EKS node groups. It compares each instance’s regional On-Demand rate with the highest Spot rate for its type and Availability Zone in the last seven days. That gives a savings floor for those seven days. Rates can change, and EC2 can interrupt Spot capacity with a two-minute notice.
 
