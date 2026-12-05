@@ -50,6 +50,7 @@
 | aws | `commitment-underused` | pro | Savings Plans and Reserved Instances paid for but not used | Cost Explorer (your bill) | no |
 | aws | `comprehend-idle-endpoint` | pro | Comprehend real-time endpoints with no requests | live list price | no |
 | aws | `compute-optimizer` | pro | AWS Compute Optimizer rightsizing (when the hub is off) | live list price | no |
+| aws | `cost-anomalies` | pro | Missing Cost Anomaly Detection monitors and recent cost anomalies | cost-only | no |
 | aws | `cost-hub` | pro | AWS Cost Optimization Hub: rightsize, idle, Graviton | live list price | no |
 | aws | `custom-metrics` | pro | CloudWatch custom metrics: where the monitoring bill comes from | cost-only | no |
 | aws | `data-transfer-spend` | pro | Data-transfer charges by kind and region, from your bill | cost-only | no |

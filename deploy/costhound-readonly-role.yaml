@@ -245,6 +245,8 @@ Resources:
                   - es:DescribeReservedInstances
                   - redshift:DescribeReservedNodes
                   - savingsplans:DescribeSavingsPlans
+                  - ce:GetAnomalyMonitors
+                  - ce:GetAnomalies
                   - ce:GetCostAndUsage
                   - ce:GetReservationUtilization
                   - ce:GetSavingsPlansUtilizationDetails

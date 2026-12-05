@@ -76,6 +76,7 @@ type Usage struct {
 	ComputeOptimizer       *ComputeOptimizer           // account-wide; only on the "global" pseudo-region (when the hub is off or unread)
 	CostExplorer           *CostExplorerUtilization    // account-wide; only on the "global" pseudo-region (Pro commitment-underused)
 	DataTransfer           *DataTransferSpend          // account-wide; only on the "global" pseudo-region (Pro data-transfer-spend)
+	CostAnomalies          *CostAnomalyDetection       // account-wide; only on the "global" pseudo-region (Pro cost-anomalies)
 
 	CacheExtendedPrices map[string]ExtendedPrice // ElastiCache node type -> extended-support $/node-hour (Price List)
 	TableActivity       map[string]float64       // DynamoDB table -> consumed read+write units over the window (table and indexes)

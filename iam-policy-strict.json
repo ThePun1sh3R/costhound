@@ -170,6 +170,8 @@
         "es:DescribeReservedInstances",
         "redshift:DescribeReservedNodes",
         "savingsplans:DescribeSavingsPlans",
+        "ce:GetAnomalyMonitors",
+        "ce:GetAnomalies",
         "elasticmapreduce:ListClusters",
         "memorydb:DescribeClusters",
         "lambda:ListProvisionedConcurrencyConfigs",

@@ -201,6 +201,7 @@ var noTagRef = map[string]string{
 	"backup-orphans":               "its resource is deleted",
 	"custom-metrics":               "a finding is about a metric namespace",
 	"data-transfer-spend":          "Cost Explorer rows come from the bill: a finding sums up a kind of transfer across a region",
+	CostAnomaliesCheck:             "Cost Explorer reports monitor coverage and anomalies across billing dimensions",
 	"cost-hub":                     "Cost Optimization Hub findings come from outside the region scan",
 	"compute-optimizer":            "Compute Optimizer findings come from outside the region scan",
 	"commitment-underused":         "Cost Explorer utilization rows come from the bill, not a resource scan",

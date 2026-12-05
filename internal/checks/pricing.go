@@ -24,6 +24,7 @@ var pricingMode = map[string]string{
 	"backup-orphans":          "regional snapshot or built-in backup rate",
 	"custom-metrics":          PriceCostOnly, // tiered monitoring cost, not a saving
 	"data-transfer-spend":     PriceCostOnly, // billed transfer cost from Cost Explorer, not a saving
+	CostAnomaliesCheck:        PriceCostOnly,
 	"commitment-underused":    "Cost Explorer (your bill)",
 }
 

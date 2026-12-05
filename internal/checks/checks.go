@@ -80,6 +80,8 @@ type Finding struct {
 	Preview bool `json:"preview,omitempty"`
 }
 
+const CostAnomaliesCheck = "cost-anomalies"
+
 // facts builds a Facts map from key/value pairs, leaving out empty values.
 func facts(kv ...string) map[string]string {
 	m := map[string]string{}
@@ -193,6 +195,7 @@ var All = []Check{
 	{"endpoint-extra-zones", "Interface endpoints in zones nothing in the VPC runs in", nil, license.PlanPro},
 	{"nat-share-nonprod", "Non-production NAT gateways cheaper to share with another zone", nil, license.PlanPro},
 	{"data-transfer-spend", "Data-transfer charges by kind and region, from your bill", nil, license.PlanPro},
+	{CostAnomaliesCheck, "Missing Cost Anomaly Detection monitors and recent cost anomalies", nil, license.PlanPro},
 	{"quiet-load-balancer", "Load balancers with targets but no traffic", nil, license.PlanPro},
 	{"eks-extended-support", "EKS clusters paying for extended support", nil, license.PlanPro},
 	{"rds-extended-support", "RDS and Aurora on engine versions past standard support", nil, license.PlanPro},

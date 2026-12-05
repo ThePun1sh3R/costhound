@@ -8,6 +8,12 @@ Every check runs free in the official release, on one AWS account, Azure subscri
 | **Azure** (preview) | 111 |
 | **Google Cloud** (preview) | 85 |
 | **Total** | 345 |
+| | Checks | Plans |
+|---|---|---|
+| **AWS** | 43 free, 104 more on Pro, 3 more on Team | Free, Pro, Team |
+| **Azure** (preview) | 108 | Pro, Team |
+| **Google Cloud** (preview) | 84 | Pro, Team |
+| **Total** | 342 | |
 
 | | Free | Pro | Team |
 |---|---|---|---|
@@ -17,6 +23,10 @@ Every check runs free in the official release, on one AWS account, Azure subscri
 | **Fixes** | | fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | verified savings ledger: each fix costhound confirms, counted once; monthly savings report | summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies, who created it (CloudTrail) | + one report for the whole AWS Organization, Terraform state mapping |
+| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 104 AWS checks that use billing and usage data: rightsizing, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer and cost anomalies<br>+ Azure (108 checks) and Google Cloud (84 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
+| **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
+| **Proves** | | verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | summed across the Organization |
+| **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
 | **Automation** | | | Slack summary, CI gate |
 | **Dashboard** | | | `costhound serve`: waste over time, new and fixed since the last run (localhost only) |
 | **Source** | official binary; `go install` builds the open-source 43 AWS checks (MIT) | official binary + license key | official binary + license key |
@@ -90,6 +100,7 @@ An AWS scan makes CloudWatch reads (GetMetricData, $0.01 per 1,000 metrics in US
 
 <details>
 <summary><b>Show the 103 more checks in the official release</b></summary>
+<summary><b>Show the 104 Pro checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -101,6 +112,7 @@ An AWS scan makes CloudWatch reads (GetMetricData, $0.01 per 1,000 metrics in US
 | Interface endpoints in zones nothing in the VPC runs in | An interface endpoint bills every hour for each zone it has a network interface in. Zones where nothing in the VPC runs can go, keeping at least two for availability |
 | Non-production NAT gateways cheaper to share with another zone | A zone's own NAT gateway bills hours and an IPv4 address every month. When a dev or test one moves so little that cross-zone transfer costs less, its subnets can use the VPC's busiest NAT |
 | Data-transfer charges by kind and region, from your bill | Where the data-transfer dollars of the last 30 days went, from Cost Explorer: inter-AZ, NAT gateway processing, internet and CloudFront egress, other regions, Transit Gateway and interface endpoint processing, per region from $25. Each names its top services, the busiest NAT gateways where CloudWatch already measured them, how much the findings above already price of it, and the steps for the rest. Billed cost to review, not added to the waste total (one Cost Explorer request, about $0.01; skipped with `-no-cost-explorer`) |
+| Missing Cost Anomaly Detection monitors and recent cost anomalies | Flags accounts that own no monitors and explains how to create one for free. An AWS Organizations management account may already monitor a member account's spending. Shows anomalies AWS last detected in the past 30 calendar days (UTC, including today) with at least $10 in cumulative impact and no `PLANNED_ACTIVITY` feedback. Includes dates, services, regions, usage types and linked accounts. Impact is excluded from the waste total and savings ledger. Each read stops after five pages. The estimate uses about $0.01 per HTTP attempt, including retries. `-no-cost-explorer` skips both reads. |
 | Load balancers with targets but no traffic | ALB/NLB with targets and no requests, redirects, connections or bytes in 14 days |
 | Interface and Gateway Load Balancer endpoints with no traffic | Endpoints that processed nothing: interface endpoints are billed $7.30/mo per AZ, Gateway Load Balancer endpoints $7.30/mo each (their fix lists the routes that target them, as comments) |
 | Log groups that ingest the most | Standard-class log groups that ingest 10 GB or more a month, and what the Essentials class (formerly Infrequent Access) saves on ingestion, or S3 for VPC flow logs |

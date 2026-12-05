@@ -741,6 +741,7 @@ func coverageFixture() *inventory.Region {
 			WindowStart: "2026-10-28", WindowEnd: "2026-11-27", TotalUSD: 2000,
 			Rows: []inventory.DataTransferRow{{Kind: "inter-az", Region: r.Name, UsageType: "EU-DataTransfer-Regional-Bytes", Service: "EC2 - Other", USD: 100, GB: 10000}},
 		}
+		r.Usage.CostAnomalies = &inventory.CostAnomalyDetection{NoMonitors: true}
 	}
 	return r
 }
