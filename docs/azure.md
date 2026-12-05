@@ -1,6 +1,7 @@
 # Azure setup (preview)
 
 Pro and Team can run 110 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
+Pro and Team can run 109 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -211,6 +212,10 @@ Idle findings take precedence. Estimates use 730 hours of Gen5 compute and inclu
 
 `azure-aks-nodepool-underused` flags running VMSS pools with the cluster autoscaler off and at least two regular (non-Spot) nodes when 14 days of hourly platform node CPU and memory metrics show a lower fixed count could cover peak use (with headroom for system reservations). Savings price removable nodes at pay-as-you-go VM rates; when `azure-aks-nodepool-previous-generation` also reports the pool, pricing uses that target size. Clusters flagged by `azure-empty-aks-standard` or `azure-idle-aks-cluster` are skipped. Fixes are review-only (pod requests are not visible). The ledger books when the pool is gone, node count is at or below `nodes_needed`, or the autoscaler is enabled.
 
+`azure-aks-overrequested` flags user pools whose pod requests fill at least 60% of allocatable CPU or memory in the busiest hour while both stay at or below half of their requests over 14 days. It resolves the Container Insights workspace from the AKS `omsagent` add-on. A fixed GET query reads `Perf` for `cpuRequestNanoCores`, `cpuUsageNanoCores`, `memoryRequestBytes`, `memoryWorkingSetBytes`, `cpuAllocatableNanoCores`, and `memoryAllocatableBytes`. It uses `KubeNodeInventory` and `KubePodInventory` to group by node pool and identify system-only workloads. Only pool aggregates are returned. Reader covers `Microsoft.OperationalInsights/workspaces/read` and `Microsoft.OperationalInsights/workspaces/query/read`. Missing or denied telemetry leaves the pool unjudged.
+
+The estimate adds 50% CPU and 25% memory headroom to peak use, caps scale-in at half the pool, and prices whole nodes above the autoscaler minimum at Retail Prices. System pools, system-only workloads, and pools at their autoscaler minimum are skipped. A same-pool underused, off-hours, or priced Spot finding, or a cluster idle finding, takes precedence. Confidence is low and fixes are review-only. The ledger books the observed node count reduction up to the estimate, or the full amount on deletion.
+
 `azure-aks-nodepool-off-hours` flags non-production AKS user pools backed by scale sets when the busiest node stays below the off-hours CPU limit for recurring stretches of at least six hours across four weeks. The estimate uses the pool's current node count and regional VM compute rate, with one hour per stretch reserved for startup. Retained managed OS disks keep billing. Fix comments show how to scale the user pool to zero and restore it from an Automation runbook or scheduled pipeline. The ledger verifies a listed count of zero or pool removal. Subscription Reader covers the scan's `Microsoft.ContainerService/managedClusters/read`, `Microsoft.Compute/skus/read` and `Microsoft.Insights/metrics/read` operations.
 
 `azure-aks-standard-tier-nonprod` flags running Standard Base-tier AKS clusters whose own tags mark them non-production, with one to nine running nodes across pools, and no protect or standby tags. It prices a lower bound on the Standard Uptime SLA cluster management fee minus the optional FreeTierInfrastructureCost meter when that rate exists in the region. Clusters already flagged by `azure-empty-aks-standard` or `azure-idle-aks-cluster` in the same scan are skipped. Downgrading to Free is review-only because it removes the financially backed uptime SLA. The ledger books when the cluster tier becomes Free or the cluster is deleted.
@@ -304,6 +309,7 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 
 <details>
 <summary><b>Show the 110 Azure checks</b></summary>
+<summary><b>Show the 109 Azure checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -361,6 +367,7 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 | AKS node pools on retiring VM sizes | Running VMSS node pools on sizes Microsoft announced for retirement when a cheaper same-shape v5 size fits; pool move is review-only |
 | AKS node pools with billable managed OS disks | Running VMSS pools on Managed OS disks when the node size fits the same ephemeral OS size on cache or temp disk |
 | Manually scaled AKS node pools with low CPU and memory use | Running VMSS pools with the autoscaler off whose 14-day node metrics show fewer nodes could carry peak use; savings are removable nodes at retail VM rates; review-only (requests not visible) |
+| AKS user node pools held by pod requests far above peak use | Container Insights aggregates show requests holding capacity that right-sized workloads could free |
 | Non-production AKS user node pools idle at the same hours every week | Four weeks of node CPU peaks show recurring idle stretches in non-production user pools. Estimates VM compute savings from scaling to zero on a schedule. |
 | Non-production AKS clusters on the paid Standard tier | Standard Base-tier clusters with non-production cluster tags and 1–9 running nodes; prices the Standard versus Free tier management gap |
 | Idle Event Hubs Premium namespaces | Premium Event Hubs namespaces with covered zero incoming and outgoing messages |

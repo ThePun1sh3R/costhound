@@ -156,6 +156,7 @@
 | azure | `azure-aks-nodepool-off-hours` | pro (preview) | Non-production AKS user node pools idle at the same hours every week | live list price | no |
 | azure | `azure-aks-nodepool-previous-generation` | pro (preview) | AKS node pools on VM sizes Microsoft is retiring, priced above a current same-shape size | live list price | no |
 | azure | `azure-aks-nodepool-underused` | pro (preview) | Manually scaled AKS node pools whose nodes use a small part of their CPU and memory | live list price | no |
+| azure | `azure-aks-overrequested` | pro (preview) | AKS user node pools held by pod requests far above peak use | live list price | no |
 | azure | `azure-aks-standard-tier-nonprod` | pro (preview) | Non-production AKS clusters on the paid Standard tier | live list price | no |
 | azure | `azure-amd-sibling-vm` | pro (preview) | Running Intel D- and E-series VMs whose AMD sibling with the same vCPUs and memory costs less | live list price | no |
 | azure | `azure-amd-sibling-vmss` | pro (preview) | Intel D- and E-series scale sets whose AMD sibling size costs less per instance | live list price | no |

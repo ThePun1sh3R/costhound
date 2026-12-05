@@ -78,6 +78,7 @@ Open `report.html` to sort and filter findings and see what each fix could save.
 | Free | 43 AWS checks, with text and JSON reports. |
 | Pro | 103 more AWS checks, 108 Azure and 85 Google Cloud checks in preview, HTML reports and fix bundles. |
 | Pro | 103 more AWS checks, 110 Azure and 84 Google Cloud checks in preview, HTML reports and fix bundles. |
+| Pro | 103 more AWS checks, 109 Azure and 84 Google Cloud checks in preview, HTML reports and fix bundles. |
 | Team | 3 more AWS checks, AWS Organization scans, a local dashboard and CI gates. |
 
 [Pricing](https://costhound.dev/pricing)
