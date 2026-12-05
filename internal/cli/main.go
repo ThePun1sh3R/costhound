@@ -149,7 +149,7 @@ func runDefault(args []string) int {
 	noHistory := fs.Bool("no-history", false, "Pro: don't save this run or compare it with the last one")
 	historyDir := fs.String("history-dir", "", "Pro: where runs are saved (default: <config dir>/costhound/runs)")
 	noFix := fs.Bool("no-fix", false, "hide the fix commands")
-	minUSD := fs.Float64("min-usd", 0.50, "hide priced findings below this many dollars a month; alarms, secrets, hosted zones and detailed monitoring count by their region's total (the report says how many it hid, by check)")
+	minUSD := fs.Float64("min-usd", 0.50, "hide priced findings below this many dollars a month; alarms, secrets, hosted zones, detailed monitoring and orphan backups count by their region's total (the report says how many it hid, by check)")
 	snapDays := fs.Int("snapshot-age", 90, "report snapshots, AMIs and RDS snapshots older than this many days")
 	stoppedDays := fs.Int("stopped-days", 7, "report instances stopped for at least this many days")
 	secretDays := fs.Int("secret-days", 90, "report secrets nobody has read for this many days")

@@ -3,14 +3,15 @@ package checks
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	backuptypes "github.com/aws/aws-sdk-go-v2/service/backup/types"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
-
-	"strconv"
 
 	"github.com/ThePun1sh3R/costhound/internal/inventory"
 	"github.com/ThePun1sh3R/costhound/internal/pricing"
@@ -627,9 +628,20 @@ func FastSnapshotRestore(r *inventory.Region, o Options) []Finding {
 
 // BackupOrphans lists AWS Backup recovery points of EBS volumes and EC2
 // instances that no longer exist. Keeping backups after a delete is often
-// the point, so they're shown with their size and cost but not added to the
-// waste total: the question is whether a retention rule should drop them.
+// the point: the finding is priced so a new user notices the bill, and the
+// question is whether a retention rule should drop them.
+//
+// BackupSizeInBytes is the provisioned volume size on every EBS/EC2 point,
+// while warm points are incremental snapshots: each vault is priced once at
+// its largest warm point ("up to"). Archived points are full copies and are
+// priced one by one.
 func BackupOrphans(r *inventory.Region, o Options) []Finding {
+	book := pb(r)
+	// A failed volume or instance read would make every point look orphaned.
+	read := map[string]bool{
+		"EBS": !slices.ContainsFunc(r.Skipped, func(s inventory.Skip) bool { return s.What == "ec2:DescribeVolumes" }),
+		"EC2": !slices.ContainsFunc(r.Skipped, func(s inventory.Skip) bool { return s.What == "ec2:DescribeInstances" }),
+	}
 	alive := map[string]bool{}
 	for _, v := range r.Volumes {
 		alive["volume/"+aws.ToString(v.VolumeId)] = true
@@ -640,33 +652,53 @@ func BackupOrphans(r *inventory.Region, o Options) []Finding {
 		}
 	}
 	type group struct {
-		vault         string
+		vaults        []string
 		points        int
-		bytes         int64
+		warm          map[string]int64 // vault -> largest warm point
+		airGapped     map[string]bool
+		coldBytes     int64
+		coldCost      float64
+		fallback      bool
 		oldest, newst *time.Time
 	}
 	groups := map[string]*group{}
 	var order []string
 	for _, p := range r.RecoveryPoints {
-		if p.ResourceType != "EBS" && p.ResourceType != "EC2" {
+		if !read[p.ResourceType] {
 			continue
 		}
 		_, res, ok := strings.Cut(p.ResourceArn, ":"+r.Name+":")
 		if !ok {
 			continue
 		}
-		_, res, _ = strings.Cut(res, ":") // drop the account: "volume/vol-..." or "instance/i-..."
+		acct, res, _ := strings.Cut(res, ":") // "volume/vol-..." or "instance/i-..."
+		if p.VaultAccount != "" && acct != p.VaultAccount {
+			continue // a copy from another account: its source isn't in this account's lists
+		}
 		if alive[res] {
 			continue
 		}
 		g, ok := groups[res]
 		if !ok {
-			g = &group{vault: p.Vault}
+			g = &group{warm: map[string]int64{}, airGapped: map[string]bool{}}
 			groups[res] = g
 			order = append(order, res)
 		}
 		g.points++
-		g.bytes += p.Bytes
+		if !slices.Contains(g.vaults, p.Vault) {
+			g.vaults = append(g.vaults, p.Vault)
+		}
+		airGapped := p.VaultType == backuptypes.VaultTypeLogicallyAirGappedBackupVault
+		size := max(0, p.Bytes)
+		if p.ResourceType == "EBS" && p.ArchiveOptIn && p.ColdAt != nil && !p.ColdAt.After(o.Now) {
+			rate, region := book.BackupStorageGBMonth(r.Name, airGapped, true)
+			g.coldBytes += size
+			g.coldCost += float64(size) / bytesPerGiB * rate
+			g.fallback = g.fallback || region != r.Name
+		} else {
+			g.warm[p.Vault] = max(g.warm[p.Vault], size)
+			g.airGapped[p.Vault] = airGapped
+		}
 		if g.oldest == nil || (p.Created != nil && p.Created.Before(*g.oldest)) {
 			g.oldest = p.Created
 		}
@@ -677,13 +709,29 @@ func BackupOrphans(r *inventory.Region, o Options) []Finding {
 	var out []Finding
 	for _, res := range order {
 		g := groups[res]
-		gb := float64(g.bytes) / bytesPerGiB
-		out = append(out, Finding{
+		slices.Sort(g.vaults)
+		bytes, cost := g.coldBytes, g.coldCost
+		for _, v := range g.vaults {
+			size, ok := g.warm[v]
+			if !ok {
+				continue
+			}
+			rate, region := book.BackupStorageGBMonth(r.Name, g.airGapped[v], false)
+			bytes += size
+			cost += float64(size) / bytesPerGiB * rate
+			g.fallback = g.fallback || region != r.Name
+		}
+		f := Finding{
 			Check: "backup-orphans", Region: r.Name, Resource: res + " (deleted)",
-			Detail: fmt.Sprintf("%d recovery point(s) in vault %s, %.0f GB, from %s to %s, for a resource that no longer exists: about %s a month. Keep them if you need them; otherwise give the backup plan a retention rule",
-				g.points, g.vault, gb, dateOf(g.oldest), dateOf(g.newst), money(gb*pricing.BackupEBSGBMonth)),
+			Detail: fmt.Sprintf("%d recovery point(s) in vault %s, up to %.0f GB stored, from %s to %s, for a resource that no longer exists: up to %s a month (incremental backups counted once per vault at the volume size, archived ones in full). Keep them if you need them; otherwise give the backup plan a retention rule",
+				g.points, strings.Join(g.vaults, ", "), float64(bytes)/bytesPerGiB, dateOf(g.oldest), dateOf(g.newst), money(cost)),
+			MonthlyUSD: cost, Priced: cost > 0,
 			Fix: []string{fmt.Sprintf("aws backup list-recovery-points-by-resource --region %s --resource-arn <arn of %s>", r.Name, res)},
-		})
+		}
+		if g.fallback {
+			f.Evidence = []string{"Uses built-in us-east-1 storage rates where regional rates are unavailable."}
+		}
+		out = append(out, f)
 	}
 	return out
 }

@@ -101,6 +101,7 @@ type Tail struct {
 	EMRCompute          []EMRCompute
 	EMRListed           bool               // ListClusters succeeded this scan
 	EMRIdle             map[string]float64 // EMR cluster -> IsIdle summed over the window (1 per idle 5-minute check)
+	EMRAutoTermShare    map[string]float64 // EMR cluster -> window share idle past the policy timeout
 	EMRSamples          map[string]float64 // EMR cluster -> IsIdle checks over the window
 	EMRAutoIdle         map[string]float64 // EMR cluster -> AutoTerminationIsClusterIdle summed (with an auto-termination policy only)
 	EMRAutoSamples      map[string]float64 // EMR cluster -> AutoTerminationIsClusterIdle samples

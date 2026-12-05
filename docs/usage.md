@@ -39,7 +39,7 @@ costhound serve                              # Team: local dashboard on http://1
 | `-check` | off | verify AWS access only (read-only; no findings) |
 | `-json` | off | JSON output |
 | `-no-fix` | off | hide fix commands |
-| `-min-usd` | 0.50 | hide priced findings under this many dollars a month. Orphan alarms, unused secrets, empty hosted zones and EC2 detailed monitoring count by their region's total, so 200 alarms at $0.10 show. The report says how many it hid and what they cost together, by check, and a hidden finding is never counted as fixed |
+| `-min-usd` | 0.50 | hide priced findings under this many dollars a month. Orphan alarms, unused secrets, empty hosted zones, EC2 detailed monitoring and orphan backups count by their region's total, so 200 alarms at $0.10 show. The report says how many it hid and what they cost together, by check, and a hidden finding is never counted as fixed |
 | `-snapshot-age` | 90 | age, in days, before a snapshot, AMI or RDS snapshot is reported |
 | `-stopped-days` | 7 | days stopped before an instance is reported |
 | `-secret-days` | 90 | days without a read before a secret is reported |

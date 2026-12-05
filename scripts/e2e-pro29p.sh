@@ -14,8 +14,8 @@
 
   # --- backup-orphans (hygiene.go): EBS/EC2 recovery points whose ResourceArn
   # names a volume/instance not in the region's live lists. Status COMPLETED.
-  # Unpriced by design (PriceCostOnly; no MonthlyUSD). Moto has no recovery
-  # points: PYMOTO seeds ListRecoveryPointsByBackupVault for e2e-pro29p- vaults.
+  # Priced from BackupSizeInBytes × warm/cold AWS Backup GB-month. Moto has no
+  # recovery points: PYMOTO seeds ListRecoveryPointsByBackupVault for e2e-pro29p- vaults.
   vault_name=e2e-pro29p-vault
   p29 backup create-backup-vault --backup-vault-name "$vault_name" \
     --backup-vault-tags e2e-fixture=pro29p > /dev/null
@@ -255,13 +255,13 @@ checks = {}
 
 orig_backup = one(before, "backup-orphans", backup_key)
 checks["backup-orphans"] = (backup_key, orig_backup)
-# Cost-only: hygiene.go emits no MonthlyUSD/Priced; pricing.go PriceCostOnly.
-if orig_backup.get("priced") or (orig_backup.get("monthly_usd") or 0) != 0:
-    fail(f"backup-orphans must be unpriced/cost-only: {orig_backup}", before)
+# 10 GiB warm × BackupEBSGBMonth $0.05 = $0.50.
+backup_amt = 10 * BACKUP_GB_MONTH
+if not orig_backup.get("priced") or not math.isclose(orig_backup.get("monthly_usd", 0), backup_amt, abs_tol=0.01):
+    fail(f"backup-orphans amount want {backup_amt:.2f} got {orig_backup.get('monthly_usd')}", before)
 detail = orig_backup.get("detail") or ""
 if vault_name not in detail:
     fail(f"backup-orphans detail missing vault {vault_name!r}: {detail}", before)
-# Detail uses %.0f GB from bytes/GiB and money(gb*BackupEBSGBMonth=$0.50).
 if "10 GB" not in detail or "$0.50" not in detail:
     fail(f"backup-orphans detail size/cost: {detail}", before)
 
@@ -338,8 +338,8 @@ for check, (_key, orig) in checks.items():
     if not any(d.get("id") == orig.get("id") for d in resolved):
         fail(f"fixed {check}: missing from diff.resolved", fixed)
 
-# ledger_pro.go:157 — !Priced or MonthlyUSD<=0 never books (backup-orphans).
-priced = ("orphan-alarm", "idle-fsx", "ec2-graviton")
+# All four findings are priced and book once with their original amounts.
+priced = ("backup-orphans", "orphan-alarm", "idle-fsx", "ec2-graviton")
 entries = json.loads((output / "history" / before["account"] / "ledger.json").read_text())
 booked = {e["check"]: e for e in entries if e.get("check") in priced}
 if set(booked) != set(priced):
@@ -352,8 +352,6 @@ for check, e in booked.items():
         f.get("monthly_usd"),
     ):
         fail(f"ledger mismatch {check}: {e} vs {f}", fixed)
-if any(e.get("check") == "backup-orphans" for e in entries):
-    fail("ledger must not book backup-orphans (cost-only / unpriced)", fixed)
 if fixed.get("ledger", {}).get("this_run_fixes", 0) != len(priced):
     fail(f"fixed: ledger must book {len(priced)} priced fixes", fixed)
 

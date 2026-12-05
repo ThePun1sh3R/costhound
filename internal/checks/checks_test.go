@@ -979,12 +979,94 @@ func TestFastSnapshotRestore(t *testing.T) {
 func TestBackupOrphans(t *testing.T) {
 	got := byResource(BackupOrphans(fixture(), opts()))
 	f, ok := got["volume/vol-gone (deleted)"]
-	if len(got) != 1 || !ok || f.Priced {
-		t.Fatalf("want only vol-gone, unpriced: %v", got)
+	want := 100 * pricing.BackupEBSGBMonth // 100 and 20 GiB warm points: incremental, priced once at the largest
+	if len(got) != 1 || !ok {
+		t.Fatalf("want only vol-gone: %v", got)
 	}
-	if !strings.Contains(f.Detail, "2 recovery point(s)") || !strings.Contains(f.Detail, "120 GB") || !strings.Contains(f.Detail, "$6") {
+	wantUSD(t, f, want)
+	if !strings.Contains(f.Detail, "2 recovery point(s)") || !strings.Contains(f.Detail, "up to 100 GB") || !strings.Contains(f.Detail, "$5") {
 		t.Errorf("detail = %s", f.Detail)
 	}
+
+	r := fixture()
+	coldAt := now.Add(-24 * time.Hour)
+	r.RecoveryPoints = []inventory.RecoveryPoint{
+		{Vault: "Default", ResourceType: "EBS", ResourceArn: "arn:aws:ec2:eu-west-1:123456789012:volume/vol-gone",
+			Bytes: int64(bytesPerGiB), Created: ago(10), ColdAt: &coldAt, ArchiveOptIn: true},
+		{Vault: "Default", ResourceType: "EBS", ResourceArn: "arn:aws:ec2:eu-west-1:123456789012:volume/vol-gone",
+			Bytes: int64(bytesPerGiB), Created: ago(5)},
+	}
+	got = byResource(BackupOrphans(r, opts()))
+	f = got["volume/vol-gone (deleted)"]
+	wantUSD(t, f, pricing.BackupEBSGBMonth+pricing.BackupEBSColdGBMonth)
+
+	// Without the archive opt-in AWS ignores the cold rule: both points stay warm.
+	r.RecoveryPoints[0].ArchiveOptIn = false
+	wantUSD(t, byResource(BackupOrphans(r, opts()))["volume/vol-gone (deleted)"], pricing.BackupEBSGBMonth)
+
+	// 35 daily points of a deleted 500 GiB volume: priced once, not 35 times.
+	r = fixture()
+	r.RecoveryPoints = nil
+	for d := range 35 {
+		r.RecoveryPoints = append(r.RecoveryPoints, inventory.RecoveryPoint{Vault: "Default", ResourceType: "EBS",
+			ResourceArn: "arn:aws:ec2:eu-west-1:123456789012:volume/vol-gone", Bytes: 500 << 30, Created: ago(d + 1)})
+	}
+	wantUSD(t, byResource(BackupOrphans(r, opts()))["volume/vol-gone (deleted)"], 500*pricing.BackupEBSGBMonth)
+
+	// A copy from another account: its volume isn't in this account's lists.
+	r = fixture()
+	r.RecoveryPoints = []inventory.RecoveryPoint{{Vault: "central", VaultAccount: "123456789012", ResourceType: "EBS",
+		ResourceArn: "arn:aws:ec2:eu-west-1:210987654321:volume/vol-elsewhere", Bytes: 100 << 30, Created: ago(3)}}
+	if got := BackupOrphans(r, opts()); len(got) != 0 {
+		t.Fatalf("cross-account copy flagged: %+v", got)
+	}
+
+	// The volume list could not be read: every point would look orphaned.
+	r = fixture()
+	r.Skipped = append(r.Skipped, inventory.Skip{Region: r.Name, What: "ec2:DescribeVolumes", Error: "AccessDenied"})
+	if got := BackupOrphans(r, opts()); len(got) != 0 {
+		t.Fatalf("flagged without a volume list: %+v", got)
+	}
+
+	// GiB vs GB: 1<<30 bytes is 1 GiB ($0.05), not 1.074 (decimal GB).
+	r = fixture()
+	r.RecoveryPoints = []inventory.RecoveryPoint{
+		{Vault: "Default", ResourceType: "EBS", ResourceArn: "arn:aws:ec2:eu-west-1:123456789012:volume/vol-gone",
+			Bytes: 1 << 30, Created: ago(10)},
+	}
+	got = byResource(BackupOrphans(r, opts()))
+	wantUSD(t, got["volume/vol-gone (deleted)"], pricing.BackupEBSGBMonth)
+	if math.Abs(got["volume/vol-gone (deleted)"].MonthlyUSD-(1e9/bytesPerGiB)*pricing.BackupEBSGBMonth) < 0.0001 {
+		t.Fatal("must use GiB (1<<30), not decimal GB (1e9)")
+	}
+}
+
+func TestBackupOrphansPricesEachVault(t *testing.T) {
+	r := fixture()
+	r.Name = "us-east-1"
+	arn := "arn:aws:ec2:us-east-1:123456789012:volume/vol-gone"
+	r.RecoveryPoints = []inventory.RecoveryPoint{
+		{Vault: "air-gap", VaultType: "LOGICALLY_AIR_GAPPED_BACKUP_VAULT", ResourceType: "EBS", ResourceArn: arn, Bytes: 100 << 30},
+	}
+	got := BackupOrphans(r, opts())
+	if len(got) != 1 {
+		t.Fatalf("got %d findings, want one", len(got))
+	}
+	wantUSD(t, got[0], 5.75)
+	r.RecoveryPoints = append(r.RecoveryPoints,
+		inventory.RecoveryPoint{Vault: "standard", ResourceType: "EBS", ResourceArn: arn, Bytes: 100 << 30})
+	r.Prices = &pricing.Book{Region: r.Name, SnapshotGB: 0.06, SnapshotArchiveGB: 0.02}
+	got = BackupOrphans(r, opts())
+	if len(got) != 1 || !strings.Contains(got[0].Detail, "air-gap, standard") {
+		t.Fatalf("expected one resource across both vaults, got %+v", got)
+	}
+	wantUSD(t, got[0], 12.90) // air-gapped 0.06*1.15, standard 0.06 (regional), 100 GiB each
+	coldAt := now.Add(-time.Hour)
+	r.RecoveryPoints[1].ColdAt = &coldAt
+	r.RecoveryPoints[1].ArchiveOptIn = true
+	wantUSD(t, BackupOrphans(r, opts())[0], 8.90)
+	r.RecoveryPoints[0].ColdAt, r.RecoveryPoints[0].ArchiveOptIn = &coldAt, true
+	wantUSD(t, BackupOrphans(r, opts())[0], 4.00) // archived points use the archive rate in any vault
 }
 
 func TestEFSNoMountTargets(t *testing.T) {

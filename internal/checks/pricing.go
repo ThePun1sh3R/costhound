@@ -12,7 +12,7 @@ const (
 var pricingMode = map[string]string{
 	spotCandidateNonprod:      "live Spot price history",
 	"lambda-errors":           PriceUnpriced,
-	"emr-no-auto-termination": PriceUnpriced,
+	emrNoAutoTerm:             "available On-Demand rates",
 	"lambda-timeouts":         PriceCostOnly,
 	"vpn-tunnels-down":        PriceUnpriced, // kind needs a secret-capable call
 	"s3-standard-no-tiering":  PriceCostOnly,
@@ -23,7 +23,7 @@ var pricingMode = map[string]string{
 	"old-cache-nodes":         PriceUnpriced, // node change needs a maintenance window
 	"s3-abort-mpu":            PriceUnpriced, // stuck MPU bytes are not measured
 	"dynamodb-no-autoscaling": PriceCostOnly, // shows provisioned cost, not a saving
-	"backup-orphans":          PriceCostOnly, // shows backup cost, not in the waste total
+	"backup-orphans":          "regional snapshot or built-in backup rate",
 	"custom-metrics":          PriceCostOnly, // tiered monitoring cost, not a saving
 	"data-transfer-spend":     PriceCostOnly, // billed transfer cost from Cost Explorer, not a saving
 	"commitment-underused":    "Cost Explorer (your bill)",

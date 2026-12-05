@@ -86,3 +86,15 @@ func TestSmallEachCountsByRegion(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupOrphansCountByRegion(t *testing.T) {
+	var fs []checks.Finding
+	for i := range 100 {
+		fs = append(fs, fnd("backup-orphans", "us-east-1", fmt.Sprintf("vol-%d", i), 0.25))
+	}
+	fs = append(fs, fnd("backup-orphans", "us-west-2", "vol-single", 0.25))
+	r := New("v", "123456789012", time.Time{}, []string{"us-east-1", "us-west-2"}, fs, nil, 0.5)
+	if len(r.Findings) != 100 || !near(r.TotalMonthlyUSD, 25) || r.Hidden == nil || r.Hidden.Count != 1 {
+		t.Fatalf("got %d findings and $%.2f/month, hidden %+v", len(r.Findings), r.TotalMonthlyUSD, r.Hidden)
+	}
+}

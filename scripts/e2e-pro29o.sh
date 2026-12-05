@@ -332,7 +332,7 @@ for k, v in {
 emr_key = emr_id
 orig_emr = one(before, "emr-no-auto-termination", emr_key)
 checks["emr-no-auto-termination"] = (emr_key, orig_emr)
-# Unpriced by design: checks/pricing.go pricingMode["emr-no-auto-termination"]=PriceUnpriced
+# This cluster has no idle measurements, so there is no savings estimate.
 # and EMRNoAutoTermination sets Priced: false (future idle hours unknown).
 if orig_emr.get("priced") or orig_emr.get("monthly_usd"):
     fail(f"emr-no-auto-termination must be unpriced: {orig_emr}", before)

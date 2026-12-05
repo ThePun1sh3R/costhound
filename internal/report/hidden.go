@@ -94,7 +94,7 @@ func (h *Hidden) Nothing() string {
 // one secret, one hosted zone): -min-usd judges them by what the check's
 // findings in a region cost together, so 200 orphan alarms at $0.10 show as
 // the $20 a month they are, and one alone stays hidden.
-var smallEach = map[string]bool{"orphan-alarm": true, "unused-secret": true, "empty-hosted-zone": true, "ec2-detailed-monitoring": true}
+var smallEach = map[string]bool{"orphan-alarm": true, "unused-secret": true, "empty-hosted-zone": true, "ec2-detailed-monitoring": true, "backup-orphans": true}
 
 // underMin says which priced findings -min-usd hides: each one on its own,
 // or, for a smallEach check, its account's region's total for that check.

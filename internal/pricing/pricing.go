@@ -124,8 +124,30 @@ const (
 	EFSIAOneZoneGBMonth       = 0.0133
 	EFSArchiveGBMonth         = 0.008
 	EFSProvisionedMiBpsMon    = 6.00
-	BackupEBSGBMonth          = 0.05 // AWS Backup EBS (warm) storage
+	// AWS Backup storage, us-east-1. EC2 recovery points store EBS snapshots.
+	BackupEBSGBMonth       = SnapshotGBMonth
+	BackupEBSColdGBMonth   = SnapshotArchiveGBMonth
+	BackupEBSAirGapGBMonth = 0.0575 // AWSBackup SKU HQWCJDPVX856ZAB7
 )
+
+// BackupStorageGBMonth prices EBS/EC2 recovery points from the regional EBS
+// snapshot rates when the price book has them. Archived (cold) points use
+// the archive rate in any vault; warm points in a logically air-gapped vault
+// cost the snapshot rate times the us-east-1 ratio (0.0575 / 0.05).
+// The second result is the region of the rate used.
+func (b *Book) BackupStorageGBMonth(region string, airGapped, cold bool) (float64, string) {
+	rate, fallback := b.SnapshotGB, BackupEBSGBMonth
+	switch {
+	case cold:
+		rate, fallback = b.SnapshotArchiveGB, BackupEBSColdGBMonth
+	case airGapped:
+		rate, fallback = b.SnapshotGB*BackupEBSAirGapGBMonth/BackupEBSGBMonth, BackupEBSAirGapGBMonth
+	}
+	if b.Region == region && rate > 0 {
+		return rate, region
+	}
+	return fallback, "us-east-1"
+}
 
 // LogsStoredRate is the GB-month rate for a CloudWatch Logs class or storage
 // tier. standardGB is the Standard rate (regional Book or LogsStoredGBMonth).

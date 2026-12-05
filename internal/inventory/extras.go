@@ -110,9 +110,19 @@ type FastRestore struct {
 // RecoveryPoint is one AWS Backup recovery point.
 type RecoveryPoint struct {
 	Vault, ARN, ResourceArn, ResourceType string
+	VaultType                             backuptypes.VaultType
 	PlanID                                string // the backup plan that made it ("" when made on demand or by another service)
 	Bytes                                 int64
 	Created                               *time.Time
+	// ColdAt is CalculatedLifecycle.MoveToColdStorageAt from the list call
+	// (nil when the point has no cold transition). Cold storage bills once
+	// that time is in the past, but only for EBS points whose lifecycle opts
+	// in to archiving (ArchiveOptIn): AWS ignores the cold rule for others.
+	ColdAt       *time.Time
+	ArchiveOptIn bool
+	// VaultAccount is the account that owns the vault (from BackupVaultArn).
+	// A ResourceArn from another account is a cross-account copy.
+	VaultAccount string
 }
 
 // FileSystem is an EFS file system.
@@ -553,32 +563,61 @@ func loadTables(ctx context.Context, r *Region, c DynamoDBAPI, as AutoScalingAPI
 }
 
 func loadRecoveryPoints(ctx context.Context, r *Region, c BackupAPI) error {
-	var vaults []string
+	var vaults []backuptypes.BackupVaultListMember
 	p := backup.NewListBackupVaultsPaginator(c, &backup.ListBackupVaultsInput{})
 	if err := drain(ctx, p.HasMorePages, p.NextPage, func(o *backup.ListBackupVaultsOutput) {
 		for _, v := range o.BackupVaultList {
-			if v.NumberOfRecoveryPoints > 0 {
-				vaults = append(vaults, aws.ToString(v.BackupVaultName))
+			// A restore-access vault is a view of another account's
+			// air-gapped vault: it holds no recovery points of its own.
+			if v.NumberOfRecoveryPoints > 0 && v.VaultType != backuptypes.VaultTypeRestoreAccessBackupVault {
+				vaults = append(vaults, v)
 			}
 		}
 	}); err != nil {
 		return err
 	}
 	for _, v := range vaults {
-		rp := backup.NewListRecoveryPointsByBackupVaultPaginator(c, &backup.ListRecoveryPointsByBackupVaultInput{BackupVaultName: aws.String(v)})
+		rp := backup.NewListRecoveryPointsByBackupVaultPaginator(c, &backup.ListRecoveryPointsByBackupVaultInput{BackupVaultName: v.BackupVaultName})
 		if err := drain(ctx, rp.HasMorePages, rp.NextPage, func(o *backup.ListRecoveryPointsByBackupVaultOutput) {
 			for _, x := range o.RecoveryPoints {
-				if x.Status != "COMPLETED" {
+				if x.Status != backuptypes.RecoveryPointStatusCompleted && x.Status != backuptypes.RecoveryPointStatusExpired {
 					continue
 				}
-				r.RecoveryPoints = append(r.RecoveryPoints, RecoveryPoint{Vault: v, ARN: aws.ToString(x.RecoveryPointArn), ResourceArn: aws.ToString(x.ResourceArn),
-					ResourceType: aws.ToString(x.ResourceType), Bytes: aws.ToInt64(x.BackupSizeInBytes), Created: x.CreationDate, PlanID: planIDOf(x.CreatedBy)})
+				var coldAt *time.Time
+				if x.CalculatedLifecycle != nil {
+					coldAt = x.CalculatedLifecycle.MoveToColdStorageAt
+				}
+				vaultType := x.VaultType
+				if vaultType == "" {
+					vaultType = v.VaultType
+				}
+				if vaultType == backuptypes.VaultTypeRestoreAccessBackupVault {
+					continue
+				}
+				vaultArn := aws.ToString(x.BackupVaultArn)
+				if vaultArn == "" {
+					vaultArn = aws.ToString(v.BackupVaultArn)
+				}
+				r.RecoveryPoints = append(r.RecoveryPoints, RecoveryPoint{Vault: aws.ToString(v.BackupVaultName), VaultType: vaultType,
+					ARN: aws.ToString(x.RecoveryPointArn), ResourceArn: aws.ToString(x.ResourceArn), ResourceType: aws.ToString(x.ResourceType),
+					Bytes: aws.ToInt64(x.BackupSizeInBytes), Created: x.CreationDate, PlanID: planIDOf(x.CreatedBy), ColdAt: coldAt,
+					ArchiveOptIn: x.Lifecycle != nil && aws.ToBool(x.Lifecycle.OptInToArchiveForSupportedResources),
+					VaultAccount: ARNAccount(vaultArn)})
 			}
 		}); err != nil {
 			r.Skipped = append(r.Skipped, Skip{Region: r.Name, What: "backup:ListRecoveryPointsByBackupVault", Error: ShortError(err)})
 		}
 	}
 	return nil
+}
+
+// ARNAccount is the account field of an ARN ("" when s is not one).
+func ARNAccount(s string) string {
+	f := strings.SplitN(s, ":", 6)
+	if len(f) < 6 || f[0] != "arn" {
+		return ""
+	}
+	return f[4]
 }
 
 func loadStreams(ctx context.Context, r *Region, c KinesisAPI) error {

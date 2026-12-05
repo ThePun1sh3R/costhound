@@ -1,7 +1,7 @@
 | Cloud | ID | Plan | What it finds | Pricing | Fix script |
 |---|---|---|---|---|---|
 | aws | `api-cache-unused` | free | API Gateway caches no method uses | live list price | no |
-| aws | `backup-orphans` | free | Backups of resources that no longer exist | cost-only | no |
+| aws | `backup-orphans` | free | Backups of resources that no longer exist | regional snapshot or built-in backup rate | no |
 | aws | `cloudtrail-duplicate` | free | CloudTrail trails delivering a second copy of management events | unpriced | no |
 | aws | `disabled-kms-key` | free | KMS keys switched off but still billed | live list price | no |
 | aws | `dynamodb-no-autoscaling` | free | DynamoDB tables paying for their peak all day | cost-only | yes |
@@ -67,7 +67,7 @@
 | aws | `elasticache-extended-support` | pro | ElastiCache Redis OSS paying for extended support | live list price | no |
 | aws | `elasticache-oversized` | pro | ElastiCache clusters a node size bigger than their peak load needs | live list price | no |
 | aws | `elasticache-redis-to-valkey` | pro | ElastiCache Redis OSS caches that could run Valkey on the same nodes for less | live list price | no |
-| aws | `emr-no-auto-termination` | pro | EMR clusters with no auto-termination policy | unpriced | no |
+| aws | `emr-no-auto-termination` | pro | EMR clusters with no auto-termination policy | available On-Demand rates | no |
 | aws | `emr-prev-gen-instances` | pro | EMR clusters running previous-generation instances | live list price | no |
 | aws | `endpoint-extra-zones` | pro | Interface endpoints in zones nothing in the VPC runs in | live list price | no |
 | aws | `fargate-oversized` | pro | Fargate services sized bigger than their busiest task needs | live list price | no |

@@ -68,7 +68,8 @@ type Finding struct {
 	// overlapping capacity recommendations.
 	EC2MemberSavings map[string]float64 `json:"-"`
 	// EC2ScaleInShare is the fraction of Members a priced scale-in would remove.
-	EC2ScaleInShare float64 `json:"-"`
+	EC2ScaleInShare  float64 `json:"-"`
+	emrAutoTermShare float64 // fraction of cluster hours already counted as eliminated
 	// TFAddress is the Terraform resource that manages it, in the state file
 	// TFState (-tf-state, Team): fix it in code, not with the CLI.
 	TFAddress string `json:"tf_address,omitempty"`
@@ -258,8 +259,9 @@ var All = []Check{
 	{"idle-network-firewall", "Network Firewalls with no traffic", nil, license.PlanPro},
 	{ec2SQLServerOverprovisioned, "EC2 instances overprovisioned for SQL Server", nil, license.PlanPro},
 	{"idle-ec2", "EC2 instances idle every day", nil, license.PlanPro},
-	// Price the EMR cluster and its upgrades before considering Spot TASK nodes.
+	// Price EMR runtime before the upgrades and Spot TASK nodes it overlaps.
 	{"idle-emr", "EMR clusters that did no work", nil, license.PlanPro},
+	{emrNoAutoTerm, "EMR clusters with no auto-termination policy", nil, license.PlanPro},
 	{"emr-prev-gen-instances", "EMR clusters running previous-generation instances", nil, license.PlanPro},
 	{spotCandidateNonprod, spotCandidateNonprodDescription, nil, license.PlanPro},
 	{"quiet-api-cache", "API Gateway caches nothing uses", nil, license.PlanPro},
@@ -267,7 +269,6 @@ var All = []Check{
 	{ebsProvisionedPerformance, "EBS volumes with excess provisioned IOPS or throughput", nil, license.PlanPro},
 	{"eks-overrequested", "EKS clusters whose nodes are held by requests pods don't use", nil, license.PlanPro},
 	{eksNodeGroupUnderused, "EKS managed node groups that can run on fewer nodes", nil, license.PlanPro},
-	{emrNoAutoTerm, "EMR clusters with no auto-termination policy", nil, license.PlanPro},
 	{"idle-memorydb", "MemoryDB clusters nobody reads or writes", nil, license.PlanPro},
 	{"idle-rds-proxy", "RDS Proxies with no client connections", nil, license.PlanPro},
 	{"idle-dax", "DAX clusters with no requests", nil, license.PlanPro},
