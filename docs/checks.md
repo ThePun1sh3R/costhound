@@ -261,6 +261,7 @@
 | azure | `azure-vmss-off-hours` | pro (preview) | Non-production Uniform scale sets idle at the same hours every week | live list price | no |
 | azure | `azure-vpn-no-connections` | pro (preview) | VPN gateways with no connections | live list price | no |
 | gcp | `gcp-artifact-registry-no-cleanup` | pro (preview) | Large Artifact Registry repositories without cleanup | cost-only | no |
+| gcp | `gcp-bigquery-compute-model` | pro (preview) | BigQuery query compute model and oversized reservation baselines | catalog snapshot | no |
 | gcp | `gcp-bigquery-idle-reservation` | pro (preview) | BigQuery reservation paying for baseline slots no project uses | catalog snapshot | no |
 | gcp | `gcp-bigquery-storage-billing` | pro (preview) | BigQuery datasets on the more expensive storage billing model | catalog snapshot | no |
 | gcp | `gcp-bigquery-time-travel-window` | pro (preview) | BigQuery time-travel windows longer than needed on physical billing | catalog snapshot | no |

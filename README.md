@@ -81,6 +81,9 @@ Open `report.html` to sort and filter findings and see what each fix could save.
 | Free | Most findings priced; unpriced ones say why. 149 AWS checks, 111 Azure and 85 Google Cloud checks in preview. One account, subscription or project per run. Text and JSON reports. |
 | Pro | Fix bundles with a backup and a rollback, a ledger of verified savings, HTML, signed and redacted reports, the cost-cliff calendar, who created it (CloudTrail). Up to 3 accounts, subscriptions or projects. |
 | Team | A whole AWS Organization, Azure tenant or list of GCP projects, CI gates, Slack, Terraform mapping and a local dashboard. |
+| Free | 43 AWS checks, with text and JSON reports. |
+| Pro | 103 more AWS checks, 108 Azure and 85 Google Cloud checks in preview, HTML reports and fix bundles. |
+| Team | 3 more AWS checks, AWS Organization scans, a local dashboard and CI gates. |
 
 [Pricing](https://costhound.dev/pricing)
 
