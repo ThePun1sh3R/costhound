@@ -76,6 +76,19 @@ func movedKey(f checks.Finding) string {
 	return "moved|" + old + "|" + f.Account + "|" + f.Region + "|" + keyOf(f)
 }
 
+// A bucket can move between multipart-upload findings when it gains an
+// unrelated lifecycle rule. The findings keep separate fix plans.
+func s3MPUBucketKeys(f checks.Finding) []string {
+	if f.Check != "s3-abort-mpu" {
+		return nil
+	}
+	keys := strings.Fields(f.Facts["buckets"])
+	for i, bucket := range keys {
+		keys[i] = "moved|s3-abort-mpu|" + f.Account + "|" + f.Region + "|" + bucket
+	}
+	return keys
+}
+
 func computeOptimizerKey(f checks.Finding) string {
 	if f.Check != "compute-optimizer" || f.Facts["resource_type"] == "" || f.Facts["arn"] == "" {
 		return ""

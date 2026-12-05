@@ -49,7 +49,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/rolesanywhere"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
-	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/aws-sdk-go-v2/service/workspaces"
 	"github.com/aws/smithy-go/transport/http/protocol/awsjson"
 
@@ -215,7 +214,7 @@ func runDefault(args []string) int {
 		fmt.Fprintln(os.Stderr, configHelp(err))
 		return 1
 	}
-	applyAWSRegion(&cfg, *regionsFlag)
+	flagRegion := applyAWSRegion(&cfg, *regionsFlag)
 	// Every client made from cfg from here on records its calls, refuses
 	// writes and secret reads, and names this run in its user agent.
 	run := runlog.New()
@@ -234,7 +233,7 @@ func runDefault(args []string) int {
 	}
 	started := time.Now()
 
-	who, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	who, err := checkAWSIdentity(ctx, &cfg, flagRegion)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, loginHelp(err))
 		return 1
@@ -561,7 +560,7 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 					inv = inventory.Load(ctx, region, account, clients)
 				}
 				inv.Buckets = slices.Clone(buckets.by[region])
-				inventory.LoadS3RetainedStorage(ctx, inv, s3.NewFromConfig(c), priceList)
+				inventory.LoadS3RetainedStorage(ctx, inv, s3.NewFromConfig(c), priceList, o.Now)
 				loadPaid(ctx, c, inv, o, account, priceList) // paid plans: usage, the Price List, commitments
 				f := checks.Run(inv, o)
 				cl := checks.Cliffs(inv, o)

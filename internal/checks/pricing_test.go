@@ -12,10 +12,10 @@ func TestPricingOf(t *testing.T) {
 	if PricingOf("old-instance-type") != PriceLiveList {
 		t.Fatal(PricingOf("old-instance-type"))
 	}
-	if PricingOf("old-cache-nodes") != PriceLiveList {
+	if PricingOf("old-cache-nodes") != "live list price in Pro" {
 		t.Fatal(PricingOf("old-cache-nodes"))
 	}
-	if PricingOf("lambda-x86") != PriceLiveList {
+	if PricingOf("lambda-x86") != "live list price in Pro" {
 		t.Fatal(PricingOf("lambda-x86"))
 	}
 }

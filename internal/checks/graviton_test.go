@@ -165,6 +165,24 @@ func TestOldInstanceTypesPriced(t *testing.T) {
 	wantUSD(t, f, (0.1000-0.0864)*730)
 }
 
+func TestOldInstanceTypesManagedMembersAreUnpriced(t *testing.T) {
+	for _, key := range []string{"aws:autoscaling:groupName", "eks:nodegroup-name", "aws:ecs:cluster-name",
+		"aws:batch:compute-environment", "aws:ec2:fleet-id", "karpenter.sh/nodepool"} {
+		t.Run(key, func(t *testing.T) {
+			r := fixture()
+			member := x86("i-member", "m4.large", "eu-west-1a")
+			member.Tags = []ec2types.Tag{{Key: aws.String(key), Value: aws.String("workers")}}
+			r.Instances = []ec2types.Instance{member, x86("i-standalone", "m4.large", "eu-west-1a")}
+			r.Offered = map[string]map[string]bool{"eu-west-1a": {"m6a.large": true}}
+			got := byResource(OldInstanceTypes(r, opts()))
+			if f, ok := got["i-member"]; !ok || f.Priced || f.MonthlyUSD != 0 {
+				t.Errorf("managed member should be advisory: %+v", f)
+			}
+			wantUSD(t, got["i-standalone"], (0.1000-0.0864)*730)
+		})
+	}
+}
+
 func TestOldInstanceTypesStoppedNoSaving(t *testing.T) {
 	r := fixture()
 	stopped := x86("i-m4-stop", "m4.large", "eu-west-1a")

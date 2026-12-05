@@ -7,11 +7,12 @@ const (
 	PriceCostOnly = "cost-only"
 )
 
-// pricingMode overrides the default (live list price) when a check is
-// designed never to price savings, or only to show current cost.
+// pricingMode overrides the default (live list price).
 var pricingMode = map[string]string{
 	spotCandidateNonprod:      "live Spot price history",
 	"lambda-errors":           PriceUnpriced,
+	"lambda-x86":              "live list price in Pro",
+	"old-cache-nodes":         "live list price in Pro",
 	emrNoAutoTerm:             "available On-Demand rates",
 	"lambda-timeouts":         PriceCostOnly,
 	"vpn-tunnels-down":        PriceUnpriced, // kind needs a secret-capable call

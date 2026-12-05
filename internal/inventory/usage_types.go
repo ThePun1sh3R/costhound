@@ -112,6 +112,7 @@ type S3ColdStandard struct {
 	Gets                    float64   // GetRequests over the window
 	Objects                 float64   // NumberOfObjects, all storage types
 	NoncurrentStandardBytes float64   // Standard bytes already counted by the version expiry finding
+	IncompleteStandardBytes float64   // incomplete Standard upload parts that cannot transition
 	EligibleBytes           float64   // remaining Standard bytes minus 128 KiB per object
 	StandardUSD             float64   // the eligible bytes' monthly Standard cost, at the bucket's top tiers
 	MonthlyUSD              float64

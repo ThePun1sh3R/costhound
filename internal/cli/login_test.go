@@ -4,11 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/smithy-go"
 )
 
@@ -121,5 +124,75 @@ func TestApplyAWSRegionDefaults(t *testing.T) {
 	applyAWSRegion(&cfg, "eu-west-1")
 	if cfg.Region != "ap-south-1" {
 		t.Fatalf("configured region must win: %q", cfg.Region)
+	}
+}
+
+func TestApplyAWSRegionRejectsUnknownFlagRegion(t *testing.T) {
+	cfg := aws.Config{}
+	if flagRegion := applyAWSRegion(&cfg, "eu-nort-1,us-east-1"); flagRegion || cfg.Region != "us-east-1" {
+		t.Fatalf("STS region %q, want us-east-1", cfg.Region)
+	}
+}
+
+type loginHTTP struct {
+	regionsHTTP
+	hosts     []string
+	firstErr  error
+	errorCode string
+}
+
+func (h *loginHTTP) Do(r *http.Request) (*http.Response, error) {
+	h.hosts = append(h.hosts, r.URL.Host)
+	if len(h.hosts) == 1 {
+		if h.firstErr != nil {
+			return nil, h.firstErr
+		}
+		if h.errorCode != "" {
+			failure := regionsHTTP{body: "<ErrorResponse><Error><Code>" + h.errorCode + "</Code></Error></ErrorResponse>"}
+			resp, err := failure.Do(r)
+			resp.StatusCode = http.StatusForbidden
+			return resp, err
+		}
+	}
+	return h.regionsHTTP.Do(r)
+}
+
+func TestCheckAWSIdentityRetriesFlagRegion(t *testing.T) {
+	dns := &net.DNSError{Err: "no such host", Name: "sts.ap-east-1.amazonaws.com", IsNotFound: true}
+	for _, tc := range []struct {
+		name       string
+		flag       bool
+		networkErr error
+		errorCode  string
+		fallback   bool
+	}{
+		{name: "flag DNS failure", flag: true, networkErr: dns, fallback: true},
+		{name: "configured DNS failure", networkErr: dns},
+		{name: "disabled flag region", flag: true, errorCode: "RegionDisabledException", fallback: true},
+		{name: "denied identity", flag: true, errorCode: "AccessDenied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &loginHTTP{firstErr: tc.networkErr, errorCode: tc.errorCode,
+				regionsHTTP: regionsHTTP{body: `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`}}
+			cfg := aws.Config{HTTPClient: h, RetryMaxAttempts: 1,
+				Credentials: credentials.NewStaticCredentialsProvider("AKIDEXAMPLE", "secret", "")}
+			if !tc.flag {
+				cfg.Region = "ap-east-1"
+			}
+			flagRegion := applyAWSRegion(&cfg, "ap-east-1,us-east-1")
+			got, err := checkAWSIdentity(t.Context(), &cfg, flagRegion)
+			want := []string{"sts.ap-east-1.amazonaws.com"}
+			if tc.fallback {
+				want = append(want, "sts.us-east-1.amazonaws.com")
+				if err != nil || aws.ToString(got.Account) != "123456789012" || cfg.Region != "us-east-1" {
+					t.Errorf("identity %+v, error %v", got, err)
+				}
+			} else if err == nil {
+				t.Error("expected identity error")
+			}
+			if !slices.Equal(h.hosts, want) {
+				t.Errorf("endpoints %v, want %v", h.hosts, want)
+			}
+		})
 	}
 }

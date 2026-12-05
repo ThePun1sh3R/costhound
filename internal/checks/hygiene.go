@@ -372,9 +372,9 @@ func S3VersionsNoExpiry(r *inventory.Region, o Options) []Finding {
 		if b.Versioning == "Suspended" {
 			f.Detail = "bucket with versioning suspended that still keeps every old version it made, with no rule to expire them"
 		}
-		applyS3RetainedStorage(&f, b.NoncurrentVersionStorage, "S3 ListObjectVersions (noncurrent versions)")
+		applyS3RetainedStorage(&f, b.NoncurrentVersionStorage, "S3 ListObjectVersions (versions eligible under the suggested rule)")
 		if !f.Priced {
-			f.Detail += " (unpriced: no noncurrent version bytes could be priced)"
+			f.Detail += " (unpriced: no versions eligible under the suggested rule could be priced)"
 		}
 		fix := []string{"# expiring old versions deletes them for good: this rule keeps the 3 newest old versions of each object and expires the rest 30 days after they're replaced"}
 		if b.HasLifecycle {
@@ -660,6 +660,8 @@ func BackupOrphans(r *inventory.Region, o Options) []Finding {
 		coldCost      float64
 		fallback      bool
 		oldest, newst *time.Time
+		noExpiry      bool
+		lastExpiry    time.Time
 	}
 	groups := map[string]*group{}
 	var order []string
@@ -685,6 +687,11 @@ func BackupOrphans(r *inventory.Region, o Options) []Finding {
 			order = append(order, res)
 		}
 		g.points++
+		if p.DeleteAt == nil || p.DeleteAt.IsZero() {
+			g.noExpiry = true
+		} else if p.DeleteAt.After(g.lastExpiry) {
+			g.lastExpiry = *p.DeleteAt
+		}
 		if !slices.Contains(g.vaults, p.Vault) {
 			g.vaults = append(g.vaults, p.Vault)
 		}
@@ -730,6 +737,9 @@ func BackupOrphans(r *inventory.Region, o Options) []Finding {
 		}
 		if g.fallback {
 			f.Evidence = []string{"Uses built-in us-east-1 storage rates where regional rates are unavailable."}
+		}
+		if !g.noExpiry {
+			f.Facts = facts("ends", g.lastExpiry.UTC().Format("2006-01-02"))
 		}
 		out = append(out, f)
 	}

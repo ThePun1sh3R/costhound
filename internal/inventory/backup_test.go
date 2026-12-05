@@ -3,6 +3,7 @@ package inventory
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/backup"
@@ -10,6 +11,8 @@ import (
 )
 
 type backupFixture struct{}
+
+var backupFixtureExpiry = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 
 func (backupFixture) ListBackupVaults(context.Context, *backup.ListBackupVaultsInput, ...func(*backup.Options)) (*backup.ListBackupVaultsOutput, error) {
 	return &backup.ListBackupVaultsOutput{BackupVaultList: []backuptypes.BackupVaultListMember{{
@@ -26,7 +29,8 @@ func (backupFixture) ListBackupVaults(context.Context, *backup.ListBackupVaultsI
 func (backupFixture) ListRecoveryPointsByBackupVault(context.Context, *backup.ListRecoveryPointsByBackupVaultInput, ...func(*backup.Options)) (*backup.ListRecoveryPointsByBackupVaultOutput, error) {
 	return &backup.ListRecoveryPointsByBackupVaultOutput{RecoveryPoints: []backuptypes.RecoveryPointByBackupVault{
 		{RecoveryPointArn: aws.String("expired-point"), Status: backuptypes.RecoveryPointStatusExpired, BackupSizeInBytes: aws.Int64(5 << 30),
-			Lifecycle: &backuptypes.Lifecycle{OptInToArchiveForSupportedResources: aws.Bool(true)}},
+			CalculatedLifecycle: &backuptypes.CalculatedLifecycle{DeleteAt: aws.Time(backupFixtureExpiry)},
+			Lifecycle:           &backuptypes.Lifecycle{OptInToArchiveForSupportedResources: aws.Bool(true)}},
 		{RecoveryPointArn: aws.String("new-point"), Status: backuptypes.RecoveryPointStatusCreating},
 	}}, nil
 }
@@ -42,7 +46,7 @@ func TestLoadRecoveryPointsKeepsExpiredBackup(t *testing.T) {
 	if got := r.RecoveryPoints[0].VaultType; got != backuptypes.VaultTypeLogicallyAirGappedBackupVault {
 		t.Fatalf("expected air-gapped vault, got %q", got)
 	}
-	if p := r.RecoveryPoints[0]; p.VaultAccount != "123456789012" || !p.ArchiveOptIn {
-		t.Fatalf("vault account and archive opt-in not kept: %+v", p)
+	if p := r.RecoveryPoints[0]; p.VaultAccount != "123456789012" || !p.ArchiveOptIn || p.DeleteAt == nil || !p.DeleteAt.Equal(backupFixtureExpiry) {
+		t.Fatalf("vault account, archive opt-in or expiry missing: %+v", p)
 	}
 }

@@ -35,6 +35,7 @@ func (h *Hidden) add(f checks.Finding) {
 	if m := movedKey(f); m != "" {
 		h.Keys = append(h.Keys, m)
 	}
+	h.Keys = append(h.Keys, s3MPUBucketKeys(f)...)
 	h.addCheck(HiddenCheck{Check: f.Check, Count: 1, MonthlyUSD: f.MonthlyUSD})
 }
 

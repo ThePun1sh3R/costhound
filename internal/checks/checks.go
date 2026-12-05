@@ -1081,6 +1081,8 @@ func oldDetail(r *inventory.Region, in ec2types.Instance, repl string, o Options
 	}
 	then := p[suggested]
 	switch {
+	case then < now && inventory.EC2Managed(in):
+		f.Evidence = append(f.Evidence, "The group manages this instance. Review the type in the group's configuration.")
 	case then < now:
 		f.MonthlyUSD, f.Priced = (now-then)*pricing.HoursPerMonth, true
 		family, _, _ := strings.Cut(typ, ".")

@@ -1,6 +1,7 @@
 package inventory
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -35,7 +37,7 @@ type s3StorageAPI interface {
 
 // LoadS3RetainedStorage reads object sizes only for the buckets flagged by
 // either lifecycle check, then looks up prices once for the region.
-func LoadS3RetainedStorage(ctx context.Context, r *Region, c s3StorageAPI, prices PricingAPI) {
+func LoadS3RetainedStorage(ctx context.Context, r *Region, c s3StorageAPI, prices PricingAPI, now time.Time) {
 	type measurement struct {
 		listing s3StorageListing
 		result  *S3RetainedStorage
@@ -69,11 +71,13 @@ func LoadS3RetainedStorage(ctx context.Context, r *Region, c s3StorageAPI, price
 			continue
 		}
 		if !b.AbortsMPU {
-			listing, action, err := readS3MultipartStorage(ctx, c, b.Name)
+			listing, action, err := readS3MultipartStorage(ctx, c, b.Name, now.Add(-7*24*time.Hour))
 			read(listing, &b.IncompleteUploadStorage, action, err)
 		}
 		if b.KeepsNoncurrentVersions() {
-			listing, err := readS3NoncurrentStorage(ctx, c, b.Name)
+			// S3 rounds the expiration date up to midnight UTC.
+			cutoff := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -30)
+			listing, err := readS3NoncurrentStorage(ctx, c, b.Name, cutoff)
 			read(listing, &b.NoncurrentVersionStorage, "s3:ListBucketVersions", err)
 		}
 	}
@@ -133,7 +137,7 @@ func s3ListWithoutRetries(o *s3.Options) { o.Retryer = aws.NopRetryer{} }
 
 var errS3ListingMarker = errors.New("S3 returned an invalid continuation marker")
 
-func readS3MultipartStorage(ctx context.Context, c s3StorageAPI, name string) (s3StorageListing, string, error) {
+func readS3MultipartStorage(ctx context.Context, c s3StorageAPI, name string, cutoff time.Time) (s3StorageListing, string, error) {
 	var listing s3StorageListing
 	bucket := aws.String(name)
 	uploads := &s3.ListMultipartUploadsInput{Bucket: bucket}
@@ -145,6 +149,13 @@ func readS3MultipartStorage(ctx context.Context, c s3StorageAPI, name string) (s
 			return listing, "s3:ListBucketMultipartUploads", err
 		}
 		for _, upload := range page.Uploads {
+			if upload.Initiated == nil || upload.Initiated.IsZero() {
+				listing.incomplete = true
+				continue
+			}
+			if upload.Initiated.After(cutoff) {
+				continue
+			}
 			if err := listing.readParts(ctx, c, bucket, upload, &remaining); err != nil {
 				return listing, "s3:ListMultipartUploadParts", err
 			}
@@ -195,20 +206,62 @@ func (l *s3StorageListing) readParts(ctx context.Context, c s3.ListPartsAPIClien
 	return nil
 }
 
-func readS3NoncurrentStorage(ctx context.Context, c s3StorageAPI, name string) (s3StorageListing, error) {
+func readS3NoncurrentStorage(ctx context.Context, c s3StorageAPI, name string, cutoff time.Time) (s3StorageListing, error) {
 	var listing s3StorageListing
+	var key string
+	var newer int
+	var successor time.Time
+	type event struct {
+		key      string
+		modified time.Time
+		version  *s3types.ObjectVersion
+	}
 	in := &s3.ListObjectVersionsInput{Bucket: aws.String(name)}
 	for range S3StorageListLimit {
 		page, err := c.ListObjectVersions(ctx, in, s3ListWithoutRetries)
 		if err != nil {
 			return listing, err
 		}
-		for _, v := range page.Versions {
-			if v.IsLatest == nil {
+		// S3 lists each key newest first, but returns versions and delete
+		// markers in separate slices. Either can make a version noncurrent.
+		events := make([]event, 0, len(page.Versions)+len(page.DeleteMarkers))
+		unknown := map[string]bool{}
+		add := func(k *string, modified *time.Time, v *s3types.ObjectVersion) {
+			if k == nil || modified == nil || modified.IsZero() {
 				listing.incomplete = true
-			} else if !*v.IsLatest {
-				listing.add(string(v.StorageClass), v.Size)
+				unknown[aws.ToString(k)] = true
+				return
 			}
+			events = append(events, event{*k, *modified, v})
+		}
+		for i := range page.Versions {
+			v := &page.Versions[i]
+			add(v.Key, v.LastModified, v)
+		}
+		for _, marker := range page.DeleteMarkers {
+			add(marker.Key, marker.LastModified, nil)
+		}
+		slices.SortStableFunc(events, func(a, b event) int {
+			if a.key != b.key {
+				return cmp.Compare(a.key, b.key)
+			}
+			return b.modified.Compare(a.modified)
+		})
+		for _, e := range events {
+			if e.key != key {
+				key, newer, successor = e.key, 0, time.Time{}
+			}
+			if v := e.version; v != nil {
+				if v.IsLatest == nil {
+					listing.incomplete = true
+				} else if !*v.IsLatest {
+					if newer >= 3 && !unknown[key] && !successor.IsZero() && successor.Before(cutoff) {
+						listing.add(string(v.StorageClass), v.Size)
+					}
+					newer++
+				}
+			}
+			successor = e.modified
 		}
 		if !aws.ToBool(page.IsTruncated) {
 			return listing, nil

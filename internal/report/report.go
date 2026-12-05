@@ -800,8 +800,8 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 	return findings
 }
 
-// adjustSpotOverlap prices Graviton and Spot on the capacity a priced scale-in
-// keeps. Spot counts only the savings beyond Graviton on those same members.
+// adjustSpotOverlap prices type changes and Spot on the capacity a priced
+// scale-in keeps. Spot counts only savings beyond the type change.
 func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Finding {
 	if !checks.BuildHasPro {
 		return findings
@@ -858,13 +858,20 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 			}
 		}
 	}
-	for _, f := range findings {
-		if f.Check != "old-instance-type" || !f.Priced || hidden(f) {
+	for i := range findings {
+		f := &findings[i]
+		if f.Check != "old-instance-type" || !f.Priced || hidden(*f) {
 			continue
 		}
 		if id := f.Facts["instance"]; id != "" {
 			m := member{f.Account, f.Region, id}
-			typeChange[m] = max(typeChange[m], f.MonthlyUSD)
+			if overlap := f.MonthlyUSD * removed[m]; overlap > 0 {
+				f.MonthlyUSD = max(0, f.MonthlyUSD-overlap)
+				f.Evidence = append(f.Evidence, fmt.Sprintf("Cluster scale-in already counts the capacity that would be removed. The generation upgrade estimate excludes %s/mo for that capacity.", Money(overlap)))
+			}
+			if !hidden(*f) {
+				typeChange[m] = max(typeChange[m], f.MonthlyUSD)
+			}
 		}
 	}
 	if len(typeChange) == 0 && len(removed) == 0 {

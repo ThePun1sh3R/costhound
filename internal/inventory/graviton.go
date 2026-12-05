@@ -19,6 +19,26 @@ import (
 var gravitonSkipTags = []string{"aws:ec2:fleet-id", "aws:ec2spot:fleet-request-id", "aws:elasticmapreduce:job-flow-id",
 	"elasticbeanstalk:environment-name", "aws:batch:compute-environment"}
 
+// ec2ManagedTags identify instances managed by a group, fleet or service.
+var ec2ManagedTags = []string{"aws:autoscaling:groupName", "aws:ec2:fleet-id", "aws:ec2spot:fleet-request-id",
+	"eks:cluster-name", "eks:nodegroup-name", "aws:eks:cluster-name", "aws:elasticmapreduce:job-flow-id",
+	"elasticbeanstalk:environment-name", "aws:batch:compute-environment", "aws:ecs:cluster-name"}
+
+// EC2Managed reports whether a group, fleet or service can replace the instance.
+func EC2Managed(in ec2types.Instance) bool {
+	if in.Operator != nil && aws.ToBool(in.Operator.Managed) {
+		return true
+	}
+	for _, tg := range in.Tags {
+		k := aws.ToString(tg.Key)
+		if slices.Contains(ec2ManagedTags, k) || strings.HasPrefix(k, "kubernetes.io/cluster/") ||
+			strings.HasPrefix(k, "karpenter.sh/") || strings.HasPrefix(k, "karpenter.k8s.aws/") {
+			return true
+		}
+	}
+	return false
+}
+
 // LinuxOnDemand is an instance the price table can state a price for:
 // running, On-Demand (not Spot, scheduled or a capacity block), x86_64,
 // billed as plain Linux/UNIX (PlatformDetails and UsageOperation: RHEL, SUSE

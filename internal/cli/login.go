@@ -1,17 +1,52 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 
 	"github.com/ThePun1sh3R/costhound/internal/inventory"
 )
+
+const defaultAWSRegion = "us-east-1"
+
+func checkAWSIdentity(ctx context.Context, cfg *aws.Config, flagRegion bool) (*sts.GetCallerIdentityOutput, error) {
+	input := &sts.GetCallerIdentityInput{}
+	who, err := sts.NewFromConfig(*cfg).GetCallerIdentity(ctx, input)
+	if err == nil || !flagRegion || cfg.Region == defaultAWSRegion || ctx.Err() != nil || !retryIdentityInDefaultRegion(err) {
+		return who, err
+	}
+
+	fallback := *cfg
+	fallback.Region = defaultAWSRegion
+	who, err = sts.NewFromConfig(fallback).GetCallerIdentity(ctx, input, func(o *sts.Options) {
+		o.Retryer = aws.NopRetryer{}
+	})
+	if err == nil {
+		cfg.Region = fallback.Region
+	}
+	return who, err
+}
+
+func retryIdentityInDefaultRegion(err error) bool {
+	if isAWSUnreachable(err) {
+		return true
+	}
+	var endpoint *aws.EndpointNotFoundError
+	if errors.As(err, &endpoint) || strings.Contains(err.Error(), "failed to resolve service endpoint") {
+		return true
+	}
+	var api smithy.APIError
+	return errors.As(err, &api) && (api.ErrorCode() == "RegionDisabledException" || api.ErrorCode() == "OptInRequired")
+}
 
 // configHelp says what to do when the AWS config can't load: on a first
 // run, usually a -profile that doesn't exist.
@@ -24,21 +59,33 @@ func configHelp(err error) string {
 	return fmt.Sprintf("costhound: can't load AWS config: %v", err)
 }
 
-// applyAWSRegion keeps cfg.Region when set; otherwise uses the first
-// -regions value, else us-east-1 so STS and -check work with no region set.
-func applyAWSRegion(cfg *aws.Config, regionsFlag string) {
-	if cfg == nil {
-		return
+// applyAWSRegion keeps a configured region or picks one for STS and -check.
+// It returns whether the region came from the flag.
+func applyAWSRegion(cfg *aws.Config, regionsFlag string) bool {
+	if cfg == nil || cfg.Region != "" {
+		return false
 	}
-	if cfg.Region != "" {
-		return
-	}
-	if r := firstFlagRegion(regionsFlag); r != "" {
+	if r := firstFlagRegion(regionsFlag); slices.Contains(knownAWSRegions, r) {
 		cfg.Region = r
-		return
+		return true
 	}
-	cfg.Region = "us-east-1"
+	cfg.Region = defaultAWSRegion
+	return false
 }
+
+// Region names from the SDK's partition metadata. Its endpoint resolver also
+// returns URLs for unknown names, so endpoint resolution alone can't validate
+// the region used for the login check.
+var knownAWSRegions = strings.Fields(`
+	af-south-1 ap-east-1 ap-east-2 ap-northeast-1 ap-northeast-2 ap-northeast-3
+	ap-south-1 ap-south-2 ap-southeast-1 ap-southeast-2 ap-southeast-3 ap-southeast-4
+	ap-southeast-5 ap-southeast-6 ap-southeast-7 ca-central-1 ca-west-1
+	eu-central-1 eu-central-2 eu-north-1 eu-south-1 eu-south-2 eu-west-1 eu-west-2 eu-west-3
+	il-central-1 me-central-1 me-south-1 me-west-1 mx-central-1 sa-east-1 sa-west-1
+	us-east-1 us-east-2 us-west-1 us-west-2
+	cn-north-1 cn-northwest-1 eusc-de-east-1 us-iso-east-1 us-iso-west-1
+	us-isob-east-1 us-isob-west-1 eu-isoe-west-1 us-isof-east-1 us-isof-south-1 us-gov-east-1 us-gov-west-1
+`)
 
 func firstFlagRegion(flagValue string) string {
 	for _, r := range strings.Split(flagValue, ",") {

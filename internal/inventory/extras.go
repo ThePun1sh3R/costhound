@@ -119,6 +119,7 @@ type RecoveryPoint struct {
 	// that time is in the past, but only for EBS points whose lifecycle opts
 	// in to archiving (ArchiveOptIn): AWS ignores the cold rule for others.
 	ColdAt       *time.Time
+	DeleteAt     *time.Time // CalculatedLifecycle.DeleteAt
 	ArchiveOptIn bool
 	// VaultAccount is the account that owns the vault (from BackupVaultArn).
 	// A ResourceArn from another account is a cross-account copy.
@@ -583,9 +584,10 @@ func loadRecoveryPoints(ctx context.Context, r *Region, c BackupAPI) error {
 				if x.Status != backuptypes.RecoveryPointStatusCompleted && x.Status != backuptypes.RecoveryPointStatusExpired {
 					continue
 				}
-				var coldAt *time.Time
+				var coldAt, deleteAt *time.Time
 				if x.CalculatedLifecycle != nil {
 					coldAt = x.CalculatedLifecycle.MoveToColdStorageAt
+					deleteAt = x.CalculatedLifecycle.DeleteAt
 				}
 				vaultType := x.VaultType
 				if vaultType == "" {
@@ -601,6 +603,7 @@ func loadRecoveryPoints(ctx context.Context, r *Region, c BackupAPI) error {
 				r.RecoveryPoints = append(r.RecoveryPoints, RecoveryPoint{Vault: aws.ToString(v.BackupVaultName), VaultType: vaultType,
 					ARN: aws.ToString(x.RecoveryPointArn), ResourceArn: aws.ToString(x.ResourceArn), ResourceType: aws.ToString(x.ResourceType),
 					Bytes: aws.ToInt64(x.BackupSizeInBytes), Created: x.CreationDate, PlanID: planIDOf(x.CreatedBy), ColdAt: coldAt,
+					DeleteAt:     deleteAt,
 					ArchiveOptIn: x.Lifecycle != nil && aws.ToBool(x.Lifecycle.OptInToArchiveForSupportedResources),
 					VaultAccount: ARNAccount(vaultArn)})
 			}
