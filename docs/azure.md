@@ -1,6 +1,6 @@
 # Azure setup (preview)
 
-Pro and Team can run 108 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
+Pro and Team can run 110 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -11,7 +11,7 @@ Pro and Team can run 108 Azure preview checks, including the Azure Advisor check
 
 ## 2. Least-privilege access
 
-Grant the built-in **Reader** role on each subscription you will scan. Owner and Contributor include Reader access. costhound sends allowlisted GET requests to Azure Resource Manager and reads resource metadata and metrics.
+Grant the built-in **Reader** role on each subscription you will scan. Owner and Contributor include Reader access. costhound reads resource metadata and metrics through allowlisted Azure Resource Manager GET routes. It also sends a fixed, read-only Cost Management Query POST on each scanned subscription.
 
 The one read outside ARM is a fixed query of each workspace's Usage table (how many GB each table took per day, no log content) on `api.loganalytics.azure.com`; Reader includes it (`Microsoft.OperationalInsights/workspaces/query/read`). A workspace whose data access mode needs a data role, or a query that fails, is reported as not read.
 
@@ -22,6 +22,8 @@ az role assignment create --assignee <your-object-id-or-upn> --role Reader --sco
 ```
 
 Reservation and savings-plan purchase advice (`azure-reservation-to-buy`, `azure-savings-plan-to-buy`) call Cost Management reads on each subscription (`Microsoft.Consumption/reservationRecommendations/read`, `Microsoft.CostManagement/benefitRecommendations/read`). Grant **Cost Management Reader** on the subscription when Reader alone returns empty or forbidden on those paths.
+
+`azure-data-transfer-spend` sends one fixed Cost Management query (`Microsoft.CostManagement/query/read`). Reader usually covers it. If the query returns forbidden, grant **Cost Management Reader** on the subscription. On Enterprise Agreement accounts, turn on **AO view charges**.
 
 Team, unattended service principal (secret in `$AZURE_CLIENT_SECRET`, never on the command line):
 
@@ -285,7 +287,7 @@ The same check covers provisioned General Purpose and Business Critical vCore si
 
 ## 8. Privacy
 
-GET-only to an allowlisted set of ARM routes. Metadata and metrics only; never data inside resources. Findings, history and the ledger stay on your machine. Outside Azure, the only optional call is a Slack webhook you pass yourself. Retail prices are read anonymously from `prices.azure.com`.
+The ARM allowlist permits GET reads and a fixed Cost Management Query POST on scanned subscriptions. The scanner reads resource metadata, metrics and billed transfer charges. Findings, history and the ledger stay on your machine. Outside Azure, the only optional call is a Slack webhook you pass yourself. Retail prices are read anonymously from `prices.azure.com`.
 
 ## 9. Troubleshooting
 
@@ -301,7 +303,7 @@ GET-only to an allowlisted set of ARM routes. Metadata and metrics only; never d
 ## What it scans
 
 <details>
-<summary><b>Show the 108 Azure checks</b></summary>
+<summary><b>Show the 110 Azure checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -330,6 +332,8 @@ GET-only to an allowlisted set of ARM routes. Metadata and metrics only; never d
 | Previous-generation running VMs | Standalone running VMs on v1–v3 sizes Microsoft has announced for retirement when a cheaper D/E v5 size in the same region has at least the same vCPUs and memory; skips Ultra or ephemeral OS disks and VMs flagged idle, oversized or stopped-allocated in the same scan |
 | Unused Standard static public IPv4 | Standard static public IPv4 addresses with no IP configuration or NAT gateway |
 | Idle NAT gateways | Standard NAT gateways with no subnets, or with covered zero ByteCount |
+| Data-transfer charges by meter and region, from your bill | Shows last month's actual USD transfer charges when the subscription spent at least $25. Cost-only. |
+| High NAT gateway and Azure Firewall data-processing charges | Estimates data processing at the retail per-GB rate for attached Standard NAT gateways and active firewalls with a matching meter. Reports resources at $20/month or more. Cost-only. |
 | Empty Standard load balancers | Standard regional internal or public LBs with billable rules and empty backends |
 | Idle Application Gateway v2 | Standard_v2 / WAF_v2 gateways with covered zero requests and bytes |
 | VPN gateways with no connections | VPN gateways with zero connections and no point-to-site pool |

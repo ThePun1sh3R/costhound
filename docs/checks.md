@@ -166,6 +166,7 @@
 | azure | `azure-cosmos-extra-regions-nonprod` | pro (preview) | Non-production Cosmos DB account replicated to more than one region | live list price | no |
 | azure | `azure-cosmos-overprovisioned-throughput` | pro (preview) | Cosmos DB overprovisioned throughput | live list price | no |
 | azure | `azure-cosmos-throughput-mode` | pro (preview) | Cosmos DB throughput whose 30-day hourly use costs less on the other billing mode (manual or autoscale) | live list price | no |
+| azure | `azure-data-transfer-spend` | pro (preview) | Data-transfer charges by meter and region, from your bill | cost-only | no |
 | azure | `azure-deleted-managed-hsm` | pro (preview) | Deleted Managed HSM pools still billed until purge | live list price | no |
 | azure | `azure-disk-provisioned-performance` | pro (preview) | Premium SSD v2 or Ultra disks over-provisioned | live list price | no |
 | azure | `azure-empty-aks-standard` | pro (preview) | Empty AKS Standard clusters | live list price | no |
@@ -219,6 +220,7 @@
 | azure | `azure-log-analytics-commitment-tier` | pro (preview) | Log Analytics workspaces on the wrong pricing tier for their daily ingestion | live list price | no |
 | azure | `azure-log-analytics-retention` | pro (preview) | Log Analytics tables paying for interactive retention past the free days | live list price | no |
 | azure | `azure-ml-idle-min-nodes` | pro (preview) | Azure ML compute cluster keeping idle minimum nodes | live list price | no |
+| azure | `azure-nat-firewall-data-processing` | pro (preview) | High NAT gateway and Azure Firewall data-processing charges | cost-only | no |
 | azure | `azure-netapp-pool-unallocated` | pro (preview) | NetApp capacity pools with unallocated space | live list price | no |
 | azure | `azure-old-snapshot` | pro (preview) | Old managed-disk snapshots | unpriced | no |
 | azure | `azure-oversized-app-service-plan` | pro (preview) | Oversized paid App Service plans | live list price | no |

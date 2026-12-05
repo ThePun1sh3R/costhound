@@ -7,3 +7,5 @@ The S3 incomplete upload and old version checks use regional storage list prices
 The Pro Spot check looks at tagged non-production Auto Scaling groups and EKS node groups. It compares each instance’s regional On-Demand rate with the highest Spot rate for its type and Availability Zone in the last seven days. That gives a savings floor for those seven days. Rates can change, and EC2 can interrupt Spot capacity with a two-minute notice.
 
 Findings with a price are shown in US dollars. Purchase advice and some findings that need review stay unpriced. See the [check list](checks.md) and the price notes for [Azure](azure.md#7-prices) and [Google Cloud](gcp.md#7-prices).
+
+Azure transfer spend comes from subscription Cost Management ActualCost for the last full UTC month. NAT gateway and Azure Firewall processing estimates use 14 full UTC days of Azure Monitor totals, scaled to 30.4 days and priced per GB through the Azure Retail Prices API. Both amounts stay out of the waste total.

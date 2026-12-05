@@ -77,13 +77,14 @@ Open `report.html` to sort and filter findings and see what each fix could save.
 |---|---|
 | Free | 43 AWS checks, with text and JSON reports. |
 | Pro | 103 more AWS checks, 108 Azure and 85 Google Cloud checks in preview, HTML reports and fix bundles. |
+| Pro | 103 more AWS checks, 110 Azure and 84 Google Cloud checks in preview, HTML reports and fix bundles. |
 | Team | 3 more AWS checks, AWS Organization scans, a local dashboard and CI gates. |
 
 [Pricing](https://costhound.dev/pricing)
 
 ## Safe by design
 
-- Scans are read-only. costhound refuses every write call before sending it.
+- Scans are read-only, including Azure transfer spend (`Microsoft.CostManagement/query/read`). costhound refuses every write call before sending it.
 - Reports stay on your machine unless you share them. No telemetry.
 - You review each fix and decide whether to run it.
 
