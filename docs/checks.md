@@ -320,6 +320,7 @@
 | gcp | `gcp-mig-off-hours` | pro (preview) | Non-production managed instance groups idle at the same hours every week | catalog snapshot | no |
 | gcp | `gcp-monitoring-ingest` | pro (preview) | Metric types that ingest the most chargeable data into Cloud Monitoring | catalog snapshot | no |
 | gcp | `gcp-multiregion-bucket-nonprod` | pro (preview) | Non-production bucket in a multi-region | catalog snapshot | no |
+| gcp | `gcp-nat-data-processing` | pro (preview) | Public Cloud NAT data processing cost | cost-only | no |
 | gcp | `gcp-old-custom-image` | pro (preview) | Old custom images | catalog snapshot | no |
 | gcp | `gcp-old-machine-image` | pro (preview) | Old machine images | catalog snapshot | no |
 | gcp | `gcp-old-snapshot` | pro (preview) | Old disk snapshots | catalog snapshot | no |

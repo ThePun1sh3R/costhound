@@ -1,6 +1,6 @@
 # Google Cloud setup (preview)
 
-Pro and Team can run 84 Google Cloud preview checks. The report is labelled GCP (preview). See [what it scans](#what-it-scans).
+Pro and Team can run 85 Google Cloud preview checks. The report is labelled GCP (preview). See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -20,6 +20,8 @@ Grant **Viewer** (`roles/viewer`) and **Recommender Viewer** (`roles/recommender
 **Log ingest** (`gcp-log-ingest`) reads Cloud Monitoring `logging.googleapis.com/byte_count` grouped by `metric.label.log` over the same 14-day UTC window as most usage checks, scaled to a 30.4-day month. It skips _Required audit logs that are not billed, prices standard ingest from the catalog free tier and paid GiB rate, and prices VPC flow, firewall and NAT logs at the vended GiB rate. The saving is what excluding those bytes would cost at list price; the check does not judge whether the logs are used, so treat the dollars as an upper bound to review, not proven waste.
 
 **Monitoring metric ingest** (`gcp-monitoring-ingest`) reads `monitoring.googleapis.com/billing/bytes_ingested` and `samples_ingested` grouped by `metric.label.metric_type` over the same window, scaled to a 30.4-day month. It prices chargeable Ops Agent, workload, custom, external, logs-based and Managed Prometheus metric types from the catalog tiered MiB and sample SKUs and reports up to five types whose excluding would save at least $25/month at list price. It does not judge whether those metrics are used; the dollars are an upper bound to review, not proven waste.
+
+**Public Cloud NAT data processing** (`gcp-nat-data-processing`) requires daily sent and received bytes for all 14 full UTC days. It projects the combined GiB to a 30.4-day month and shows processing costs of at least $20/month outside the waste total. If the regional price is missing or invalid, the check shows usage with the cost unavailable at a projected volume of at least $20 divided by the $0.045/GiB public list rate (about 444.44 GiB/month). The metrics give no destination breakdown. Router inventory is covered by `roles/compute.viewer` (`compute.routers.list`) and the counters by `roles/monitoring.viewer` (`monitoring.timeSeries.list`).
 
 **Cloud TPUs with idle TensorCores** (`gcp-idle-tpu`) lists TPU VM nodes by zone and checks 14 full UTC days of `tpu_worker` idle duration for READY nodes. Reserved nodes are skipped, and nodes without a covered `tpu_worker` idle metric are shown as not read. On-demand v5e, v5p and v6e estimates use the topology's chip count and the regional chip-hour rate.
 
@@ -243,7 +245,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 ## What it scans
 
 <details>
-<summary><b>Show the 84 Google Cloud checks</b></summary>
+<summary><b>Show the 85 Google Cloud checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -264,6 +266,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 | Non-production managed instance groups idle at the same hours every week | Non-production zonal and regional MIGs whose members are idle on a repeating weekly schedule. Savings cover member vCPU and memory. Disks keep billing. |
 | Idle pd-ssd that fit pd-balanced | pd-ssd disks on running VMs whose covered IOPS/throughput fit pd-balanced limits |
 | Idle Public NAT gateways | Public NATs with no attributable subnets, or with covered zero NAT bytes |
+| Public Cloud NAT data processing cost | Gateways with at least $20/month in data processing, shown outside the waste total. With no valid regional rate, the check applies the equivalent volume threshold at the public list rate. |
 | Idle HTTP(S) forwarding rules | Global external HTTP(S) forwarding rules with empty backends or covered zero requests |
 | Idle Classic VPN tunnels | ESTABLISHED Classic VPN tunnels with covered zero traffic |
 | Idle Cloud SQL PostgreSQL | Running Enterprise Cloud SQL PostgreSQL with covered low CPU and near-zero backends |
