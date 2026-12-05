@@ -12,7 +12,7 @@ import (
 
 // endpointAZs is how many AZs (ENIs) an interface endpoint is billed for.
 func endpointAZs(e ec2types.VpcEndpoint) int {
-	return max(len(e.NetworkInterfaceIds), len(e.SubnetIds), 1)
+	return max(len(e.NetworkInterfaceIds), len(e.SubnetIds))
 }
 
 func isInterface(e ec2types.VpcEndpoint) bool {
@@ -41,6 +41,9 @@ func PaidS3Endpoint(r *inventory.Region, o Options) []Finding {
 			continue // both exist: the interface one is there for outside clients on purpose
 		}
 		azs := endpointAZs(e)
+		if azs == 0 {
+			continue
+		}
 		short := svc[strings.LastIndex(svc, ".")+1:]
 		out = append(out, Finding{
 			Check: "paid-s3-endpoint", Region: r.Name, Resource: aws.ToString(e.VpcEndpointId),

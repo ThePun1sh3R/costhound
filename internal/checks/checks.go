@@ -576,7 +576,7 @@ func StoppedInstances(r *inventory.Region, o Options) []Finding {
 		id := aws.ToString(in.InstanceId)
 		var cost float64
 		var gib int32
-		var ids []string
+		var ids, retained []string
 		n := 0
 		for _, bd := range in.BlockDeviceMappings {
 			if bd.Ebs == nil {
@@ -586,6 +586,9 @@ func StoppedInstances(r *inventory.Region, o Options) []Finding {
 				cost += volumeMonthly(r, v)
 				gib += aws.ToInt32(v.Size)
 				ids = append(ids, aws.ToString(v.VolumeId))
+				if bd.Ebs.DeleteOnTermination != nil && !*bd.Ebs.DeleteOnTermination {
+					retained = append(retained, aws.ToString(v.VolumeId))
+				}
 				n++
 			}
 		}
@@ -596,6 +599,11 @@ func StoppedInstances(r *inventory.Region, o Options) []Finding {
 		if t := stoppedSince(in); t != nil {
 			since = ageText(o.Now, t)
 		}
+		fix := []string{fmt.Sprintf("aws ec2 create-image --region %s --instance-id %s --name %s-backup-%s", r.Name, id, id, o.Now.UTC().Format("20060102"))}
+		if len(retained) > 0 {
+			fix = append(fix, "# "+strings.Join(retained, ", ")+" will keep billing after termination (DeleteOnTermination is disabled)")
+		}
+		fix = append(fix, fmt.Sprintf("aws ec2 terminate-instances --region %s --instance-ids %s", r.Name, id))
 		out = append(out, Finding{
 			Check:      "stopped-instance",
 			Region:     r.Name,
@@ -603,11 +611,8 @@ func StoppedInstances(r *inventory.Region, o Options) []Finding {
 			Detail:     fmt.Sprintf("%s, stopped since %s; %d volume(s), %d GiB still billed", in.InstanceType, since, n, gib),
 			MonthlyUSD: cost,
 			Priced:     true,
-			Fix: []string{
-				fmt.Sprintf("aws ec2 create-image --region %s --instance-id %s --name %s-backup-%s", r.Name, id, id, o.Now.UTC().Format("20060102")),
-				fmt.Sprintf("aws ec2 terminate-instances --region %s --instance-ids %s", r.Name, id),
-			},
-			Facts: facts("instance", id, "type", string(in.InstanceType), "volumes", strings.Join(ids, " ")),
+			Fix:        fix,
+			Facts:      facts("instance", id, "type", string(in.InstanceType), "volumes", strings.Join(ids, " ")),
 		})
 	}
 	return out
@@ -637,6 +642,11 @@ func IdleIPs(r *inventory.Region, o Options) []Finding {
 		}
 		ip := aws.ToString(a.PublicIp)
 		alloc := aws.ToString(a.AllocationId)
+		var fix []string
+		if association := aws.ToString(a.AssociationId); association != "" {
+			fix = append(fix, fmt.Sprintf("aws ec2 disassociate-address --region %s --association-id %s", r.Name, association))
+		}
+		fix = append(fix, fmt.Sprintf("aws ec2 release-address --region %s --allocation-id %s", r.Name, alloc))
 		out = append(out, Finding{
 			Check:      "idle-ip",
 			Region:     r.Name,
@@ -644,7 +654,7 @@ func IdleIPs(r *inventory.Region, o Options) []Finding {
 			Detail:     fmt.Sprintf("Elastic IP %s; releasing it gives the address up for good, so check DNS and allowlists first", why),
 			MonthlyUSD: pb(r).PublicIPv4Monthly(),
 			Priced:     true,
-			Fix:        []string{fmt.Sprintf("aws ec2 release-address --region %s --allocation-id %s", r.Name, alloc)},
+			Fix:        fix,
 			Facts:      facts("allocation", alloc, "ip", ip, "instance", onInstance),
 		})
 	}

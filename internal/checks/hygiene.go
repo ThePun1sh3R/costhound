@@ -641,6 +641,10 @@ func BackupOrphans(r *inventory.Region, o Options) []Finding {
 	read := map[string]bool{
 		"EBS": !slices.ContainsFunc(r.Skipped, func(s inventory.Skip) bool { return s.What == "ec2:DescribeVolumes" }),
 		"EC2": !slices.ContainsFunc(r.Skipped, func(s inventory.Skip) bool { return s.What == "ec2:DescribeInstances" }),
+	var volumesIncomplete, instancesIncomplete bool
+	for _, s := range r.Skipped {
+		volumesIncomplete = volumesIncomplete || s.What == "ec2:DescribeVolumes"
+		instancesIncomplete = instancesIncomplete || s.What == "ec2:DescribeInstances"
 	}
 	alive := map[string]bool{}
 	for _, v := range r.Volumes {
@@ -667,6 +671,16 @@ func BackupOrphans(r *inventory.Region, o Options) []Finding {
 	var order []string
 	for _, p := range r.RecoveryPoints {
 		if !read[p.ResourceType] {
+		switch p.ResourceType {
+		case "EBS":
+			if volumesIncomplete {
+				continue
+			}
+		case "EC2":
+			if instancesIncomplete {
+				continue
+			}
+		default:
 			continue
 		}
 		_, res, ok := strings.Cut(p.ResourceArn, ":"+r.Name+":")

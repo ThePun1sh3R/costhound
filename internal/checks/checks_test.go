@@ -424,6 +424,19 @@ func TestStoppedInstances(t *testing.T) {
 	wantUSD(t, f, 5)
 }
 
+func TestStoppedInstanceFixMentionsRetainedVolumes(t *testing.T) {
+	r := fixture()
+	for i := range r.Instances {
+		if aws.ToString(r.Instances[i].InstanceId) == "i-stop" {
+			r.Instances[i].BlockDeviceMappings[0].Ebs.DeleteOnTermination = aws.Bool(false)
+		}
+	}
+	f := byResource(StoppedInstances(r, opts()))["i-stop"]
+	if !strings.Contains(strings.Join(f.Fix, "\n"), "vol-stop will keep billing after termination") {
+		t.Errorf("termination fix must mention retained volume charges: %q", f.Fix)
+	}
+}
+
 func TestStoppedUnknownDateCounts(t *testing.T) {
 	r := fixture()
 	r.Instances = []ec2types.Instance{inst("i-x", "m5.large", ec2types.InstanceStateNameStopped, "", "vol-stop")}
@@ -462,6 +475,11 @@ func TestIdleIPs(t *testing.T) {
 	}
 	if fix := got["203.0.113.1"].Fix[0]; fix != "aws ec2 release-address --region eu-west-1 --allocation-id eipalloc-free" {
 		t.Errorf("fix = %q", fix)
+	}
+	stopped := got["203.0.113.3"].Fix
+	if len(stopped) != 2 || stopped[0] != "aws ec2 disassociate-address --region eu-west-1 --association-id a2" ||
+		stopped[1] != "aws ec2 release-address --region eu-west-1 --allocation-id eipalloc-stop" {
+		t.Errorf("an associated EIP must be disassociated before release: %q", stopped)
 	}
 }
 
@@ -882,6 +900,14 @@ func TestPaidS3Endpoint(t *testing.T) {
 	wantUSD(t, got["vpce-s3-paid"], 2*7.30)
 }
 
+func TestPaidS3EndpointWithoutAZs(t *testing.T) {
+	r := fixture()
+	r.VpcEndpoints[1].SubnetIds = nil
+	if got := PaidS3Endpoint(r, opts()); len(got) != 0 {
+		t.Fatalf("no billable AZs without subnets or ENIs: %+v", got)
+	}
+}
+
 func TestOldCacheNodes(t *testing.T) {
 	r := fixture()
 	r.Usage.Tail.CacheCommands["old-memcache"] = 1 // busy so Pro doesn't leave it to idle-elasticache
@@ -1067,6 +1093,26 @@ func TestBackupOrphansPricesEachVault(t *testing.T) {
 	wantUSD(t, BackupOrphans(r, opts())[0], 8.90)
 	r.RecoveryPoints[0].ColdAt, r.RecoveryPoints[0].ArchiveOptIn = &coldAt, true
 	wantUSD(t, BackupOrphans(r, opts())[0], 4.00) // archived points use the archive rate in any vault
+}
+
+func TestBackupOrphansSkipsIncompleteEC2Inventory(t *testing.T) {
+	for _, tt := range []struct {
+		name, call, want string
+	}{
+		{"denied volumes", "ec2:DescribeVolumes", "instance/i-gone (deleted)"},
+		{"partial instances", "ec2:DescribeInstances", "volume/vol-gone (deleted)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := fixture()
+			r.RecoveryPoints = append(r.RecoveryPoints, inventory.RecoveryPoint{
+				ResourceType: "EC2", ResourceArn: "arn:aws:ec2:eu-west-1:123456789012:instance/i-gone",
+			})
+			r.Skipped = append(r.Skipped, inventory.Skip{What: tt.call, Error: "AccessDenied"})
+			if got := BackupOrphans(r, opts()); len(got) != 1 || got[0].Resource != tt.want {
+				t.Fatalf("want only %s from the complete inventory, got %+v", tt.want, got)
+			}
+		})
+	}
 }
 
 func TestEFSNoMountTargets(t *testing.T) {

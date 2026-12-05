@@ -57,6 +57,7 @@ from moto.ec2.responses.instances import InstanceResponse
 from moto.ec2.responses.reserved_instances import ReservedInstances
 from moto.ec2.responses.spot_instances import SpotInstances
 from moto.emrserverless.models import Application, EMRServerlessBackend
+from moto.kinesis.models import Stream
 from moto.moto_server.werkzeug_app import DomainDispatcherApplication
 from moto.osis.models import Pipeline
 from moto.rds.models import DBProxy, rds_backends
@@ -118,6 +119,15 @@ def pca_fixture_json(self):
         response["UsageMode"] = "GENERAL_PURPOSE"  # moto hardcodes SHORT_LIVED_CERTIFICATE; AWS defaults to this
     return response
 CertificateAuthority.to_json = pca_fixture_json
+
+# Age the bundle stream so empty metrics cover its full usage window.
+kinesis_summary = Stream.to_json_summary
+def bundle_kinesis_summary(self):
+    response = kinesis_summary(self)
+    if self.stream_name == "e2e-bundle-clicks" and self.tags.get("e2e-age") == "old":
+        response["StreamDescriptionSummary"]["StreamCreationTimestamp"] -= timedelta(days=40)
+    return response
+Stream.to_json_summary = bundle_kinesis_summary
 
 init_notebook = FakeSagemakerNotebookInstance.__init__
 def init_fixture_notebook(self, *args, **kwargs):
