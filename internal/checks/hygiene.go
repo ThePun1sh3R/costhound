@@ -205,7 +205,9 @@ func ECRCleanup(r *inventory.Region, o Options) []Finding {
 }
 
 // LambdaOnX86 lists functions that still run on x86_64: arm64 (Graviton) is
-// about 20% cheaper per GB-second. One finding per region.
+// about 20% cheaper per GB-second. One finding per region. Priced only when
+// the scan already has Duration Sum and memory for the x86 functions
+// (GB-seconds over the window); otherwise it stays unpriced.
 func LambdaOnX86(r *inventory.Region, o Options) []Finding {
 	var names []string
 	for _, fn := range r.Functions {
@@ -223,12 +225,75 @@ func LambdaOnX86(r *inventory.Region, o Options) []Finding {
 		return nil
 	}
 	sort.Strings(names)
-	return []Finding{{
+	f := Finding{
 		Check: "lambda-x86", Region: r.Name, Key: "lambda-on-x86", Resource: fmt.Sprintf("%d function(s) on x86_64", len(names)),
 		Detail: fmt.Sprintf("%s: arm64 costs about 20%% less per GB-second, usually with the same or better speed", listSome(names, 5)),
 		Facts:  facts("functions", strings.Join(names, " ")), // every name the text shows (redaction collects them)
 		Fix:    []string{"# code without native x86 binaries (most Python, Node.js, Java) runs unchanged: redeploy with --architectures arm64 and test"},
-	}}
+	}
+	priceLambdaX86(r, o, names, &f)
+	return []Finding{f}
+}
+
+// priceLambdaX86 sets MonthlyUSD from Duration Sum × memory when the scan
+// already read those series; no new API calls. Duration already covered by
+// provisioned concurrency is left out (On-Demand GB-second rates don't apply).
+func priceLambdaX86(r *inventory.Region, o Options, names []string, f *Finding) {
+	if r.Usage == nil {
+		return
+	}
+	t := &r.Usage.Tail
+	w := max(o.UsageDays, 1)
+	month := pricing.HoursPerMonth / (float64(w) * 24)
+	x86, arm, src := lambdaGBSecondRates(t)
+	if x86 <= arm {
+		return
+	}
+	var gbs, pricedN float64
+	for _, name := range names {
+		dsum, ok := t.LambdaDurationSum[name]
+		if !ok {
+			continue
+		}
+		var mem int32
+		for _, fn := range r.Functions {
+			if aws.ToString(fn.FunctionName) == name {
+				mem = aws.ToInt32(fn.MemorySize)
+				break
+			}
+		}
+		if mem <= 0 {
+			continue
+		}
+		fnGBs := dsum / 1000 * float64(mem) / 1024
+		inv, hasInv := t.LambdaInvocations[name]
+		pc, hasPC := t.LambdaPCInvocations[name]
+		if hasInv && hasPC && inv > 0 && pc > 0 {
+			fnGBs *= max(0, 1-min(1, pc/inv)) // On-Demand share only
+		}
+		if fnGBs <= 0 {
+			continue
+		}
+		gbs += fnGBs
+		pricedN++
+	}
+	if pricedN == 0 || gbs <= 0 {
+		return
+	}
+	f.MonthlyUSD, f.Priced = gbs*month*(x86-arm), true
+	f.Detail += fmt.Sprintf("; about $%.2f a month from %.0f function(s) with duration read over %d days (%s)",
+		f.MonthlyUSD, pricedN, w, src)
+	f.Evidence = append(f.Evidence, fmt.Sprintf("CloudWatch AWS/Lambda Duration Sum × configured memory over %d days: %.0f On-Demand GB-seconds across %.0f x86 function(s); arm64 $%.7f vs x86 $%.7f per GB-second (%s)",
+		w, gbs, pricedN, arm, x86, src))
+}
+
+// lambdaGBSecondRates prefers the region's Price List rates when both arches
+// were loaded; otherwise the built-in us-east-1 first-tier rates.
+func lambdaGBSecondRates(t *inventory.Tail) (x86, arm float64, source string) {
+	if t != nil && t.LambdaGBSecond["x86_64"] > 0 && t.LambdaGBSecond["arm64"] > 0 {
+		return t.LambdaGBSecond["x86_64"], t.LambdaGBSecond["arm64"], "regional Price List rates"
+	}
+	return pricing.LambdaGBSecondX86, pricing.LambdaGBSecondArm, "us-east-1 first-tier GB-second rates"
 }
 
 // S3NoAbortMPU lists buckets with no rule to abort incomplete multipart
@@ -399,25 +464,108 @@ func cacheGroups(r *inventory.Region) []cacheGroup {
 	return out
 }
 
+// oldCacheGroups counts only previous-generation nodes in each managed
+// cache. A replication group mid-resize (some members already on a current
+// type) reports only the nodes still on the old type.
+func oldCacheGroups(r *inventory.Region) []cacheGroup {
+	type agg struct {
+		cacheGroup
+		types map[string]int
+	}
+	idx := map[string]int{}
+	var out []agg
+	for _, c := range r.CacheClusters {
+		fam, _, _ := strings.Cut(strings.TrimPrefix(c.NodeType, "cache."), ".")
+		if !oldCacheFamilies[fam] {
+			continue
+		}
+		key, rg := c.ID, false
+		if c.ReplicationGroup != "" {
+			key, rg = c.ReplicationGroup, true
+		}
+		if i, ok := idx[key]; ok {
+			out[i].types[c.NodeType] += c.Nodes
+			continue
+		}
+		idx[key] = len(out)
+		out = append(out, agg{
+			cacheGroup: cacheGroup{Name: key, Engine: c.Engine, Version: c.Version, NodeType: c.NodeType, Nodes: c.Nodes, ReplicationGroup: rg},
+			types:      map[string]int{c.NodeType: c.Nodes},
+		})
+	}
+	var groups []cacheGroup
+	for _, a := range out {
+		if len(a.types) != 1 {
+			continue // mixed previous-gen types in one group: don't guess
+		}
+		for typ, n := range a.types {
+			a.NodeType, a.Nodes = typ, n
+		}
+		if a.Nodes > 0 {
+			groups = append(groups, a.cacheGroup)
+		}
+	}
+	return groups
+}
+
 var oldCacheFamilies = map[string]bool{"t1": true, "t2": true, "m1": true, "m2": true, "m3": true, "m4": true, "r3": true, "r4": true, "c1": true}
 
 // OldCacheNodes finds ElastiCache clusters on previous-generation node types:
 // current generations (t4g, m7g, r7g, ...) are faster for about the same
-// price or less (m7g costs about 1% more than m4 at the same size).
+// price or less. Priced when the Price List has both the current and suggested
+// node On-Demand hours and the suggested type is cheaper ((current −
+// suggested) × nodes × 730); otherwise unpriced with Evidence that the move
+// is for performance per dollar. Idle caches are left to idle-elasticache.
 func OldCacheNodes(r *inventory.Region, o Options) []Finding {
 	var out []Finding
-	for _, g := range cacheGroups(r) {
-		fam, _, _ := strings.Cut(strings.TrimPrefix(g.NodeType, "cache."), ".")
-		if !oldCacheFamilies[fam] {
+	for _, g := range oldCacheGroups(r) {
+		if cacheLooksIdle(r, g.Name, o) {
+			r.Unjudged = append(r.Unjudged, "old-cache-nodes|"+g.Name)
 			continue
 		}
-		out = append(out, Finding{
+		suggest := pricing.ElastiCacheSuggested(g.NodeType)
+		f := Finding{
 			Check: "old-cache-nodes", Region: r.Name, Resource: g.Name, TagRef: cacheRef(g.Name, g.ReplicationGroup),
 			Detail: fmt.Sprintf("%s %s on %d x %s, a previous-generation node type: Graviton nodes (t4g, m7g, r7g) are faster for about the same price or less", g.Engine, g.Version, g.Nodes, g.NodeType),
 			Fix:    []string{"# change the node type during a maintenance window; test on a copy first"},
-		})
+			Facts:  facts("cache", g.Name, "engine", strings.ToLower(g.Engine), "from_type", g.NodeType, "nodes", itoa(g.Nodes)),
+		}
+		if suggest != "" {
+			f.Facts["to_type"] = suggest
+			f.Detail = fmt.Sprintf("%s %s on %d x %s, a previous-generation node type; %s is the current Graviton type of the same size",
+				g.Engine, g.Version, g.Nodes, g.NodeType, suggest)
+			priceOldCacheNode(r, g, suggest, &f)
+		}
+		out = append(out, f)
 	}
 	return out
+}
+
+// priceOldCacheNode prices a move to the suggested node type from the
+// region's Price List (CacheNodeHour), when both hours are known.
+func priceOldCacheNode(r *inventory.Region, g cacheGroup, suggest string, f *Finding) {
+	if r.Usage == nil {
+		return
+	}
+	engine := strings.ToLower(g.Engine)
+	now, ok1 := r.Usage.Tail.CacheNodeHour[engine+"/"+g.NodeType]
+	then, ok2 := r.Usage.Tail.CacheNodeHour[engine+"/"+suggest]
+	if !ok1 || !ok2 || now <= 0 || then <= 0 {
+		return
+	}
+	src := r.Name + " Price List prices"
+	switch {
+	case then < now:
+		f.MonthlyUSD, f.Priced = float64(g.Nodes)*(now-then)*pricing.HoursPerMonth, true
+		f.Detail += fmt.Sprintf(": $%.4f instead of $%.4f a node-hour (%s)", then, now, src)
+		f.Evidence = append(f.Evidence, fmt.Sprintf("%s: %s $%.4f a node-hour, %s $%.4f", src, g.NodeType, now, suggest, then))
+	case then > now:
+		f.Evidence = append(f.Evidence, fmt.Sprintf("%s costs $%.4f vs %s $%.4f a node-hour (%s): the move is for performance per dollar, not a list-price saving",
+			suggest, then, g.NodeType, now, src))
+	default:
+		f.Evidence = append(f.Evidence, fmt.Sprintf("%s costs the same as %s a node-hour (%s): the move is for performance per dollar, not a list-price saving",
+			suggest, g.NodeType, src))
+	}
 }
 
 // DynamoDBNoAutoScaling finds provisioned tables with no auto scaling: they

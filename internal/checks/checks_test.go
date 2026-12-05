@@ -594,6 +594,9 @@ func coverageFixture() *inventory.Region {
 	addEKSNodeGroupFixture(r)
 	addSpotFixture(r)
 	addValkeyFixture(r)
+	if r.Usage != nil {
+		r.Usage.Tail.CacheCommands["old-memcache"] = 1 // busy so old-cache-nodes isn't parked for idle-elasticache
+	}
 	if BuildHasPro {
 		if r.Usage == nil {
 			r.Usage = &inventory.Usage{}
@@ -801,6 +804,24 @@ func TestLambdaOnX86(t *testing.T) {
 	if len(got) != 1 || got[0].Resource != "2 function(s) on x86_64" || !strings.Contains(got[0].Detail, "api, legacy") {
 		t.Fatalf("got %+v", got)
 	}
+	if got[0].Priced || got[0].MonthlyUSD != 0 {
+		t.Fatalf("without duration usage it stays unpriced: %+v", got[0])
+	}
+}
+
+func TestLambdaOnX86WithUsage(t *testing.T) {
+	r := fixture()
+	// api: 512 MB, 14 days of Duration Sum = 2e9 ms → GB-s = 2e9/1000 * 0.5
+	r.Usage.Tail.LambdaDurationSum = map[string]float64{"api": 2e9}
+	o := opts()
+	f := LambdaOnX86(r, o)[0]
+	w := max(o.UsageDays, 1)
+	month := pricing.HoursPerMonth / (float64(w) * 24)
+	gbs := 2e9 / 1000 * 0.5
+	wantUSD(t, f, gbs*month*(pricing.LambdaGBSecondX86-pricing.LambdaGBSecondArm))
+	if !strings.Contains(f.Detail, "api, legacy") || !strings.Contains(strings.Join(f.Evidence, "\n"), "GB-seconds") {
+		t.Fatalf("detail/evidence: %+v", f)
+	}
 }
 
 func TestS3NoAbortMPU(t *testing.T) {
@@ -862,9 +883,71 @@ func TestPaidS3Endpoint(t *testing.T) {
 }
 
 func TestOldCacheNodes(t *testing.T) {
-	got := byResource(OldCacheNodes(fixture(), opts()))
+	r := fixture()
+	r.Usage.Tail.CacheCommands["old-memcache"] = 1 // busy so Pro doesn't leave it to idle-elasticache
+	got := byResource(OldCacheNodes(r, opts()))
 	if len(got) != 1 || !strings.Contains(got["old-memcache"].Detail, "2 x cache.t2.medium") {
 		t.Fatalf("got %v", got)
+	}
+	if got["old-memcache"].Priced {
+		t.Fatalf("fixture has no twin price: %+v", got["old-memcache"])
+	}
+}
+
+func TestOldCacheNodesPriced(t *testing.T) {
+	r := fixture()
+	r.Usage.Tail.CacheCommands["old-memcache"] = 100 // busy: not idle-elasticache's
+	r.Usage.Tail.CacheNodeHour = map[string]float64{
+		"memcached/cache.t2.medium":  0.068,
+		"memcached/cache.t4g.medium": 0.052,
+	}
+	f := byResource(OldCacheNodes(r, opts()))["old-memcache"]
+	wantUSD(t, f, 2*(0.068-0.052)*730)
+	if f.Facts["to_type"] != "cache.t4g.medium" || !strings.Contains(f.Detail, "cache.t4g.medium") {
+		t.Fatalf("%+v", f)
+	}
+}
+
+func TestOldCacheNodesMidResizeCountsOnlyOld(t *testing.T) {
+	r := fixture()
+	r.CacheClusters = []inventory.CacheCluster{
+		{ID: "rg-0001-001", ReplicationGroup: "rg", Engine: "redis", Version: "6.2", NodeType: "cache.m4.large", Nodes: 1},
+		{ID: "rg-0001-002", ReplicationGroup: "rg", Engine: "redis", Version: "6.2", NodeType: "cache.m7g.large", Nodes: 1},
+	}
+	r.Usage.Tail.CacheCommands = map[string]float64{"rg": 50}
+	r.Usage.Tail.CacheNodeHour = map[string]float64{
+		"redis/cache.m4.large": 0.168, "redis/cache.m7g.large": 0.152,
+	}
+	f := byResource(OldCacheNodes(r, opts()))["rg"]
+	wantUSD(t, f, 1*(0.168-0.152)*730)
+	if f.Facts["nodes"] != "1" {
+		t.Fatalf("only the remaining old node: %+v", f)
+	}
+}
+
+func TestLambdaOnX86ExcludesProvisionedConcurrency(t *testing.T) {
+	r := fixture()
+	r.Usage.Tail.LambdaDurationSum = map[string]float64{"api": 2e9}
+	r.Usage.Tail.LambdaInvocations = map[string]float64{"api": 1000}
+	r.Usage.Tail.LambdaPCInvocations = map[string]float64{"api": 1000} // all on PC
+	f := LambdaOnX86(r, opts())[0]
+	if f.Priced || f.MonthlyUSD != 0 {
+		t.Fatalf("entirely on provisioned concurrency must not use On-Demand rates: %+v", f)
+	}
+}
+
+func TestLambdaOnX86RegionalRates(t *testing.T) {
+	r := fixture()
+	r.Usage.Tail.LambdaDurationSum = map[string]float64{"api": 2e9}
+	r.Usage.Tail.LambdaGBSecond = map[string]float64{"x86_64": 0.00002, "arm64": 0.000015}
+	o := opts()
+	f := LambdaOnX86(r, o)[0]
+	w := max(o.UsageDays, 1)
+	month := pricing.HoursPerMonth / (float64(w) * 24)
+	gbs := 2e9 / 1000 * 0.5
+	wantUSD(t, f, gbs*month*(0.00002-0.000015))
+	if !strings.Contains(f.Detail, "regional Price List") {
+		t.Fatalf("%+v", f)
 	}
 }
 

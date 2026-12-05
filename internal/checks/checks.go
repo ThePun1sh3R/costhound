@@ -3,7 +3,6 @@
 package checks
 
 import (
-	"cmp"
 	"fmt"
 	"regexp"
 	"slices"
@@ -961,10 +960,11 @@ func NATWithoutS3Endpoint(r *inventory.Region, o Options) []Finding {
 }
 
 // OldInstanceTypes: old generations are slower, and usually cost more than a
-// current type of the same size. Never priced (a move needs testing); for a
-// plain Linux On-Demand c, m, r or t instance the Detail states what the
-// usual pick and the cheapest current type at least as big, offered in its
-// zone, cost an hour. EMR nodes are left out: EMR picks their types.
+// current type of the same size. Priced when the type it suggests costs less
+// On-Demand ((current − suggested) × 730); when the suggested type costs the
+// same or more, the finding stays unpriced (the move is for performance per
+// dollar). Stopped instances are skipped (no On-Demand hours to save). EMR
+// nodes are left out: EMR picks their types.
 func OldInstanceTypes(r *inventory.Region, o Options) []Finding {
 	var out []Finding
 	for _, in := range r.Instances {
@@ -979,12 +979,19 @@ func OldInstanceTypes(r *inventory.Region, o Options) []Finding {
 		if repl == "" {
 			continue
 		}
-		out = append(out, Finding{
+		id := aws.ToString(in.InstanceId)
+		if ec2LooksIdle(r, in, o) { // idle-ec2's: park, don't double-count the hour
+			r.Unjudged = append(r.Unjudged, "old-instance-type|"+id)
+			continue
+		}
+		f := Finding{
 			Check:    "old-instance-type",
 			Region:   r.Name,
-			Resource: label(aws.ToString(in.InstanceId), in.Tags),
-			Detail:   oldDetail(r, in, repl),
-		})
+			Resource: label(id, in.Tags),
+			Facts:    facts("instance", id, "from_type", t),
+		}
+		f.Detail = oldDetail(r, in, repl, o, &f)
+		out = append(out, f)
 	}
 	return out
 }
@@ -992,8 +999,9 @@ func OldInstanceTypes(r *inventory.Region, o Options) []Finding {
 // oldDetail compares an old instance's hourly price with the usual pick
 // and the cheapest current x86 type at least as big offered in
 // its zone, all from one source; anything it can't price gets the plain
-// wording, with no price claim.
-func oldDetail(r *inventory.Region, in ec2types.Instance, repl string) string {
+// wording, with no price claim. When the suggested type is cheaper it
+// prices the monthly On-Demand saving; otherwise Evidence says why not.
+func oldDetail(r *inventory.Region, in ec2types.Instance, repl string, o Options, f *Finding) string {
 	typ := string(in.InstanceType)
 	plain := fmt.Sprintf("%s is an old generation; %s is the current one: compare their speed and price before moving", typ, repl)
 	if r.Offered == nil || !inventory.LinuxOnDemand(in, r.Name) {
@@ -1009,14 +1017,20 @@ func oldDetail(r *inventory.Region, in ec2types.Instance, repl string) string {
 	if len(opts) == 0 {
 		return plain
 	}
-	p, source := ec2Prices(r, append([]string{typ}, opts...))
-	if p == nil {
-		return plain
-	}
-	slices.SortStableFunc(opts, func(a, b string) int { return cmp.Compare(p[a], p[b]) })
-	cheap, now := opts[0], p[typ]
 	_, size, _ := strings.Cut(typ, ".")
 	usual := strings.Fields(repl)[0] + "." + size
+	p, source, suggested := oldInstancePrices(r, typ, usual, opts)
+	if p == nil || suggested == "" {
+		return plain
+	}
+	now := p[typ]
+	cheap := suggested
+	for _, t := range opts {
+		if h, ok := p[t]; ok && h < p[cheap] {
+			cheap = t
+		}
+	}
+	f.Facts["to_type"] = suggested
 	cpu := func(t string) string {
 		if s, ok := pricing.EC2(t); ok && s.CPU != "" {
 			return " (" + s.CPU + ")"
@@ -1035,7 +1049,7 @@ func oldDetail(r *inventory.Region, in ec2types.Instance, repl string) string {
 	var b strings.Builder
 	var named []string
 	fmt.Fprintf(&b, "%s is an old generation ($%.4f an hour, %s)", typ, now, source)
-	if slices.Contains(opts, usual) {
+	if suggested == usual {
 		named = append(named, usual)
 		switch d := p[usual] - now; {
 		case d > 0:
@@ -1045,13 +1059,15 @@ func oldDetail(r *inventory.Region, in ec2types.Instance, repl string) string {
 		default:
 			fmt.Fprintf(&b, ": %s, the usual pick, costs the same", usual)
 		}
-		if cheap != usual && p[cheap] < p[usual] {
-			named = append(named, cheap)
-			fmt.Fprintf(&b, "; %s%s costs $%.4f%s", cheap, cpu(cheap), p[cheap], than(p[cheap]))
+		if cheap != usual {
+			if h, ok := p[cheap]; ok && h < p[usual] {
+				named = append(named, cheap)
+				fmt.Fprintf(&b, "; %s%s costs $%.4f%s", cheap, cpu(cheap), h, than(h))
+			}
 		}
 	} else {
-		named = append(named, cheap)
-		fmt.Fprintf(&b, ": %s%s, the cheapest current type at least as big offered in its zone, costs $%.4f%s", cheap, cpu(cheap), p[cheap], than(p[cheap]))
+		named = append(named, suggested)
+		fmt.Fprintf(&b, ": %s%s, the cheapest current type at least as big offered in its zone, costs $%.4f%s", suggested, cpu(suggested), p[suggested], than(p[suggested]))
 	}
 	// "At least as big" is vCPUs and memory: an old type's instance storage
 	// may have no counterpart.
@@ -1062,7 +1078,66 @@ func oldDetail(r *inventory.Region, in ec2types.Instance, repl string) string {
 			}
 		}
 	}
+	then := p[suggested]
+	switch {
+	case then < now:
+		f.MonthlyUSD, f.Priced = (now-then)*pricing.HoursPerMonth, true
+		family, _, _ := strings.Cut(typ, ".")
+		whys := []string{
+			"a type change needs testing and a stop/start in a maintenance window",
+			fmt.Sprintf("priced On-Demand: a Reserved Instance or Savings Plan covering %s shrinks the saving until it ends", family),
+		}
+		if text, id := gravitonRegionReservation(r, family, o); text != "" {
+			whys = append(whys, text)
+			f.Facts["reservation"] = id
+		}
+		f.Why = strings.Join(whys, "; ")
+		f.Evidence = append(f.Evidence,
+			fmt.Sprintf("%s: %s $%.4f an hour, %s $%.4f", source, typ, now, suggested, then))
+	case then > now:
+		f.Evidence = append(f.Evidence, fmt.Sprintf("%s costs $%.4f vs %s $%.4f an hour (%s): the move is for performance per dollar, not a list-price saving",
+			suggested, then, typ, now, source))
+	default:
+		f.Evidence = append(f.Evidence, fmt.Sprintf("%s costs the same as %s an hour (%s): the move is for performance per dollar, not a list-price saving",
+			suggested, typ, source))
+	}
 	return b.String()
+}
+
+// oldInstancePrices returns On-Demand hours for the current type and the
+// type the check suggests (usual pick when offered, else the cheapest
+// priced option), all from one source. A missing optional alternative
+// (e.g. m6a when m7i is the usual pick) does not block pricing the pair
+// from the region's Price List.
+func oldInstancePrices(r *inventory.Region, typ, usual string, opts []string) (map[string]float64, string, string) {
+	all := append([]string{typ}, opts...)
+	pair := []string{typ, usual}
+	if slices.Contains(opts, usual) {
+		if p, src, ok := paidEC2Prices(r, all); ok {
+			return p, src, usual
+		}
+		if p, src, ok := paidEC2Prices(r, pair); ok {
+			return p, src, usual
+		}
+		if p, src := ec2Prices(r, all); p != nil {
+			return p, src, usual
+		}
+		if p, src := ec2Prices(r, pair); p != nil {
+			return p, src, usual
+		}
+		return nil, "", ""
+	}
+	p, src := ec2Prices(r, all)
+	if p == nil {
+		return nil, "", ""
+	}
+	cheap := opts[0]
+	for _, t := range opts[1:] {
+		if p[t] < p[cheap] {
+			cheap = t
+		}
+	}
+	return p, src, cheap
 }
 
 // joinWhy appends an earlier reason to a new one.

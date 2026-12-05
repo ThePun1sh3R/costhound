@@ -11,7 +11,6 @@ const (
 // designed never to price savings, or only to show current cost.
 var pricingMode = map[string]string{
 	spotCandidateNonprod:      "live Spot price history",
-	"old-instance-type":       PriceUnpriced, // move needs testing; never priced
 	"lambda-errors":           PriceUnpriced,
 	"emr-no-auto-termination": PriceUnpriced,
 	"lambda-timeouts":         PriceCostOnly,
@@ -22,6 +21,7 @@ var pricingMode = map[string]string{
 	"nat-no-s3-endpoint":      PriceUnpriced, // NAT data volume is not measured
 	"lambda-x86":              PriceUnpriced, // per-function savings need a rebuild
 	"old-cache-nodes":         PriceUnpriced, // node change needs a maintenance window
+	"s3-abort-mpu":            PriceUnpriced, // stuck MPU bytes are not measured
 	"dynamodb-no-autoscaling": PriceCostOnly, // shows provisioned cost, not a saving
 	"backup-orphans":          PriceCostOnly, // shows backup cost, not in the waste total
 	"custom-metrics":          PriceCostOnly, // tiered monitoring cost, not a saving

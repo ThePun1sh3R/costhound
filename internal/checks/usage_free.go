@@ -21,6 +21,8 @@ func memberOfIdleDBCluster(*inventory.Region, inventory.DBInstance, Options) boo
 
 func ec2LooksIdle(*inventory.Region, ec2types.Instance, Options) bool { return false }
 
+func cacheLooksIdle(*inventory.Region, string, Options) bool { return false }
+
 func natWaived(*inventory.Region, Options) map[string]bool { return nil }
 
 func natMovedTraffic(*inventory.Region, ec2types.NatGateway, Options) bool { return false }

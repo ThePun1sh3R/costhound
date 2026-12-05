@@ -141,8 +141,12 @@ func TestOldInstanceTypesPriced(t *testing.T) {
 	r.Offered = map[string]map[string]bool{"eu-west-1a": {"m7i.large": true, "m6a.large": true, "c7a.medium": true}}
 	got := byResource(OldInstanceTypes(r, opts()))
 	f := got["i-m4"]
+	// us-east-1 list: m7i.large (usual pick) costs more than m4.large → unpriced.
 	if f.Priced || !strings.Contains(f.Detail, "m4.large is an old generation ($0.1000 an hour, us-east-1 list prices): m7i.large, the usual pick, costs $0.0008 more an hour; m6a.large (AMD) costs $0.0864, less than now") {
 		t.Errorf("m4.large: %+v", f)
+	}
+	if len(f.Evidence) == 0 || !strings.Contains(strings.Join(f.Evidence, "\n"), "performance per dollar") {
+		t.Errorf("suggested type more expensive needs a reason: %+v", f)
 	}
 	for _, id := range []string{"i-m4-rhel", "i-g3", "i-c1"} {
 		if d := got[id].Detail; strings.Contains(d, "$") || !strings.Contains(d, "compare their speed and price") {
@@ -152,11 +156,26 @@ func TestOldInstanceTypesPriced(t *testing.T) {
 	if _, ok := got["i-m4-emr"]; ok {
 		t.Error("an EMR node is EMR's to change")
 	}
-	// The usual pick not offered in its zone: the cheapest one that is.
+	// The usual pick not offered in its zone: the cheapest one that is, and priced.
 	r.Offered = map[string]map[string]bool{"eu-west-1a": {"m6a.large": true}}
-	if d := byResource(OldInstanceTypes(r, opts()))["i-m4"].Detail; !strings.Contains(d, "m6a.large (AMD), the cheapest current type at least as big offered in its zone, costs $0.0864, less than now") {
-		t.Errorf("no m7i in its zone: %q", d)
+	f = byResource(OldInstanceTypes(r, opts()))["i-m4"]
+	if !strings.Contains(f.Detail, "m6a.large (AMD), the cheapest current type at least as big offered in its zone, costs $0.0864, less than now") {
+		t.Errorf("no m7i in its zone: %q", f.Detail)
 	}
+	wantUSD(t, f, (0.1000-0.0864)*730)
+}
+
+func TestOldInstanceTypesStoppedNoSaving(t *testing.T) {
+	r := fixture()
+	stopped := x86("i-m4-stop", "m4.large", "eu-west-1a")
+	stopped.State = &ec2types.InstanceState{Name: ec2types.InstanceStateNameStopped}
+	r.Instances = []ec2types.Instance{stopped, x86("i-m4", "m4.large", "eu-west-1a")}
+	r.Offered = map[string]map[string]bool{"eu-west-1a": {"m6a.large": true}}
+	got := byResource(OldInstanceTypes(r, opts()))
+	if _, ok := got["i-m4-stop"]; ok {
+		t.Fatalf("stopped instance must not be reported: %+v", got)
+	}
+	wantUSD(t, got["i-m4"], (0.1000-0.0864)*730)
 }
 
 // A group is one finding whatever its types: a type change mustn't read as a

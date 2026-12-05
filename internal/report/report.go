@@ -820,7 +820,9 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 			}
 		}
 	}
-	graviton := map[member]float64{}
+	// Type-change savings Spot must not double-count (Graviton or a newer
+	// x86 generation on the same members).
+	typeChange := map[member]float64{}
 	for i := range findings {
 		f := &findings[i]
 		if f.Check != "ec2-graviton" || !f.Priced || hidden(*f) {
@@ -852,11 +854,20 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 		}
 		if !hidden(*f) {
 			for id, monthly := range f.EC2MemberSavings {
-				graviton[member{f.Account, f.Region, id}] = monthly
+				typeChange[member{f.Account, f.Region, id}] = max(typeChange[member{f.Account, f.Region, id}], monthly)
 			}
 		}
 	}
-	if len(graviton) == 0 && len(removed) == 0 {
+	for _, f := range findings {
+		if f.Check != "old-instance-type" || !f.Priced || hidden(f) {
+			continue
+		}
+		if id := f.Facts["instance"]; id != "" {
+			m := member{f.Account, f.Region, id}
+			typeChange[m] = max(typeChange[m], f.MonthlyUSD)
+		}
+	}
+	if len(typeChange) == 0 && len(removed) == 0 {
 		return findings
 	}
 	for i := range findings {
@@ -864,20 +875,31 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 		if f.Check != "spot-candidate-nonprod" || !f.Priced {
 			continue
 		}
-		var scaledIn, gravitonOverlap float64
-		for _, id := range f.Members {
+		var scaledIn, typeOverlap float64
+		ids := f.Members
+		if len(ids) == 0 {
+			if id := f.Facts["instance"]; id != "" {
+				ids = []string{id}
+			} else if id, _, _ := strings.Cut(f.Resource, " "); strings.HasPrefix(id, "i-") {
+				ids = []string{id}
+			}
+		}
+		for _, id := range ids {
 			m := member{f.Account, f.Region, id}
 			spot := f.EC2MemberSavings[id]
+			if spot == 0 && len(f.Members) == 0 {
+				spot = f.MonthlyUSD
+			}
 			kept := 1 - removed[m]
 			scaledIn += spot * removed[m]
-			gravitonOverlap += min(spot*kept, graviton[m])
+			typeOverlap += min(spot*kept, typeChange[m])
 		}
-		f.MonthlyUSD = max(0, f.MonthlyUSD-scaledIn-gravitonOverlap)
+		f.MonthlyUSD = max(0, f.MonthlyUSD-scaledIn-typeOverlap)
 		if scaledIn > 0 {
 			f.Evidence = append(f.Evidence, fmt.Sprintf("Cluster scale-in already counts the capacity that would be removed. The Spot estimate excludes %s/mo for that capacity.", Money(scaledIn)))
 		}
-		if gravitonOverlap > 0 {
-			f.Evidence = append(f.Evidence, fmt.Sprintf("This report counts only %s/mo of Spot savings beyond the %s/mo already counted by ec2-graviton on the same instances.", Money(f.MonthlyUSD), Money(gravitonOverlap)))
+		if typeOverlap > 0 {
+			f.Evidence = append(f.Evidence, fmt.Sprintf("This report counts only %s/mo of Spot savings beyond the %s/mo already counted by a type-change finding on the same instances.", Money(f.MonthlyUSD), Money(typeOverlap)))
 		}
 	}
 	return findings

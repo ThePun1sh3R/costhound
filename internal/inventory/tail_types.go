@@ -139,6 +139,7 @@ type Tail struct {
 	PCPeak, PCSpill                                                       map[string]float64      // qualified ARN -> busiest ProvisionedConcurrentExecutions; spillover calls
 	PCFnInvocations                                                       map[string]float64      // function -> calls on provisioned concurrency, any version or alias
 	PCPrice                                                               map[string]float64      // architecture (x86_64, arm64) -> the region's provisioned concurrency $/GB-second (Price List)
+	LambdaGBSecond                                                        map[string]float64      // architecture (x86_64, arm64) -> the region's On-Demand duration $/GB-second (Price List)
 	PCSeries                                                              map[string][]string     // function -> the Resource of each ProvisionedConcurrentExecutions series CloudWatch lists (2 weeks); nil: unread
 	OffHours                                                              map[string]*Hourly      // Team plans: "<kind>:<id>" -> its hours; nil = not read
 	AuroraHours                                                           map[string]*Hourly      // Aurora Serverless v2 instance -> its last OffHoursWeeks weeks by the hour; nil = not read

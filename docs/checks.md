@@ -20,12 +20,12 @@
 | aws | `idle-ip` | free | Public IPs doing nothing | live list price | yes |
 | aws | `idle-load-balancer` | free | Load balancers with no targets | live list price | yes |
 | aws | `io1-to-io2` | free | Multi-Attach io1 volumes that cost less as io2 | live list price | yes |
-| aws | `lambda-x86` | free | Lambda functions on x86 instead of arm64 | unpriced | no |
+| aws | `lambda-x86` | free | Lambda functions on x86 instead of arm64 | live list price | no |
 | aws | `log-retention` | free | Log groups that never expire | live list price | yes |
 | aws | `nat-no-routes` | free | NAT gateways no route uses | live list price | yes |
 | aws | `nat-no-s3-endpoint` | free | VPCs with a NAT gateway and no S3 gateway endpoint | unpriced | yes |
-| aws | `old-cache-nodes` | free | ElastiCache on old node types | unpriced | no |
-| aws | `old-instance-type` | free | Old-generation instance types | unpriced | no |
+| aws | `old-cache-nodes` | free | ElastiCache on old node types | live list price | no |
+| aws | `old-instance-type` | free | Old-generation instance types | live list price | no |
 | aws | `old-snapshots` | free | Old snapshots nobody uses | live list price | yes |
 | aws | `orphan-alarm` | free | CloudWatch alarms on resources that are gone | live list price | yes |
 | aws | `paid-s3-endpoint` | free | Paid S3/DynamoDB endpoints where a free one works | live list price | yes |
