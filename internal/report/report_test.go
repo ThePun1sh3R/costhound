@@ -63,7 +63,7 @@ func TestText(t *testing.T) {
 		"Unattached EBS volumes", "$100.00/mo",
 		"fix: a", "... and 2 more (run with -json for all of them)",
 		"Not priced, worth a look:", "t2.micro",
-		"Couldn't check", "logs:DescribeLogGroups", "access denied (role or account plan)", "all scanned regions",
+		"Couldn't check 1 service in all scanned regions", "logs", accessDeniedCompactReason,
 		"never changes anything",
 		"Team adds Organization-wide reports, Slack and CI gates.",
 	} {

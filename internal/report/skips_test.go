@@ -290,10 +290,10 @@ func TestPresentSkipsNeverCapsAccessDenied(t *testing.T) {
 			var b bytes.Buffer
 			writeSkips(&b, regions, skips, nil)
 			out := b.String()
-			if got := strings.Count(out, accessDeniedReason); got != count {
-				t.Errorf("showed %d of %d denials:\n%s", got, count, out)
+			if got := strings.Count(out, accessDeniedCompactReason); got != count {
+				t.Errorf("showed %d of %d denial blocks:\n%s", got, count, out)
 			}
-			if throttle := strings.Index(out, "Throttling"); throttle >= 0 && strings.LastIndex(out, accessDeniedReason) > throttle {
+			if throttle := strings.Index(out, "Throttling"); throttle >= 0 && strings.LastIndex(out, accessDeniedCompactReason) > throttle {
 				t.Errorf("denials must precede throttling:\n%s", out)
 			}
 			if got, want := strings.Count(out, "Throttling"), max(0, 12-count); got != want {
@@ -301,6 +301,41 @@ func TestPresentSkipsNeverCapsAccessDenied(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPresentSkipsSingleAccessDeniedBlock(t *testing.T) {
+	t.Run("regional", func(t *testing.T) {
+		var b bytes.Buffer
+		writeSkips(&b, []string{"eu-north-1"}, []inventory.Skip{
+			{Region: "eu-north-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"},
+		}, nil)
+		out := b.String()
+		if !strings.Contains(out, "Couldn't check 1 service in eu-north-1: "+accessDeniedCompactReason) {
+			t.Fatalf("single regional denial block:\n%s", out)
+		}
+		if strings.Contains(out, "Couldn't check (missing permission or API error):") {
+			t.Fatalf("single denial must not use the generic table:\n%s", out)
+		}
+		if strings.Contains(out, "logs:DescribeLogGroups") {
+			t.Fatalf("per-API row should be compacted away:\n%s", out)
+		}
+	})
+	t.Run("account-wide", func(t *testing.T) {
+		var b bytes.Buffer
+		writeSkips(&b, []string{"eu-north-1"}, []inventory.Skip{
+			{Region: "global", What: "globalaccelerator:ListAccelerators", Error: "AccessDeniedException"},
+		}, nil)
+		out := b.String()
+		if !strings.Contains(out, "Couldn't check 1 account-wide service: "+accessDeniedCompactReason) {
+			t.Fatalf("single account-wide denial block:\n%s", out)
+		}
+		if strings.Contains(out, "Couldn't check (missing permission or API error):") {
+			t.Fatalf("single denial must not use the generic table:\n%s", out)
+		}
+		if !strings.Contains(out, "globalaccelerator") || strings.Contains(out, "globalaccelerator:ListAccelerators") {
+			t.Fatalf("want compacted service prefix only:\n%s", out)
+		}
+	})
 }
 
 func TestPresentSkipsCompactAccessDenied(t *testing.T) {
@@ -328,6 +363,21 @@ func TestPresentSkipsCompactAccessDenied(t *testing.T) {
 	}
 	if !strings.Contains(out, "To check them, attach") {
 		t.Fatalf("policy hint missing:\n%s", out)
+	}
+}
+
+func TestPresentSkipsSingleReservationListDenial(t *testing.T) {
+	skips := []inventory.Skip{{
+		Region: "global",
+		What:   "ce:GetReservationUtilization",
+		Error:  "reservation list unreadable in eu-north-1: AccessDenied",
+	}}
+	var b bytes.Buffer
+	writeSkips(&b, []string{"eu-north-1"}, skips, nil)
+	out := b.String()
+	if !strings.Contains(out, "Couldn't check 1 service in eu-north-1: "+accessDeniedCompactReason) ||
+		strings.Contains(out, "ce:GetReservationUtilization") || strings.Contains(out, "Couldn't check (missing permission or API error):") {
+		t.Fatalf("want the reservation denial in its regional block only:\n%s", out)
 	}
 }
 
@@ -545,7 +595,8 @@ func TestPresentSkipsGroupsResourceNotesBeforeCap(t *testing.T) {
 	var b bytes.Buffer
 	writeSkips(&b, []string{"eu-north-1"}, skips, nil)
 	out := b.String()
-	if !strings.Contains(out, "logs:DescribeLogGroups") || !strings.Contains(out, "12 EKS clusters") {
+	if !strings.Contains(out, "Couldn't check 1 service in eu-north-1: "+accessDeniedCompactReason) ||
+		!strings.Contains(out, "logs") || !strings.Contains(out, "12 EKS clusters") {
 		t.Fatalf("cap must not hide the permission failure:\n%s", out)
 	}
 	if strings.Contains(out, "... and") {

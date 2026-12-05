@@ -43,13 +43,13 @@ type SkipRow struct {
 	PolicyFile string `json:"policy_file,omitempty"`
 }
 
-// AccessDeniedBlock is several access-denied APIs in the same region(s), shown
+// AccessDeniedBlock is one or more access-denied APIs in the same region(s), shown
 // as one compact summary instead of a row per API.
 type AccessDeniedBlock struct {
 	Where      string   `json:"where"`
 	Services   []string `json:"services"` // API prefixes before ':', sorted, deduped
 	Count      int      `json:"count"`
-	Actions    []string `json:"-"` // full API names for policy hints
+	Actions    []string `json:"actions,omitempty"` // full API names (policy hints + HTML summary)
 	PolicyHint string   `json:"policy_hint,omitempty"`
 }
 
@@ -536,11 +536,10 @@ func resourceSkipLabel(what string, resources []string) (label, resource string)
 }
 
 // CompactAccessDenied pulls access-denied rows that share a region into one
-// block each (at least two API rows). Leftover rows stay in other for the
+// block each (including a single API). Non-denial rows stay in other for the
 // per-API table / terminal lines. Per-resource notes never enter a block.
 func CompactAccessDenied(rows []SkipRow) (denied []AccessDeniedBlock, other []SkipRow) {
 	type group struct {
-		rows     []SkipRow
 		svcs     map[string]bool
 		actions  []string
 		actionOK map[string]bool
@@ -563,7 +562,6 @@ func CompactAccessDenied(rows []SkipRow) (denied []AccessDeniedBlock, other []Sk
 			byWhere[where] = g
 			order = append(order, where)
 		}
-		g.rows = append(g.rows, row)
 		g.svcs[servicePrefix(row.What)] = true
 		if !g.actionOK[row.What] {
 			g.actionOK[row.What] = true
@@ -573,10 +571,6 @@ func CompactAccessDenied(rows []SkipRow) (denied []AccessDeniedBlock, other []Sk
 	sort.Strings(order)
 	for _, where := range order {
 		g := byWhere[where]
-		if len(g.rows) < 2 {
-			other = append(other, g.rows...)
-			continue
-		}
 		svcs := make([]string, 0, len(g.svcs))
 		for s := range g.svcs {
 			svcs = append(svcs, s)
