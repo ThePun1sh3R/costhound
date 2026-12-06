@@ -5,19 +5,11 @@
 | **AWS** | 43 free, 103 more on Pro, 3 more on Team | Free, Pro, Team |
 | **Azure** (preview) | 111 | Pro, Team |
 | **Google Cloud** (preview) | 85 | Pro, Team |
-| **Total** | 342 | |
-| **Azure** (preview) | 110 | Pro, Team |
-| **Azure** (preview) | 109 | Pro, Team |
-| **Google Cloud** (preview) | 84 | Pro, Team |
-| **Total** | 343 | |
 | **Total** | 345 | |
 
 | | Free | Pro | Team |
 |---|---|---|---|
 | **For** | anyone | one person: up to 3 slots (AWS accounts, Azure subscriptions or GCP projects) | a company: every account |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (108 checks) and Google Cloud (85 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (110 checks) and Google Cloud (84 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (109 checks) and Google Cloud (84 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
 | **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (111 checks) and Google Cloud (85 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
 | **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | summed across the Organization |

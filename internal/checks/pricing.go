@@ -20,9 +20,6 @@ var pricingMode = map[string]string{
 	"s3-cold-standard-bucket": PriceLiveList,
 	"cloudtrail-duplicate":    PriceUnpriced, // the event count is not readable from the trail
 	"nat-no-s3-endpoint":      PriceUnpriced, // NAT data volume is not measured
-	"lambda-x86":              PriceUnpriced, // per-function savings need a rebuild
-	"old-cache-nodes":         PriceUnpriced, // node change needs a maintenance window
-	"s3-abort-mpu":            PriceUnpriced, // stuck MPU bytes are not measured
 	"dynamodb-no-autoscaling": PriceCostOnly, // shows provisioned cost, not a saving
 	"backup-orphans":          "regional snapshot or built-in backup rate",
 	"custom-metrics":          PriceCostOnly, // tiered monitoring cost, not a saving
