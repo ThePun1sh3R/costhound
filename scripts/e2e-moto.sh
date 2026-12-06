@@ -162,8 +162,8 @@ def init_fixture_ecs_service(self, *args, **kwargs):
         self.created_at = datetime.now(timezone.utc) - timedelta(days=40)
         self.running_count = 2
         self.pending_count = 0
-    # 29l needs a settled deployment; 30d also needs a service older than four weeks.
-    if str(self.name).startswith(("e2e-pro29l-", "e2e-pro30d-")):
+    # 29l, 30d and 30e need settled services older than their usage windows.
+    if str(self.name).startswith(("e2e-pro29l-", "e2e-pro30d-", "e2e-pro30e-")):
         old = datetime.now(timezone.utc) - timedelta(days=40)
         self.created_at = old
         self.running_count = self.desired_count
@@ -231,9 +231,10 @@ EC2ContainerServiceBackend.describe_capacity_providers = describe_fixture_cp
 init_emr_app = Application.__init__
 def init_fixture_emr_app(self, *args, **kwargs):
     init_emr_app(self, *args, **kwargs)
-    if self.name == "e2e-emr-serverless-warm":
+    if self.name in ("e2e-emr-serverless-warm", "e2e-pro30e-emr-serverless"):
         self.created_at -= timedelta(days=40)
         self.updated_at = self.created_at
+    if self.name == "e2e-emr-serverless-warm":
         self.runtime_configuration = [{"classification": "spark-defaults", "properties": {"test.setting": "e2e-emr-serverless-settings-marker"}}]
 Application.__init__ = init_fixture_emr_app
 
@@ -345,6 +346,13 @@ def init_pro29y_eks_cluster(self, *args, **kwargs):
     if self.name.startswith("e2e-pro29y-") and self.tags.get("e2e-fixture") == "pro29y":
         # Age >= usage-days 14 (eks_requests.go:40).
         self.created_at = moto_utcnow() - timedelta(days=40)
+    if self.name.startswith("e2e-pro30e-"):
+        # AWS reports the subnets' VPC in resourcesVpcConfig.vpcId; Moto keeps
+        # only what was passed. empty-eks-cluster needs it (longtail.go).
+        _, _, _, region, account, _ = self.arn.split(":", 5)
+        subnets = self.resources_vpc_config.get("subnetIds") or []
+        if subnets and "vpcId" not in self.resources_vpc_config:
+            self.resources_vpc_config["vpcId"] = ec2_backends[account][region].get_subnet(subnets[0]).vpc_id
 Cluster.__init__ = init_pro29y_eks_cluster
 
 def pro29h_fixture():
@@ -4233,4 +4241,5 @@ PY
   . scripts/e2e-pro30b.sh
   . scripts/e2e-pro30c.sh
   . scripts/e2e-pro30d.sh
+  . scripts/e2e-pro30e.sh
 fi
