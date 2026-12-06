@@ -445,6 +445,42 @@ func TestStoppedUnknownDateCounts(t *testing.T) {
 	}
 }
 
+func TestStoppedInstancesDoNotCountSharedVolumes(t *testing.T) {
+	const sharedID = "vol-shared"
+	shared := vol(sharedID, ec2types.VolumeTypeIo1, 1000, ec2types.VolumeStateInUse)
+	shared.MultiAttachEnabled = aws.Bool(true)
+	shared.Iops = aws.Int32(40000)
+	shared.Attachments = []ec2types.VolumeAttachment{
+		{InstanceId: aws.String("i-stop"), State: ec2types.VolumeAttachmentStateAttached},
+		{InstanceId: aws.String("i-stop-other"), State: ec2types.VolumeAttachmentStateAttached},
+		{InstanceId: aws.String("i-running"), State: ec2types.VolumeAttachmentStateAttached},
+	}
+	r := &inventory.Region{
+		Name: "us-east-1",
+		Volumes: []ec2types.Volume{
+			shared,
+			vol("vol-root", ec2types.VolumeTypeGp2, 50, ec2types.VolumeStateInUse),
+		},
+		Instances: []ec2types.Instance{
+			inst("i-stop", "m5.large", ec2types.InstanceStateNameStopped, "", "vol-root", sharedID),
+			inst("i-stop-other", "m5.large", ec2types.InstanceStateNameStopped, "", sharedID),
+			inst("i-running", "m5.large", ec2types.InstanceStateNameRunning, "", sharedID),
+		},
+	}
+	got := StoppedInstances(r, opts())
+	if len(got) != 1 || got[0].Resource != "i-stop" {
+		t.Errorf("stopped findings = %+v, want only i-stop", got)
+	} else {
+		wantUSD(t, got[0], 5)
+		if got[0].Facts["volumes"] != "vol-root" {
+			t.Errorf("billed volumes = %q, want only vol-root", got[0].Facts["volumes"])
+		}
+	}
+	if got := IO1ToIO2(r, opts()); len(got) != 1 || got[0].Resource != sharedID {
+		t.Errorf("shared volume upgrade findings = %+v, want %s", got, sharedID)
+	}
+}
+
 func TestStoppedSinceUTC(t *testing.T) {
 	in := inst("i-x", "m5.large", ec2types.InstanceStateNameStopped, "User initiated (2026-10-01 10:00:00 UTC)")
 	if got := stoppedSince(in); got == nil || got.Format("2006-01-02") != "2026-10-01" {
@@ -483,6 +519,20 @@ func TestIdleIPs(t *testing.T) {
 	}
 }
 
+func TestIdleIPsExcludeFreeAndManagedAddresses(t *testing.T) {
+	r := &inventory.Region{Name: "us-east-1", Addresses: []ec2types.Address{
+		{AllocationId: aws.String("eipalloc-amazon"), PublicIp: aws.String("203.0.113.1"), PublicIpv4Pool: aws.String("amazon")},
+		{AllocationId: aws.String("eipalloc-byoip"), PublicIp: aws.String("203.0.113.2"), PublicIpv4Pool: aws.String("ipv4pool-ec2-test")},
+		{AllocationId: aws.String("eipalloc-outpost"), CustomerOwnedIp: aws.String("10.0.0.1"), CustomerOwnedIpv4Pool: aws.String("ipv4pool-coip-test")},
+		{AllocationId: aws.String("eipalloc-managed"), PublicIp: aws.String("203.0.113.3"), PublicIpv4Pool: aws.String("amazon"), ServiceManaged: "alb"},
+	}}
+	got := IdleIPs(r, opts())
+	if len(got) != 1 || got[0].Facts["allocation"] != "eipalloc-amazon" {
+		t.Fatalf("idle addresses = %+v, want only the unmanaged Amazon EIP", got)
+	}
+	wantUSD(t, got[0], 3.65)
+}
+
 func TestOldSnapshots(t *testing.T) {
 	got := OldSnapshots(fixture(), opts())
 	m := byResource(got)
@@ -507,6 +557,56 @@ func TestOldSnapshots(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestOldSnapshotsRequireCompleteInventory(t *testing.T) {
+	for _, read := range []string{"ec2:DescribeImages", "ec2:DescribeSnapshots"} {
+		t.Run(read, func(t *testing.T) {
+			r := fixture()
+			r.Skipped = []inventory.Skip{{What: read, Error: "could not read next page"}}
+			if got := OldSnapshots(r, opts()); len(got) != 0 {
+				t.Fatalf("incomplete %s produced deletion advice: %+v", read, got)
+			}
+		})
+	}
+}
+
+func TestOldSnapshotsWithIncompleteVolumeInventory(t *testing.T) {
+	r := fixture()
+	r.Skipped = []inventory.Skip{{What: "ec2:DescribeVolumes", Error: "could not read next page"}}
+	got := byResource(OldSnapshots(r, opts()))
+	missing := got["2 snapshot(s) of vol-gone"]
+	if !strings.HasPrefix(missing.Detail, "source volume vol-gone;") {
+		t.Errorf("unseen source should have unknown status: %q", missing.Detail)
+	}
+	wantUSD(t, missing, 6*0.05)
+	if live := got["1 snapshot(s) of vol-run"]; !strings.HasPrefix(live.Detail, "source volume vol-run still exists;") {
+		t.Errorf("source seen on an earlier page should still be reported as live: %q", live.Detail)
+	}
+}
+
+func TestOldSnapshotsPriceArchiveCopiesSeparately(t *testing.T) {
+	standard := snap("snap-standard", "vol-mixed", 365, 100, 100, ec2types.SnapshotStateCompleted)
+	archive1 := snap("snap-archive-1", "vol-mixed", 365, 80, 80, ec2types.SnapshotStateCompleted)
+	archive2 := snap("snap-archive-2", "vol-mixed", 365, 60, 60, ec2types.SnapshotStateCompleted)
+	archive1.StorageTier, archive2.StorageTier = ec2types.StorageTierArchive, ec2types.StorageTierArchive
+	for _, tc := range []struct {
+		name        string
+		snapshots   []ec2types.Snapshot
+		wantMonthly float64
+	}{
+		{"all eligible", []ec2types.Snapshot{standard, archive1, archive2}, 100*0.05 + (80+60)*0.0125},
+		{"newer standard kept", []ec2types.Snapshot{standard, archive1, archive2,
+			snap("snap-keep", "vol-mixed", 1, 100, 100, ec2types.SnapshotStateCompleted)}, (80 + 60) * 0.0125},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := OldSnapshots(&inventory.Region{Name: "us-east-1", Snapshots: tc.snapshots}, opts())
+			if len(got) != 1 {
+				t.Fatalf("findings = %+v, want one lineage", got)
+			}
+			wantUSD(t, got[0], tc.wantMonthly)
+		})
 	}
 }
 
@@ -551,6 +651,15 @@ func TestLogRetentionByClass(t *testing.T) {
 	wantUSD(t, got["/std"], 5*0.03)
 	if strings.Contains(got["/std"].Detail, "priced at the Standard storage rate") {
 		t.Errorf("known Standard class must not claim the class was missing: %q", got["/std"].Detail)
+	}
+}
+
+func TestLogRetentionSkipsDeliveryClass(t *testing.T) {
+	r := &inventory.Region{Name: "us-east-1", LogGroups: []logstypes.LogGroup{
+		{LogGroupName: aws.String("/delivery"), StoredBytes: aws.Int64(5 * gib), LogGroupClass: logstypes.LogGroupClassDelivery},
+	}}
+	if got := LogRetention(r, opts()); len(got) != 0 {
+		t.Fatalf("Delivery log groups already expire after one day: %+v", got)
 	}
 }
 
@@ -1195,6 +1304,47 @@ func TestUnattachedKubernetesVolume(t *testing.T) {
 	f := withDefaults(got[0])
 	if f.Confidence != "medium" || f.Facts["kubernetes_pv"] != "pvc-1234" || !strings.Contains(strings.Join(f.Evidence, "|"), "claimed by PVC prod/data-db-0") {
 		t.Fatalf("%+v", f)
+	}
+	if f.Priced || f.MonthlyUSD != 0 {
+		t.Errorf("a volume that may still serve its claim counts as savings: %+v", f)
+	}
+	for _, line := range f.Fix {
+		if strings.HasPrefix(line, "aws ec2 delete-volume") {
+			t.Errorf("direct deletion advice for an existing PersistentVolume: %q", line)
+		}
+	}
+}
+
+func TestUnattachedEBSCSIVolume(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		tags         []string
+		wantPV       string
+		wantEvidence string
+	}{
+		{"default tags", []string{"CSIVolumeName", "pvc-1234", "ebs.csi.aws.com/cluster", "true"}, "pvc-1234", "tag CSIVolumeName: pvc-1234"},
+		{"CSI volume name only", []string{"CSIVolumeName", "pvc-1234"}, "pvc-1234", "tag CSIVolumeName: pvc-1234"},
+		{"CSI cluster marker only", []string{"ebs.csi.aws.com/cluster", "true"}, "", "tag ebs.csi.aws.com/cluster: true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &inventory.Region{Name: "eu-west-1", EKSListed: true, EKSNames: []string{"live"},
+				Volumes: []ec2types.Volume{k8sVol("vol-csi", tc.tags...)}}
+			got := UnattachedVolumes(r, opts())
+			if len(got) != 1 {
+				t.Fatalf("got %d findings, want 1", len(got))
+			}
+			f := withDefaults(got[0])
+			if f.Confidence != "medium" || f.Priced || f.MonthlyUSD != 0 || len(f.Fix) != 1 ||
+				!strings.HasPrefix(f.Fix[0], "# review the PersistentVolume") {
+				t.Errorf("expected an unpriced Kubernetes review: %+v", f)
+			}
+			if pv, ok := f.Facts["kubernetes_pv"]; pv != tc.wantPV || ok != (tc.wantPV != "") {
+				t.Errorf("kubernetes_pv = %q (present: %t), want %q", pv, ok, tc.wantPV)
+			}
+			if !strings.Contains(strings.Join(f.Evidence, "|"), tc.wantEvidence) {
+				t.Errorf("evidence = %q, want %q", f.Evidence, tc.wantEvidence)
+			}
+		})
 	}
 }
 

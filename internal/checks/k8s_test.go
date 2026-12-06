@@ -43,8 +43,14 @@ func TestLeftBehindByAGoneCluster(t *testing.T) {
 		},
 	}
 	vols := byResource(UnattachedVolumes(r, opts()))
-	if f := vols["vol-gone"]; !strings.Contains(f.Why, "no EKS cluster named old") || f.Confidence != "medium" {
+	f := vols["vol-gone"]
+	if !strings.Contains(f.Why, "no EKS cluster named old") || f.Confidence != "medium" || f.Facts["kubernetes_pv"] != "pvc-1" {
 		t.Errorf("a gone cluster's volume: %+v", f)
+	}
+	wantUSD(t, f, 4)
+	if len(f.Fix) != 2 || !strings.HasPrefix(f.Fix[0], "aws ec2 create-snapshot --region eu-west-1 --volume-id vol-gone ") ||
+		f.Fix[1] != "aws ec2 delete-volume --region eu-west-1 --volume-id vol-gone" {
+		t.Errorf("a gone cluster's volume should get snapshot and delete advice: %q", f.Fix)
 	}
 	for _, id := range []string{"vol-live", "vol-shared", "vol-kops", "vol-dotted", "vol-selfmanaged"} {
 		if strings.Contains(vols[id].Why, "left behind") {
@@ -69,8 +75,9 @@ func TestLeftBehindByAGoneCluster(t *testing.T) {
 		t.Errorf("a live cluster's load balancer may get targets back: %+v", f)
 	}
 	r.EKSListed = false
-	if f := byResource(UnattachedVolumes(r, opts()))["vol-gone"]; strings.Contains(f.Why, "left behind") {
-		t.Error("when EKS couldn't be listed, nothing is known to be gone")
+	f = byResource(UnattachedVolumes(r, opts()))["vol-gone"]
+	if strings.Contains(f.Why, "left behind") || f.Priced || f.MonthlyUSD != 0 || len(f.Fix) != 1 || !strings.HasPrefix(f.Fix[0], "#") {
+		t.Errorf("when EKS couldn't be listed, the volume should still require manual review: %+v", f)
 	}
 }
 

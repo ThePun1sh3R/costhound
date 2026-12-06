@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	logstypes "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 
 	"github.com/ThePun1sh3R/costhound/internal/inventory"
@@ -432,6 +433,17 @@ func stoppedInstanceVolumes(r *inventory.Region, o Options) map[string]string {
 			}
 		}
 	}
+	for _, v := range r.Volumes {
+		id := aws.ToString(v.VolumeId)
+		switch {
+		case v.State != ec2types.VolumeStateInUse, len(v.Attachments) > 1:
+			delete(m, id)
+		case len(v.Attachments) == 1:
+			if attachedTo := aws.ToString(v.Attachments[0].InstanceId); attachedTo != "" && attachedTo != m[id] {
+				delete(m, id)
+			}
+		}
+	}
 	return m
 }
 
@@ -461,13 +473,31 @@ func UnattachedVolumes(r *inventory.Region, o Options) []Finding {
 			Facts: facts("volume", id, "az", aws.ToString(v.AvailabilityZone), "type", string(v.VolumeType), "size_gib", itoa(aws.ToInt32(v.Size)),
 				"iops", nonZero(aws.ToInt32(v.Iops)), "throughput", nonZero(aws.ToInt32(v.Throughput))),
 		}
+		name, kops := clusterOf(v.Tags)
+		clusterGone := eksGone(r, name, kops)
 		// A Kubernetes PersistentVolume is "available" whenever no pod uses it
 		// (a StatefulSet scaled to zero): deleting it from AWS destroys the data
 		// the cluster still points to.
-		if pv, ok := tag(v.Tags, "kubernetes.io/created-for/pv/name"); ok {
+		pvTag := "kubernetes.io/created-for/pv/name"
+		pv, hasPVTag := tag(v.Tags, pvTag)
+		if !hasPVTag {
+			pvTag = "CSIVolumeName"
+			pv, hasPVTag = tag(v.Tags, pvTag)
+		}
+		const csiClusterTag = "ebs.csi.aws.com/cluster"
+		csiCluster, hasCSIClusterTag := tag(v.Tags, csiClusterTag)
+		if hasPVTag || hasCSIClusterTag {
 			f.Confidence = "medium"
-			f.Why = "a Kubernetes PersistentVolume with no pod right now; its workload may only be scaled to zero"
-			f.Evidence = append(f.Evidence, "tag kubernetes.io/created-for/pv/name: "+pv)
+			if !clusterGone {
+				f.Why = "a Kubernetes PersistentVolume with no pod right now; its workload may only be scaled to zero"
+				f.MonthlyUSD, f.Priced = 0, false
+				f.Fix = []string{"# review the PersistentVolume and its reclaim policy in Kubernetes before deleting the EBS volume"}
+			}
+			if hasPVTag {
+				f.Evidence = append(f.Evidence, "tag "+pvTag+": "+pv)
+			} else {
+				f.Evidence = append(f.Evidence, "tag "+csiClusterTag+": "+csiCluster)
+			}
 			if pvc, ok := tag(v.Tags, "kubernetes.io/created-for/pvc/name"); ok {
 				ns, _ := tag(v.Tags, "kubernetes.io/created-for/pvc/namespace")
 				f.Evidence = append(f.Evidence, "claimed by PVC "+strings.Trim(ns+"/"+pvc, "/"))
@@ -479,9 +509,14 @@ func UnattachedVolumes(r *inventory.Region, o Options) []Finding {
 					f.Facts["kubernetes_namespace"] = ns
 				}
 			}
-			f.Facts["kubernetes_pv"] = pv
+			if pv != "" {
+				f.Facts["kubernetes_pv"] = pv
+			}
+			if hasCSIClusterTag {
+				f.Facts["ebs_csi_cluster"] = "true"
+			}
 		}
-		if name, kops := clusterOf(v.Tags); eksGone(r, name, kops) {
+		if clusterGone {
 			f.Confidence = "medium"
 			f.Why = "left behind: no EKS cluster named " + name + " in this region any more (deleted, or it ran outside EKS); a Retain reclaim policy keeps volumes on purpose, so snapshot first if unsure"
 			f.Evidence = append(f.Evidence, "tagged for Kubernetes cluster "+name+"; EKS ListClusters: no cluster of that name in "+r.Name)
@@ -561,9 +596,10 @@ func stoppedLongEnough(in ec2types.Instance, o Options) bool {
 	return d < 0 || d >= o.StoppedDays // unknown stop date counts
 }
 
-// StoppedInstances: a stopped instance costs nothing for compute but every
-// attached EBS volume is still billed.
+// StoppedInstances reports the storage cost of volumes attached exclusively to
+// a long-stopped instance.
 func StoppedInstances(r *inventory.Region, o Options) []Finding {
+	stopped := stoppedInstanceVolumes(r, o)
 	vols := map[string]ec2types.Volume{}
 	for _, v := range r.Volumes {
 		vols[aws.ToString(v.VolumeId)] = v
@@ -579,7 +615,7 @@ func StoppedInstances(r *inventory.Region, o Options) []Finding {
 		var ids, retained []string
 		n := 0
 		for _, bd := range in.BlockDeviceMappings {
-			if bd.Ebs == nil {
+			if bd.Ebs == nil || stopped[aws.ToString(bd.Ebs.VolumeId)] != id {
 				continue
 			}
 			if v, ok := vols[aws.ToString(bd.Ebs.VolumeId)]; ok {
@@ -629,6 +665,13 @@ func IdleIPs(r *inventory.Region, o Options) []Finding {
 	}
 	var out []Finding
 	for _, a := range r.Addresses {
+		// Customer-owned and custom pools have no known per-address charge
+		// here. Service-managed addresses must be handled by their service.
+		pool := aws.ToString(a.PublicIpv4Pool)
+		if a.ServiceManaged != "" || aws.ToString(a.CustomerOwnedIp) != "" ||
+			aws.ToString(a.CustomerOwnedIpv4Pool) != "" || (pool != "" && pool != "amazon") {
+			continue
+		}
 		var why, onInstance string
 		switch {
 		// Empty strings count as missing: some AWS-compatible APIs return "" instead of omitting the field.
@@ -662,11 +705,18 @@ func IdleIPs(r *inventory.Region, o Options) []Finding {
 }
 
 // OldSnapshots groups old, unused snapshots by the volume they came from.
-// Snapshots are incremental, so the money comes back only when every snapshot of
-// a volume goes: if all of them are old and unused the finding is priced at the
-// largest one; if newer ones are kept, deleting the old ones frees only the
-// blocks nothing newer shares, which can't be known from the API, so it's unpriced.
+// Standard snapshots are incremental: estimate their cost from the largest
+// one only when none are kept. Archived snapshots each store a full copy.
 func OldSnapshots(r *inventory.Region, o Options) []Finding {
+	volumesComplete := true
+	for _, s := range r.Skipped {
+		switch s.What {
+		case "ec2:DescribeImages", "ec2:DescribeSnapshots":
+			return nil // missing AMI references or snapshots can make deletion advice wrong
+		case "ec2:DescribeVolumes":
+			volumesComplete = false
+		}
+	}
 	inAMI := map[string]bool{}
 	for _, img := range r.Images {
 		for _, bd := range img.BlockDeviceMappings {
@@ -681,10 +731,10 @@ func OldSnapshots(r *inventory.Region, o Options) []Finding {
 	}
 
 	type lineage struct {
-		old      []ec2types.Snapshot
-		kept     int
-		maxBytes float64
-		archive  bool
+		old              []ec2types.Snapshot
+		keptStandard     int
+		maxStandardBytes float64
+		archiveBytes     float64
 	}
 	groups := map[string]*lineage{}
 	var order []string
@@ -696,8 +746,11 @@ func OldSnapshots(r *inventory.Region, o Options) []Finding {
 			groups[vol] = g
 			order = append(order, vol)
 		}
+		archived := s.StorageTier == ec2types.StorageTierArchive
 		if !oldUnusedSnapshot(s, o, inAMI) {
-			g.kept++
+			if !archived {
+				g.keptStandard++
+			}
 			continue
 		}
 		g.old = append(g.old, s)
@@ -705,9 +758,10 @@ func OldSnapshots(r *inventory.Region, o Options) []Finding {
 		if s.FullSnapshotSizeInBytes != nil && *s.FullSnapshotSizeInBytes > 0 {
 			b = float64(*s.FullSnapshotSizeInBytes)
 		}
-		if b > g.maxBytes {
-			g.maxBytes = b
-			g.archive = s.StorageTier == ec2types.StorageTierArchive
+		if archived {
+			g.archiveBytes += b
+		} else {
+			g.maxStandardBytes = max(g.maxStandardBytes, b)
 		}
 	}
 
@@ -718,11 +772,14 @@ func OldSnapshots(r *inventory.Region, o Options) []Finding {
 			continue
 		}
 		sort.Slice(g.old, func(i, j int) bool { return aws.ToTime(g.old[i].StartTime).Before(aws.ToTime(g.old[j].StartTime)) })
-		source := "source volume " + vol + " is deleted"
-		if vol == "" || vol == "vol-ffffffff" {
+		source := "source volume " + vol
+		switch {
+		case vol == "" || vol == "vol-ffffffff":
 			source = "copied or made from an AMI"
-		} else if liveVolume[vol] {
-			source = "source volume " + vol + " still exists"
+		case liveVolume[vol]:
+			source += " still exists"
+		case volumesComplete:
+			source += " is deleted"
 		}
 		f := Finding{
 			Check:    "old-snapshots",
@@ -732,15 +789,18 @@ func OldSnapshots(r *inventory.Region, o Options) []Finding {
 			Detail: fmt.Sprintf("%s; oldest %s, newest %s; not used by any of your AMIs, and not made by AWS Backup or Data Lifecycle Manager",
 				source, ageText(o.Now, g.old[0].StartTime), ageText(o.Now, g.old[len(g.old)-1].StartTime)),
 		}
-		gib := g.maxBytes / (1 << 30)
-		if g.kept == 0 {
-			price := pb(r).SnapshotGB
-			if g.archive {
-				price = pb(r).SnapshotArchiveGB
+		if g.archiveBytes > 0 {
+			f.MonthlyUSD = g.archiveBytes / bytesPerGiB * pb(r).SnapshotArchiveGB
+			f.Priced = true
+		}
+		if g.keptStandard == 0 {
+			f.MonthlyUSD += g.maxStandardBytes / bytesPerGiB * pb(r).SnapshotGB
+			f.Priced = true
+		} else if g.maxStandardBytes > 0 {
+			f.Detail += fmt.Sprintf("; %d newer snapshot(s) of this volume are kept, so deleting these frees only what they don't share", g.keptStandard)
+			if f.Priced {
+				f.Detail += "; the estimate covers only archived snapshots"
 			}
-			f.MonthlyUSD, f.Priced = gib*price, true
-		} else {
-			f.Detail += fmt.Sprintf("; %d newer snapshot(s) of this volume are kept, so deleting these frees only what they don't share", g.kept)
 		}
 		var ids []string
 		for _, s := range g.old {
@@ -785,7 +845,7 @@ func LogRetention(r *inventory.Region, o Options) []Finding {
 	var smallN int
 	var smallGiB, smallUSD float64
 	for _, g := range r.LogGroups {
-		if g.RetentionInDays != nil {
+		if g.RetentionInDays != nil || g.LogGroupClass == logstypes.LogGroupClassDelivery {
 			continue
 		}
 		gib := float64(aws.ToInt64(g.StoredBytes)) / (1 << 30)
