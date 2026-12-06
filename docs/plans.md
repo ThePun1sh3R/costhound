@@ -1,37 +1,42 @@
-# Plans and AWS checks
+# Plans and checks
 
-| | Checks | Plans |
-|---|---|---|
-| **AWS** | 43 free, 103 more on Pro, 3 more on Team | Free, Pro, Team |
-| **Azure** (preview) | 111 | Pro, Team |
-| **Google Cloud** (preview) | 85 | Pro, Team |
-| **Total** | 345 | |
+Every check runs free in the official release, priced, on one AWS account, Azure subscription or Google Cloud project per run: AWS (149 checks), Azure (111 checks) and Google Cloud (85 checks), the last two in preview. A key adds what you do with the findings.
+
+| | Checks |
+|---|---|
+| **AWS** | 149: 43 open source, 106 more in the official release |
+| **Azure** (preview) | 111 |
+| **Google Cloud** (preview) | 85 |
+| **Total** | 345 |
 
 | | Free | Pro | Team |
 |---|---|---|---|
 | **For** | anyone | one person: up to 3 slots (AWS accounts, Azure subscriptions or GCP projects) | a company: every account |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (111 checks) and Google Cloud (85 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
-| **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
-| **Proves** | | verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | summed across the Organization |
-| **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
+| **Scope per run** | one AWS account (every region), one Azure subscription or one GCP project | up to 3 | a whole AWS Organization, an Azure tenant or the GCP projects you list |
+| **Finds** | every check, priced from the cloud's own price list, with a fix command per finding | the same | the same |
+| **Fixes** | | fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
+| **Proves** | | verified savings ledger: each fix costhound confirms, counted once; monthly savings report | summed across the Organization |
+| **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies, who created it (CloudTrail) | + one report for the whole AWS Organization, Terraform state mapping |
 | **Automation** | | | Slack summary, CI gate |
 | **Dashboard** | | | `costhound serve`: waste over time, new and fixed since the last run (localhost only) |
-| **Source** | MIT, on GitHub | official binary + license key | official binary + license key |
+| **Source** | official binary; `go install` builds the open-source 43 AWS checks (MIT) | official binary + license key | official binary + license key |
 
 A license key is checked offline and is tied to the AWS accounts (or AWS Organization), Azure subscriptions (or a Team tenant) and GCP projects it was bought for. Keys are sold at [costhound.dev](https://costhound.dev/pricing) (USDC on Base today, with card payments planned).
 
-## Preview Pro on your AWS account
+Without a key, Azure and Google Cloud fix commands that delete, stop or release something are printed commented out behind a "verify first:" line unless the finding has high confidence. Every Azure and Google Cloud finding is labeled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml).
 
-In the official release, a free scan ends with an invite. `costhound -pro-preview` runs the free scan unchanged, then the Pro checks on the same account, and prints only one line: how many more findings Pro would find and about how much they are worth per month, or "at least" when a Pro read was denied or skipped. It shows no Pro finding details and saves nothing. The Pro checks read CloudWatch metrics, which can cost a few cents. It does nothing on a Pro or Team key, nor in builds from source, and `-org` scans ignore it.
+Usage-based checks read CloudWatch metrics (GetMetricData: $0.01 per 1,000 metrics in US East) and, when you hold Savings Plans or Reserved Instances, Cost Explorer (about $0.01 per request; `-no-cost-explorer` skips it). Both land on your own AWS bill.
+
+`-pro-preview` is from releases where only the open-source checks ran without a key; it now does nothing.
 
 ## What it checks
 
 `costhound checks` lists every check (cloud, ID, plan, what it finds, pricing, and whether a fix script exists), generated from the code so it cannot go stale. Add `-json` or `-markdown`, and filter with `-cloud` / `-plan`. The full generated list is in [checks.md](checks.md).
 
-### Free
+### Open source (also in `go install`)
 
 <details>
-<summary><b>Show the 43 Free checks</b></summary>
+<summary><b>Show the 43 open-source checks</b></summary>
 
 | Check | What it finds | Priced |
 |---|---|---|
@@ -81,10 +86,10 @@ In the official release, a free scan ends with an invite. `costhound -pro-previe
 
 </details>
 
-### Pro
+### Official release
 
 <details>
-<summary><b>Show the 103 Pro checks</b></summary>
+<summary><b>Show the 103 more checks in the official release</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -194,7 +199,7 @@ In the official release, a free scan ends with an invite. `costhound -pro-previe
 
 </details>
 
-### Team
+### Official release: commitments and off-hours
 
 | Check | What it finds |
 |---|---|

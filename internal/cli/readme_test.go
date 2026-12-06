@@ -47,10 +47,12 @@ func assertDocumentedFlags(t *testing.T, path string, flags ...string) {
 	}
 }
 
-// plansChecksRow pulls Free, Pro (+N) and Team (+M) counts from the plans table.
-var plansChecksRow = regexp.MustCompile(`(?m)^\| \*\*Finds\*\* \| (\d+) classic AWS waste checks:.*?\| \+ (\d+) AWS checks .*?\| \+ (\d+) checks:`)
+// plansChecksRow pulls the AWS total, the open-source count and the count
+// only the official release has from the plans table.
+var plansChecksRow = regexp.MustCompile(`(?m)^\| \*\*AWS\*\* \| (\d+): (\d+) open source, (\d+) more in the official release \|`)
 
-// The plan table counts the checks added by each tier.
+// The plan table counts the AWS checks: all of them, the open-source ones
+// (free plan in the registry) and the ones only the official release has.
 func TestPlansDocCheckCounts(t *testing.T) {
 	b, err := os.ReadFile("docs/plans.md")
 	if err != nil {
@@ -62,15 +64,16 @@ func TestPlansDocCheckCounts(t *testing.T) {
 	}
 	m := plansChecksRow.FindStringSubmatch(string(b))
 	if m == nil {
-		t.Fatal("docs/plans.md has no Finds row with Free, Pro and Team counts")
+		t.Fatal("docs/plans.md has no AWS row with the total, open-source and official-release counts")
 	}
-	for i, plan := range []string{license.PlanFree, license.PlanPro, license.PlanTeam} {
+	want := []int{len(checks.All), code[license.PlanFree], code[license.PlanPro] + code[license.PlanTeam]}
+	for i, what := range []string{"total", "open source", "official release only"} {
 		n, err := strconv.Atoi(m[i+1])
 		if err != nil {
-			t.Fatalf("%s: bad documented count %q", plan, m[i+1])
+			t.Fatalf("%s: bad documented count %q", what, m[i+1])
 		}
-		if n != code[plan] {
-			t.Errorf("%s: docs/plans.md has %d, code has %d", plan, n, code[plan])
+		if n != want[i] {
+			t.Errorf("%s: docs/plans.md has %d, code has %d", what, n, want[i])
 		}
 	}
 }

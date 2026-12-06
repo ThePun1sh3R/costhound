@@ -14,7 +14,7 @@ import (
 func assertFreeUpsell(t *testing.T, out string) {
 	t.Helper()
 	n := checks.Count(license.PlanPro) + checks.Count(license.PlanTeam)
-	want := fmt.Sprintf("The official release runs %d more AWS checks, also free on one account, each finding priced (", n)
+	want := fmt.Sprintf("The official release runs %d more AWS checks and the Azure and Google Cloud ones, also free on one account, each finding priced (", n)
 	if !strings.Contains(out, want) {
 		t.Errorf("public free upsell misses registry count (%d):\n%s", n, out)
 	}

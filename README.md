@@ -16,7 +16,7 @@
 
 <p align="center">
   costhound runs read-only on your machine, finds AWS resources you pay for and don't use,<br>
-  and estimates the waste in dollars. Pro adds Azure and Google Cloud.
+  and estimates the waste in dollars. Azure and Google Cloud are in preview.
 </p>
 
 <p align="center">
@@ -34,7 +34,9 @@
 
 - **Linux or macOS** (also AWS CloudShell). Run `curl -fsSL https://raw.githubusercontent.com/ThePun1sh3R/costhound/main/install.sh | sh`.
 - **Windows**. Download the `.exe` from [Releases](https://github.com/ThePun1sh3R/costhound/releases).
-- **Go**. Run `go install github.com/ThePun1sh3R/costhound@latest` for the free build.
+- **Go**. Run `go install github.com/ThePun1sh3R/costhound@latest` for the open-source build.
+
+The downloaded binary runs every check free, on one AWS account, Azure subscription or Google Cloud project per run; `go install` builds the open-source 43-check AWS subset.
 
 The installer checks the SHA-256 sum before installing. If `costhound` isn't found, add `~/.local/bin` to your PATH ([details](docs/install.md)).
 
@@ -75,9 +77,9 @@ Open `report.html` to sort and filter findings and see what each fix could save.
 
 | Plan | What you get |
 |---|---|
-| Free | 43 AWS checks, with text and JSON reports. |
-| Pro | 103 more AWS checks, 111 Azure and 85 Google Cloud checks in preview, HTML reports and fix bundles. |
-| Team | 3 more AWS checks, AWS Organization scans, a local dashboard and CI gates. |
+| Free | Every check, priced: 149 AWS checks, 111 Azure and 85 Google Cloud checks in preview. One account, subscription or project per run. Text and JSON reports. |
+| Pro | Fix bundles with a backup and a rollback, a ledger of verified savings, HTML, signed and redacted reports, the cost-cliff calendar, who created it (CloudTrail). Up to 3 accounts, subscriptions or projects. |
+| Team | A whole AWS Organization, Azure tenant or list of GCP projects, CI gates, Slack, Terraform mapping and a local dashboard. |
 
 [Pricing](https://costhound.dev/pricing)
 
@@ -103,5 +105,5 @@ Open `report.html` to sort and filter findings and see what each fix could save.
 
 ## License
 
-- Free code uses the [MIT license](LICENSE).
-- Pro and Team use the commercial license (`LICENSE-PRO`).
+- The open-source code (`go install`) uses the [MIT license](LICENSE).
+- The rest of the official release, free plan included, uses the commercial license (`LICENSE-PRO`).

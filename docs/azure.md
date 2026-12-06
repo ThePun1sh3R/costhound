@@ -1,11 +1,12 @@
 # Azure setup (preview)
 
-Pro and Team can run 111 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
+Every plan can run 111 Azure preview checks, including the Azure Advisor check, priced; without a key, on one subscription per run. Each finding is labelled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml). Without a key, a fix command that deletes, stops or releases something is printed commented out behind "verify first:" unless the finding has high confidence. See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
 - The Azure CLI, signed in: `az login`
-- A Pro or Team license key (`-license`, `$COSTHOUND_LICENSE`, or `<config dir>/costhound/license`)
+- No key: one subscription per run, `-auth cli` with your own interactive `az login`. Fix bundles, history and the savings ledger, HTML, signed and redacted reports need a key.
+- A Pro or Team license key (`-license`, `$COSTHOUND_LICENSE`, or `<config dir>/costhound/license`) for more
 - Pro: up to 3 slots shared across AWS account IDs, Azure subscription IDs and GCP project IDs. The key must list each subscription. Scans use `-auth cli` (your own interactive `az login` only).
 - Team: listed subscriptions, or a whole Entra tenant on the key. Service-principal scans need Team.
 
@@ -99,7 +100,7 @@ Separate multiple subscription IDs with commas. To pass every subscription you c
 | `-sign` | | Pro: also write the JSON report to this file, and its signature to `<file>.sig` |
 | `-sign-key` | your config folder | Pro: the signing key for `-sign` (make it with `costhound keygen`) |
 | `-snapshot-age` | 90 | report managed-disk snapshots older than this many days (must be at least 1) |
-| `-out` | | write a fix bundle to this new or empty folder |
+| `-out` | | Pro: write a fix bundle to this new or empty folder |
 | `-concurrency` | 4 | subscriptions scanned at the same time |
 | `-no-history` | off | don't save this run or compare it with the last one |
 | `-history-dir` | | where runs are saved (default: `<config dir>/costhound/runs`) |

@@ -21,10 +21,11 @@ costhound -profile <your-profile>
 `-check` reads one thing per service and prints OK, NOTE or FIX for each, with no findings and no license needed; a FIX line names the policy file to add.
 
 - An IAM user instead of a role: `aws iam attach-user-policy --user-name <user> --policy-arn …`. With IAM Identity Center (SSO): add `iam-policy.json` as the inline policy of a permission set, then `aws sso login --profile <your-profile>`.
-- Pro: also attach [`iam-policy-pro-services.json`](../iam-policy-pro-services.json). AWS caps one policy at 6,144 characters, so some Pro reads live in this second one.
+- Every check (the official release, with or without a key): also attach [`iam-policy-pro-services.json`](../iam-policy-pro-services.json). AWS caps one policy at 6,144 characters, so some reads live in this second one.
+- Two reads cost a little, on your own AWS bill: CloudWatch GetMetricData for the usage-based checks ($0.01 per 1,000 metrics in US East) and, only when you hold Savings Plans or Reserved Instances, Cost Explorer (about $0.01 per request; `-no-cost-explorer` skips it).
 - Whole AWS Organization (Team): see [organization permissions](#aws-organizations-team).
 
-### Azure and Google Cloud (Pro and Team)
+### Azure and Google Cloud (preview, every plan)
 
 - [Azure access and setup](azure.md#2-least-privilege-access)
 - [Google Cloud access and setup](gcp.md#2-least-privilege-access)
@@ -33,9 +34,9 @@ costhound -profile <your-profile>
 
 costhound needs read-only access. Use the minimal policy in [`iam-policy.json`](../iam-policy.json). It grants no API whose job is to return object data, secret values, VPN tunnel keys, Direct Connect BGP keys, user data or log contents. Its last statement works only through EC2's AMI reference check (`aws:CalledVia ec2-images.amazonaws.com`): EC2 can look at launch templates, SSM parameters and Image Builder recipes for costhound, but costhound can't read them itself. costhound reads Route 53 records only to match health checks, and keeps only the health check IDs.
 
-For the Pro checks covering underused Savings Plans and Reserved Instances and data-transfer charges (Cost Explorer), non-production Spot candidates, Comprehend endpoints, EMR previous-generation instances, EMR Serverless, Neptune Analytics, Keyspaces, RDS Proxies, DAX, Redshift snapshots and WAFv2 web ACLs, attach [`iam-policy-pro-services.json`](../iam-policy-pro-services.json) alongside the base policy. AWS limits each managed policy to 6,144 characters. Keyspaces listings use `cassandra:Select` scoped to AWS system keyspaces. Spot pricing uses `ec2:DescribeSpotPriceHistory`, and EKS node group capacity and tags use `eks:DescribeNodegroup`.
+For the checks covering underused Savings Plans and Reserved Instances and data-transfer charges (Cost Explorer), non-production Spot candidates, Comprehend endpoints, EMR previous-generation instances, EMR Serverless, Neptune Analytics, Keyspaces, RDS Proxies, DAX, Redshift snapshots and WAFv2 web ACLs, attach [`iam-policy-pro-services.json`](../iam-policy-pro-services.json) alongside the base policy. AWS limits each managed policy to 6,144 characters. Keyspaces listings use `cassandra:Select` scoped to AWS system keyspaces. Spot pricing uses `ec2:DescribeSpotPriceHistory`, and EKS node group capacity and tags use `eks:DescribeNodegroup`.
 
-The supplemental policy also supports the Team Fargate ECS off-hours check. It uses `ecs:DescribeClusters` to read cluster tags and `application-autoscaling:DescribeScheduledActions` to check for existing schedules.
+The supplemental policy also supports the Fargate ECS off-hours check. It uses `ecs:DescribeClusters` to read cluster tags and `application-autoscaling:DescribeScheduledActions` to check for existing schedules.
 
 ```sh
 aws iam create-policy --policy-name costhound-pro-services --policy-document file://iam-policy-pro-services.json
@@ -43,7 +44,7 @@ aws iam create-policy --policy-name costhound-pro-services --policy-document fil
 
 To keep even settings that can hold secrets away from costhound (see [Safety](#safety)), use [`iam-policy-strict.json`](../iam-policy-strict.json) instead of the base policy. It omits `lambda:ListFunctions`, `lambda:ListEventSourceMappings`, `elasticmapreduce:DescribeCluster`, `elasticmapreduce:ListSteps`, `emr-serverless:GetApplication`, `ecs:DescribeServices`, `ecs:DescribeTaskDefinition`, `bedrock:GetKnowledgeBase`, `transfer:DescribeServer`, `dms:DescribeReplicationInstances`, `dms:DescribeReplicationTasks`, `dms:DescribeReplicationConfigs`, `dms:DescribeReplications`, `elasticloadbalancing:DescribeListeners`, `elasticloadbalancing:DescribeRules`, `ec2:DescribeSpotFleetRequests`, `apprunner:DescribeService` and API Gateway's stage reads. The Lambda x86, Lambda errors, Lambda timeouts, API Gateway cache, idle EMR, idle ECS services, Fargate sizing, Transfer and DMS checks then list what they couldn't read; Lambda provisioned concurrency may miss idle configs and goes unpriced; an Application Load Balancer with no targets is medium, since its listeners can't be read; orphan alarms on Lambda functions aren't reported; a Spot Fleet's detailed-monitoring finding stays unresolved while that call is denied; idle OpenSearch Serverless collections don't name their Bedrock knowledge base, and idle App Runner services can be reported without a price.
 
-For the supplemental Pro permissions in strict mode, attach [`iam-policy-strict-pro-services.json`](../iam-policy-strict-pro-services.json). The EMR Serverless check needs the application configuration omitted in strict mode.
+For the supplemental permissions in strict mode, attach [`iam-policy-strict-pro-services.json`](../iam-policy-strict-pro-services.json). The EMR Serverless check needs the application configuration omitted in strict mode.
 
 ```sh
 aws iam create-policy --policy-name costhound-readonly-strict --policy-document file://iam-policy-strict.json

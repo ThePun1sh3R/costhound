@@ -155,11 +155,11 @@ func runDefault(args []string) int {
 	minLogGiB := fs.Float64("min-log-gib", 1, "list never-expiring log groups this big one by one (smaller ones are grouped)")
 	usageDays := fs.Int("usage-days", 14, "Pro: days of CloudWatch usage to judge a resource by (and its minimum age)")
 	minIngest := fs.Float64("min-ingest-gib", 10, "Pro: list log groups ingesting at least this many GiB a month")
-	noCostExplorer := fs.Bool("no-cost-explorer", false, "Pro: skip the Cost Explorer reads (underused commitments, data-transfer spend; ~$0.01 per request)")
+	noCostExplorer := fs.Bool("no-cost-explorer", false, "skip the Cost Explorer reads (underused commitments, data-transfer spend; ~$0.01 per request)")
 	concurrency := fs.Int("concurrency", 6, "regions scanned at the same time")
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up after this long")
 	licenseFlag := fs.String("license", "", "Pro/Team license key, or a file holding it (default: $"+license.EnvVar+", then <config dir>/costhound/license)")
-	proPreview := fs.Bool("pro-preview", false, "official build, when only the free checks run: also run the Pro checks and print only how many more findings/$ they find (no details)")
+	proPreview := fs.Bool("pro-preview", false, "does nothing now: the official release runs every check without a key")
 	showVersion := fs.Bool("version", false, "print the version and plan, then exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -870,7 +870,7 @@ func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 // freePlanHelp is the -help line on what runs without a key.
 func freePlanHelp() string {
 	if license.Rank(awsScanPlan(license.PlanFree)) >= license.Rank(license.PlanPro) {
-		return fmt.Sprintf("Without a key: all %d AWS checks, priced, on the account of your credentials. A key adds the Pro and Team features below.\n", len(checks.All))
+		return fmt.Sprintf("Without a key: all %d AWS checks, priced, on the account of your credentials, and every Azure and Google Cloud check\n(preview) on one subscription or project (costhound azure, costhound gcp). A key adds the Pro and Team features below.\n", len(checks.All))
 	}
-	return fmt.Sprintf("Without a key: the %d free AWS checks. The official release runs all AWS checks free on one account.\n", checks.Count(license.PlanFree))
+	return fmt.Sprintf("Without a key: the %d free AWS checks. The official release runs every check free on one account,\nsubscription or project, Azure and Google Cloud included.\n", checks.Count(license.PlanFree))
 }

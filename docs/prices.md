@@ -1,6 +1,6 @@
 # How prices are estimated
 
-Most free checks use built-in us-east-1 on-demand list prices. Pro and Team read regional prices from the AWS Price List where available. Cost Optimization Hub findings use AWS's own estimate at your real prices. Snapshot storage is incremental, so a group of snapshots is priced only when every snapshot of that volume can be deleted.
+The official release reads regional prices from the AWS Price List where available, on every plan; the open-source build (`go install`) uses built-in us-east-1 on-demand list prices. Cost Optimization Hub findings use AWS's own estimate at your real prices. Snapshot storage is incremental, so a group of snapshots is priced only when every snapshot of that volume can be deleted.
 
 The S3 incomplete upload and old version checks use regional storage list prices on every plan. Each check reads at most 20 S3 list requests per bucket. The estimate covers the bytes counted at known rates. When the request limit leaves more bytes to read, the finding shows a lower bound. If the AWS Price List is unavailable, S3 Standard in us-east-1 can use the built-in rate.
 

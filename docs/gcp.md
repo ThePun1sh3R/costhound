@@ -1,11 +1,12 @@
 # Google Cloud setup (preview)
 
-Pro and Team can run 85 Google Cloud preview checks. The report is labelled GCP (preview). See [what it scans](#what-it-scans).
+Every plan can run 85 Google Cloud preview checks, priced; without a key, on one project per run. Each finding is labelled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml). Without a key, a fix command that deletes, stops or releases something is printed commented out behind "verify first:" unless the finding has high confidence. See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
 - Application Default Credentials from your own user login: `gcloud auth application-default login`
-- A Pro or Team license key (`-license`, `$COSTHOUND_LICENSE`, or `<config dir>/costhound/license`)
+- No key: one project per run, your own user ADC (`authorized_user`). Fix bundles, history and the savings ledger, HTML, signed and redacted reports need a key.
+- A Pro or Team license key (`-license`, `$COSTHOUND_LICENSE`, or `<config dir>/costhound/license`) for more
 - Pro: up to 3 slots shared across AWS account IDs, Azure subscription IDs and GCP project IDs. The key must list each project. Pro accepts only your own user ADC (`authorized_user`), not a service account.
 - Team: the key must list every project (there is no org-wide GCP cover). Team can also use a service account via ADC.
 
@@ -146,7 +147,7 @@ Separate multiple project IDs with commas. To pass every project you can see, us
 | `-sign` | | Pro: also write the JSON report to this file, and its signature to `<file>.sig` |
 | `-sign-key` | your config folder | Pro: the signing key for `-sign` (make it with `costhound keygen`) |
 | `-snapshot-age` | 90 | report snapshots at least this many days old, like the AWS option |
-| `-out` | | write a fix bundle to this new or empty folder |
+| `-out` | | Pro: write a fix bundle to this new or empty folder |
 | `-concurrency` | 4 | projects scanned at the same time |
 | `-no-history` | off | don't save this run or compare it with the last one |
 | `-history-dir` | | where runs are saved (default: `<config dir>/costhound/runs`) |

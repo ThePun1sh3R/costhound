@@ -52,8 +52,8 @@ costhound serve                              # Team: local dashboard on http://1
 | `-html` | | Pro: write the interactive HTML report to this file |
 | `-usage-days` | 14 | Pro: days of CloudWatch usage to judge a resource by |
 | `-min-ingest-gib` | 10 | Pro: list log groups ingesting at least this much a month |
-| `-no-cost-explorer` | off | Pro: skip Cost Explorer reads for underused commitments and data-transfer charges (about $0.01 per request) |
-| `-pro-preview` | off | With the official binary on Free, also show how many more findings Pro would find and their estimated monthly value. See [Preview Pro](plans.md#preview-pro-on-your-aws-account). |
+| `-no-cost-explorer` | off | skip Cost Explorer reads for underused commitments and data-transfer charges (about $0.01 per request) |
+| `-pro-preview` | off | Does nothing now: the official release runs every check without a key. |
 | `-no-history` | off | Pro: don't save this run or compare it with the last one |
 | `-history-dir` | `costhound/runs` in your config folder | Pro: where runs are kept |
 | `-org` | off | Team: scan every active account of the AWS Organization |

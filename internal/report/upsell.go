@@ -14,7 +14,7 @@ import (
 // release runs every AWS check free. Official (pro-tag) builds replace this.
 func writeFreeUpsell(w io.Writer, _ *Report) {
 	if n := checks.Count(license.PlanPro) + checks.Count(license.PlanTeam); n > 0 {
-		fmt.Fprintf(w, "The official release runs %d more AWS checks, also free on one account, each finding priced (usage-based idle resources, AWS Compute Optimizer and Cost Optimization Hub advice, extended support, ...): %s\n", n, releaseURL)
+		fmt.Fprintf(w, "The official release runs %d more AWS checks and the Azure and Google Cloud ones, also free on one account, each finding priced (usage-based idle resources, AWS Compute Optimizer and Cost Optimization Hub advice, extended support, ...): %s\n", n, releaseURL)
 	}
 	writeFreeUpsellTail(w)
 }
