@@ -1,0 +1,51 @@
+name: Wrong finding
+description: costhound flagged something that isn't waste, or got its price wrong.
+title: "Wrong finding: <check>"
+labels: ["wrong-finding"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting it. Before you paste anything, redact account, subscription,
+        tenant and project IDs, resource names and IP addresses: the ID costhound prints
+        (ch_...) and the check name are enough for us to trace it.
+  - type: input
+    id: finding_id
+    attributes:
+      label: Finding ID
+      description: The ch_... ID printed under the finding (or "id" in the JSON).
+      placeholder: ch_0123456789
+    validations:
+      required: true
+  - type: input
+    id: check
+    attributes:
+      label: Check
+      description: The check name in brackets, for example azure-unattached-disk.
+    validations:
+      required: true
+  - type: dropdown
+    id: cloud
+    attributes:
+      label: Cloud
+      options:
+        - AWS
+        - Azure (preview)
+        - Google Cloud (preview)
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it's wrong
+      description: What the resource is really used for, or what the right price is. No secrets, no IDs.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: costhound version
+      description: The output of costhound -version.
+      placeholder: v0.15.0 (free)
+    validations:
+      required: true

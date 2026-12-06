@@ -75,6 +75,9 @@ type Finding struct {
 	// TFState (-tf-state, Team): fix it in code, not with the CLI.
 	TFAddress string `json:"tf_address,omitempty"`
 	TFState   string `json:"tf_state,omitempty"`
+	// Preview marks a finding of a cloud whose checks are a preview (Azure,
+	// Google Cloud).
+	Preview bool `json:"preview,omitempty"`
 }
 
 // facts builds a Facts map from key/value pairs, leaving out empty values.

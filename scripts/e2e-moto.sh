@@ -13,6 +13,11 @@ BIN=bin/costhound
 R=eu-west-1
 
 [ -x "$BIN" ] || { echo "build first: make build" >&2; exit 1; }
+# The open-source build (go install): its free checks are what the free-check
+# parts below assert. The official release ($BIN) runs every check without a
+# key; the keyless-release part checks that and what stays paid.
+OSSBIN=bin/costhound-oss
+go build -o "$OSSBIN" . || { echo "can't build the open-source binary" >&2; exit 1; }
 if [ ! -x "$VENV/bin/moto_server" ]; then
   python3 -m venv "$VENV"
   # 5.2.6 broke this script (CertificateAuthority.to_json).
@@ -3745,7 +3750,7 @@ if "Access is ready" not in open(".e2e/check.txt").read():
     print("E2E FAIL (aws -check): no ready line"); sys.exit(1)
 print(f"E2E PASS (aws -check): ready, {len(r['items'])} items, no FIX")
 PY
-"$BIN" -regions $R -json -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -secret-days 0 -min-usd 0 > .e2e/report.json
+"$OSSBIN" -regions $R -json -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -secret-days 0 -min-usd 0 > .e2e/report.json
 
 python3 - "$VOL" "$SNAP" "$OLD" "$STOPPED" "$EIP" "$NAT_EIP" "$VPC" "$IO1" "$S3IFACE" "$UNUSED_AMI" "$TPL_AMI" "$DHOST" "$KMSKEY" "$KMSON" "$NATGW" "$NATGW2" "$HC" "$HC2" "$IO1MA" "${EMPTYZONE##*/}" "${PRIVZONE##*/}" "${ZONE##*/}" "$MONITORED" "$PCA" <<'PY'
 import json, sys
@@ -3827,7 +3832,7 @@ PY
 # (real IDs are unique): it gets a scan of its own and is removed again.
 aws rds create-db-instance --db-instance-identifier e2e-old-class --db-instance-class db.m4.large --engine mysql --engine-version 8.0.36 --allocated-storage 20 --master-username e2e --master-user-password e2e-password-1 > /dev/null
 aws rds create-db-instance --db-instance-identifier e2e-graviton --db-instance-class db.m5.large --engine mysql --engine-version 8.0.36 --allocated-storage 20 --master-username e2e --master-user-password e2e-password-1 > /dev/null
-"$BIN" -regions $R -json -min-usd 0 > .e2e/report-old-class.json 2> /dev/null
+"$OSSBIN" -regions $R -json -min-usd 0 > .e2e/report-old-class.json 2> /dev/null
 aws rds delete-db-instance --db-instance-identifier e2e-old-class --skip-final-snapshot > /dev/null
 aws rds delete-db-instance --db-instance-identifier e2e-graviton --skip-final-snapshot > /dev/null
 python3 - <<'PY'
@@ -3845,8 +3850,8 @@ PY
 # out of the total, and explain finds a finding by its ID.
 VOLID=$(python3 -c "import json,sys; r=json.load(open('.e2e/report.json')); print(next(f['id'] for f in r['findings'] if f['check']=='unattached-ebs' and sys.argv[1] in f['resource']))" "$VOL")
 printf 'ignore:\n  - id: %s\n    reason: e2e restore drill\n    owner: e2e\n    until: 2099-01-01\n  - check: idle-nat\n    reason: matches nothing here\n' "$VOLID" > .e2e/ignore.yaml
-"$BIN" -regions $R -json -ignore-file .e2e/ignore.yaml -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -secret-days 0 -min-usd 0 > .e2e/report-ack.json 2> /dev/null
-"$BIN" explain "$VOLID" -from .e2e/report.json > .e2e/explain.txt
+"$OSSBIN" -regions $R -json -ignore-file .e2e/ignore.yaml -snapshot-age 0 -stopped-days 0 -min-log-gib 0 -secret-days 0 -min-usd 0 > .e2e/report-ack.json 2> /dev/null
+"$OSSBIN" explain "$VOLID" -from .e2e/report.json > .e2e/explain.txt
 python3 - "$VOLID" <<'PY'
 import json, sys
 vid = sys.argv[1]
@@ -3866,6 +3871,39 @@ if vid not in ex or "Read with (read-only calls): ec2:DescribeVolumes" not in ex
 if bad:
     print("E2E FAIL (acknowledge/explain):\n  " + "\n  ".join(bad)); sys.exit(1)
 print(f"E2E PASS (acknowledge/explain): {vid} acknowledged, total down $10.00, unused rule reported, explain works")
+PY
+
+# The official release without a key: every AWS check runs on this account,
+# and the paid features stay refused (HTML, calendar, history and the ledger).
+"$BIN" -regions $R -json -min-usd 0 -html .e2e/keyless.html -history-dir .e2e/keyless-hist > .e2e/report-keyless.json 2> .e2e/keyless.err
+"$BIN" -regions $R -min-usd 0 -no-history > .e2e/report-keyless.txt 2> /dev/null
+"$BIN" -regions $R -min-usd 0 -no-history -ics .e2e/keyless.ics > /dev/null 2> .e2e/keyless-ics.err && echo 0 > .e2e/keyless-ics.code || echo $? > .e2e/keyless-ics.code
+"$BIN" checks -cloud aws -json > .e2e/checks-aws.json
+python3 - <<'PY'
+import json, os, sys
+r = json.load(open(".e2e/report-keyless.json"))
+plans = {c["id"]: c["plan"] for c in json.load(open(".e2e/checks-aws.json"))}
+paid = sorted({x["check"] for x in r["findings"] if plans.get(x["check"], "free") != "free"})
+err, txt = open(".e2e/keyless.err").read(), open(".e2e/report-keyless.txt").read()
+bad = []
+if r.get("plan") != "free" or r.get("checks_plan") != "team":
+    bad.append(f"plan {r.get('plan')!r}, checks_plan {r.get('checks_plan')!r}: want free, team")
+if not paid:
+    bad.append("no finding from a Pro or Team check without a key")
+if r.get("upcoming") or r.get("ledger"):
+    bad.append("the cost-cliff calendar and the ledger are Pro, yet the keyless JSON has them")
+for f, what in ((".e2e/keyless.html", "HTML report"), (".e2e/keyless-hist", "history"), (".e2e/keyless.ics", "calendar")):
+    if os.path.exists(f):
+        bad.append(f"a keyless run wrote the {what} ({f})")
+if "HTML report is part of costhound Pro" not in err:
+    bad.append(f"no Pro note for -html: {err[-300:]!r}")
+if open(".e2e/keyless-ics.code").read().strip() != "1" or "part of costhound Pro" not in open(".e2e/keyless-ics.err").read():
+    bad.append("-ics without a key must exit 1 with the Pro note")
+if "Pro adds fix scripts with a backup and a rollback" not in txt or "-pro-preview" in txt:
+    bad.append("the keyless text report must close with the one-line Pro pitch")
+if bad:
+    print("E2E FAIL (keyless release):\n  " + "\n  ".join(bad)); sys.exit(1)
+print(f"E2E PASS (keyless release): {len(r['findings'])} findings, {len(paid)} Pro/Team checks ran without a key; HTML, calendar and history refused")
 PY
 
 # Paid plans, when the seller's signing key is on this machine: a Team key for
