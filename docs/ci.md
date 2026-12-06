@@ -2,6 +2,8 @@
 
 Run costhound in GitHub Actions and fail the job when waste crosses a limit. Team only. Copy the workflow for your cloud from [`docs/ci/`](ci/) into `.github/workflows/`.
 
+The [costhound GitHub Action](github-action.md) does the install, checksum check, scan and job summary in one step; the workflows below do the same steps by hand.
+
 ## Gates and exit codes
 
 | Flag | Fail when | Exit |

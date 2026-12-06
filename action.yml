@@ -1,0 +1,63 @@
+name: costhound cloud waste scan
+description: Read-only scan for cloud resources you pay for and don't use (AWS, Azure, Google Cloud), priced in $/month, with a fix for each finding.
+author: Amin Payandeh Far
+branding:
+  icon: dollar-sign
+  color: orange
+
+inputs:
+  cloud:
+    description: "aws, azure or gcp (Azure and Google Cloud need a Pro or Team key)."
+    default: aws
+  args:
+    description: "Extra costhound flags, separated by spaces or new lines, for example: -regions eu-west-1 -fail-over 500. Quotes aren't supported. The action adds -json itself."
+    default: ""
+  version:
+    description: "costhound release to run (vX.Y.Z). Empty: the version of this action's tag when you pin one (ThePun1sh3R/costhound@vX.Y.Z), else the latest release."
+    default: ""
+  license:
+    description: "Pro or Team key. Pass it from a secret; the action masks it and never prints it. Empty: free plan."
+    default: ""
+  report:
+    description: "Where to write the JSON report."
+    default: costhound-report.json
+  summary:
+    description: "Job summary: totals (checks, counts and $ only; safe for public repos), findings (also regions and resource names), or none."
+    default: totals
+
+outputs:
+  exit-code:
+    description: "costhound's exit code: 0 ok, 3 a CI gate (-fail-over, -fail-on-new, -fail-on-unowned) failed, 1 or 2 an error."
+    value: ${{ steps.scan.outputs.exit-code }}
+  report:
+    description: "Path of the JSON report."
+    value: ${{ steps.scan.outputs.report }}
+  total-monthly-usd:
+    description: "Estimated waste in $/month."
+    value: ${{ steps.scan.outputs.total-monthly-usd }}
+  findings:
+    description: "Number of findings."
+    value: ${{ steps.scan.outputs.findings }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install costhound
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/action/install.sh"
+
+    - name: Scan (read-only)
+      id: scan
+      shell: bash
+      env:
+        COSTHOUND_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_CLOUD: ${{ inputs.cloud }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_LICENSE: ${{ inputs.license }}
+        INPUT_REPORT: ${{ inputs.report }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/action/scan.sh"
