@@ -236,67 +236,6 @@ func LambdaOnX86(r *inventory.Region, o Options) []Finding {
 	return []Finding{f}
 }
 
-// priceLambdaX86 sets MonthlyUSD from Duration Sum × memory when the scan
-// already read those series; no new API calls. Duration already covered by
-// provisioned concurrency is left out (On-Demand GB-second rates don't apply).
-func priceLambdaX86(r *inventory.Region, o Options, names []string, f *Finding) {
-	if r.Usage == nil {
-		return
-	}
-	t := &r.Usage.Tail
-	w := max(o.UsageDays, 1)
-	month := pricing.HoursPerMonth / (float64(w) * 24)
-	x86, arm, src := lambdaGBSecondRates(t)
-	if x86 <= arm {
-		return
-	}
-	var gbs, pricedN float64
-	for _, name := range names {
-		dsum, ok := t.LambdaDurationSum[name]
-		if !ok {
-			continue
-		}
-		var mem int32
-		for _, fn := range r.Functions {
-			if aws.ToString(fn.FunctionName) == name {
-				mem = aws.ToInt32(fn.MemorySize)
-				break
-			}
-		}
-		if mem <= 0 {
-			continue
-		}
-		fnGBs := dsum / 1000 * float64(mem) / 1024
-		inv, hasInv := t.LambdaInvocations[name]
-		pc, hasPC := t.LambdaPCInvocations[name]
-		if hasInv && hasPC && inv > 0 && pc > 0 {
-			fnGBs *= max(0, 1-min(1, pc/inv)) // On-Demand share only
-		}
-		if fnGBs <= 0 {
-			continue
-		}
-		gbs += fnGBs
-		pricedN++
-	}
-	if pricedN == 0 || gbs <= 0 {
-		return
-	}
-	f.MonthlyUSD, f.Priced = gbs*month*(x86-arm), true
-	f.Detail += fmt.Sprintf("; about $%.2f a month from %.0f function(s) with duration read over %d days (%s)",
-		f.MonthlyUSD, pricedN, w, src)
-	f.Evidence = append(f.Evidence, fmt.Sprintf("CloudWatch AWS/Lambda Duration Sum × configured memory over %d days: %.0f On-Demand GB-seconds across %.0f x86 function(s); arm64 $%.7f vs x86 $%.7f per GB-second (%s)",
-		w, gbs, pricedN, arm, x86, src))
-}
-
-// lambdaGBSecondRates prefers the region's Price List rates when both arches
-// were loaded; otherwise the built-in us-east-1 first-tier rates.
-func lambdaGBSecondRates(t *inventory.Tail) (x86, arm float64, source string) {
-	if t != nil && t.LambdaGBSecond["x86_64"] > 0 && t.LambdaGBSecond["arm64"] > 0 {
-		return t.LambdaGBSecond["x86_64"], t.LambdaGBSecond["arm64"], "regional Price List rates"
-	}
-	return pricing.LambdaGBSecondX86, pricing.LambdaGBSecondArm, "us-east-1 first-tier GB-second rates"
-}
-
 // S3NoAbortMPU lists buckets with no rule to abort incomplete multipart
 // uploads: the parts of failed uploads are billed as storage forever and
 // don't show up in a normal object listing. One finding per region.
@@ -439,30 +378,12 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// cacheGroups folds ElastiCache clusters into what users manage: replication
-// groups (all their node-group members) or standalone clusters.
+// cacheGroup is one ElastiCache cache as users manage it: a replication
+// group (all its node-group members) or a standalone cluster.
 type cacheGroup struct {
 	Name, Engine, Version, NodeType string
 	Nodes                           int
 	ReplicationGroup                bool
-}
-
-func cacheGroups(r *inventory.Region) []cacheGroup {
-	idx := map[string]int{}
-	var out []cacheGroup
-	for _, c := range r.CacheClusters {
-		key, rg := c.ID, false
-		if c.ReplicationGroup != "" {
-			key, rg = c.ReplicationGroup, true
-		}
-		if i, ok := idx[key]; ok {
-			out[i].Nodes += c.Nodes
-			continue
-		}
-		idx[key] = len(out)
-		out = append(out, cacheGroup{Name: key, Engine: c.Engine, Version: c.Version, NodeType: c.NodeType, Nodes: c.Nodes, ReplicationGroup: rg})
-	}
-	return out
 }
 
 // oldCacheGroups counts only previous-generation nodes in each managed
@@ -540,33 +461,6 @@ func OldCacheNodes(r *inventory.Region, o Options) []Finding {
 		out = append(out, f)
 	}
 	return out
-}
-
-// priceOldCacheNode prices a move to the suggested node type from the
-// region's Price List (CacheNodeHour), when both hours are known.
-func priceOldCacheNode(r *inventory.Region, g cacheGroup, suggest string, f *Finding) {
-	if r.Usage == nil {
-		return
-	}
-	engine := strings.ToLower(g.Engine)
-	now, ok1 := r.Usage.Tail.CacheNodeHour[engine+"/"+g.NodeType]
-	then, ok2 := r.Usage.Tail.CacheNodeHour[engine+"/"+suggest]
-	if !ok1 || !ok2 || now <= 0 || then <= 0 {
-		return
-	}
-	src := r.Name + " Price List prices"
-	switch {
-	case then < now:
-		f.MonthlyUSD, f.Priced = float64(g.Nodes)*(now-then)*pricing.HoursPerMonth, true
-		f.Detail += fmt.Sprintf(": $%.4f instead of $%.4f a node-hour (%s)", then, now, src)
-		f.Evidence = append(f.Evidence, fmt.Sprintf("%s: %s $%.4f a node-hour, %s $%.4f", src, g.NodeType, now, suggest, then))
-	case then > now:
-		f.Evidence = append(f.Evidence, fmt.Sprintf("%s costs $%.4f vs %s $%.4f a node-hour (%s): the move is for performance per dollar, not a list-price saving",
-			suggest, then, g.NodeType, now, src))
-	default:
-		f.Evidence = append(f.Evidence, fmt.Sprintf("%s costs the same as %s a node-hour (%s): the move is for performance per dollar, not a list-price saving",
-			suggest, g.NodeType, src))
-	}
 }
 
 // DynamoDBNoAutoScaling finds provisioned tables with no auto scaling: they

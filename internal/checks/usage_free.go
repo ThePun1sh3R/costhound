@@ -39,3 +39,8 @@ func knownMonitoringTier(custom, total int) (price float64, free int) { return m
 func adjustEMRPrice(f Finding, _ []Finding) Finding                   { return f }
 func adjustFargateArch(f Finding, _ []Finding) Finding                { return f }
 func adjustEMRAutoTerm(f Finding, _ []Finding) Finding                { return f }
+
+// old-cache-nodes and lambda-x86 stay unpriced in the free plan: the prices
+// come from usage and Price List data only Pro and Team read.
+func priceOldCacheNode(*inventory.Region, cacheGroup, string, *Finding) {}
+func priceLambdaX86(*inventory.Region, Options, []string, *Finding)     {}
