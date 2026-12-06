@@ -372,9 +372,13 @@ func appendAWSLicenseNote(rep *AWSCheckReport, plan, licIssue string) {
 		return
 	}
 	if license.Rank(plan) < license.Rank(license.PlanPro) {
+		detail := "plan free: the free checks run; Pro needs a key"
+		if license.Rank(awsScanPlan(plan)) >= license.Rank(license.PlanPro) {
+			detail = "plan free: every AWS check runs on this account; fix scripts, the savings ledger and more accounts need a key"
+		}
 		rep.Items = append(rep.Items, AWSCheckItem{
 			Status: awsCheckNOTE, Name: "license",
-			Detail: "plan free: the free checks run; Pro needs a key",
+			Detail: detail,
 		})
 		return
 	}

@@ -118,8 +118,22 @@ func cloudOrder(c string) int {
 	return 9
 }
 
+// freePlanNote explains the plan column in the official release, where
+// every check runs without a key ("" when only the free checks do).
+func freePlanNote(rows []checkRow) string {
+	if license.Rank(awsScanPlan(license.PlanFree)) < license.Rank(license.PlanPro) || len(rows) == 0 {
+		return ""
+	}
+	return "In the official release every check runs without a key, on one AWS account, Azure subscription or Google Cloud project per run. Plan free marks the AWS checks that are also in the open-source build (go install); Azure and Google Cloud are a preview."
+}
+
 func writeChecksText(w io.Writer, rows []checkRow) {
 	fmt.Fprintf(w, "costhound checks · %d check(s)\n\n", len(rows))
+	defer func() {
+		if note := freePlanNote(rows); note != "" {
+			fmt.Fprintf(w, "\n%s\n", note)
+		}
+	}()
 	for _, r := range rows {
 		plan := r.Plan
 		if r.Preview {
@@ -135,6 +149,11 @@ func writeChecksText(w io.Writer, rows []checkRow) {
 }
 
 func writeChecksMarkdown(w io.Writer, rows []checkRow) {
+	defer func() {
+		if note := freePlanNote(rows); note != "" {
+			fmt.Fprintf(w, "\n%s\n", note)
+		}
+	}()
 	fmt.Fprintln(w, "| Cloud | ID | Plan | What it finds | Pricing | Fix script |")
 	fmt.Fprintln(w, "|---|---|---|---|---|---|")
 	for _, r := range rows {

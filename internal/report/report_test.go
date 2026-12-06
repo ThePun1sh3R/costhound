@@ -65,7 +65,7 @@ func TestText(t *testing.T) {
 		"Not priced, worth a look:", "t2.micro",
 		"Couldn't check 1 service in all scanned regions", "logs", accessDeniedCompactReason,
 		"never changes anything",
-		"Team adds Organization-wide reports, Slack and CI gates.",
+		"Team adds Organization-wide reports, Slack and CI gates",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("text report misses %q\n%s", want, out)

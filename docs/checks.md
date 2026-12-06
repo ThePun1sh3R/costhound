@@ -345,3 +345,5 @@
 | gcp | `gcp-unused-public-ip` | pro (preview) | Unused static public IPv4 | catalog snapshot | yes |
 | gcp | `gcp-unused-reservation` | pro (preview) | Unused Compute Engine reservations | catalog snapshot | no |
 | gcp | `gcp-vm-off-hours` | pro (preview) | Non-production VMs idle at the same hours every week | catalog snapshot | no |
+
+In the official release every check runs without a key, on one AWS account, Azure subscription or Google Cloud project per run. Plan free marks the AWS checks that are also in the open-source build (go install); Azure and Google Cloud are a preview.

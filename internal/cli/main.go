@@ -108,7 +108,7 @@ func runDefault(args []string) int {
 	}
 	fs := flag.NewFlagSet("costhound", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "costhound %s: find AWS resources that cost money for nothing (read-only)\n\nUsage: costhound [flags]\n"+
+		fmt.Fprintf(fs.Output(), "costhound %s: find AWS resources that cost money for nothing (read-only)\n%s\nUsage: costhound [flags]\n"+
 			"       costhound explain <finding id>    everything costhound knows about one finding\n"+
 			"       costhound buy                     a purchase link with this account's ID already filled in\n"+
 			"       costhound checks                  every check, per cloud and plan (no license needed)\n"+
@@ -118,7 +118,7 @@ func runDefault(args []string) int {
 			"       costhound summary                 Pro/Team: latest saved scan of every AWS, Azure and GCP scope\n"+
 			"       costhound serve                   Team: local dashboard over saved runs\n"+
 			"       costhound keygen                  make the key that signs your reports (-sign)\n"+
-			"       costhound verify <report.json>    check a signed report, and what its signature proves\n\nFlags:\n", version)
+			"       costhound verify <report.json>    check a signed report, and what its signature proves\n\nFlags:\n", version, freePlanHelp())
 		fs.PrintDefaults()
 	}
 	profile := fs.String("profile", "", "AWS profile to use (default: the usual AWS credential chain)")
@@ -159,7 +159,7 @@ func runDefault(args []string) int {
 	concurrency := fs.Int("concurrency", 6, "regions scanned at the same time")
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up after this long")
 	licenseFlag := fs.String("license", "", "Pro/Team license key, or a file holding it (default: $"+license.EnvVar+", then <config dir>/costhound/license)")
-	proPreview := fs.Bool("pro-preview", false, "on the free plan (official build): also run the Pro checks and print only how many more findings/$ they find (no details)")
+	proPreview := fs.Bool("pro-preview", false, "official build, when only the free checks run: also run the Pro checks and print only how many more findings/$ they find (no details)")
 	showVersion := fs.Bool("version", false, "print the version and plan, then exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -174,7 +174,7 @@ func runDefault(args []string) int {
 	now := time.Now()
 	lic := license.Resolve(*licenseFlag, license.PublicKey, now)
 	if lic.Problem != "" {
-		fmt.Fprintf(os.Stderr, "costhound: license from %s not accepted: %s. Running the free checks.\n", lic.From, lic.Problem)
+		fmt.Fprintf(os.Stderr, "costhound: license from %s not accepted: %s. Running on the free plan.\n", lic.From, lic.Problem)
 	}
 	if w := license.ExpiryWarning(lic.Claims, now); w != "" {
 		fmt.Fprintln(os.Stderr, w)
@@ -248,7 +248,7 @@ func runDefault(args []string) int {
 		}
 	}
 	if lic = lic.ForAccount(account, org); lic.Problem != "" {
-		fmt.Fprintf(os.Stderr, "costhound: %s. Running the free checks.\n", lic.Problem)
+		fmt.Fprintf(os.Stderr, "costhound: %s. Running on the free plan.\n", lic.Problem)
 	}
 
 	now = time.Now()
@@ -257,17 +257,19 @@ func runDefault(args []string) int {
 	checkOpts.StoppedDays = *stoppedDays
 	checkOpts.MinLogGiB = *minLogGiB
 	checkOpts.SecretDays = *secretDays
-	checkOpts.Plan = lic.Plan
+	// The checks' plan (every AWS check in the official release) is not the
+	// license plan, which still gates every paid feature; see awsScanPlan.
+	checkOpts.Plan = awsScanPlan(lic.Plan)
 	checkOpts.UsageDays = *usageDays
-	checkOpts.Creators = *creators && !*orgMode
+	checkOpts.Creators = *creators && !*orgMode && license.Rank(lic.Plan) >= license.Rank(license.PlanPro)
 	checkOpts.MinIngestGiBMonth = *minIngest
 	checkOpts.NoCostExplorer = *noCostExplorer
 	if *proPreview {
 		if !checks.BuildHasPro {
 			fmt.Fprintln(os.Stderr, "costhound: -pro-preview is in the official costhound release, not in builds from source.")
 			*proPreview = false
-		} else if license.Rank(lic.Plan) >= license.Rank(license.PlanPro) {
-			fmt.Fprintln(os.Stderr, "costhound: -pro-preview does nothing on a Pro or Team plan; this scan already runs the Pro checks.")
+		} else if license.Rank(checkOpts.Plan) >= license.Rank(license.PlanPro) {
+			fmt.Fprintln(os.Stderr, "costhound: -pro-preview does nothing: this scan already runs every AWS check.")
 			*proPreview = false
 		}
 	}
@@ -281,7 +283,7 @@ func runDefault(args []string) int {
 		return 2
 	}
 	st := settings{regionsFlag: *regionsFlag, o: checkOpts, concurrency: *concurrency, minUSD: *minUSD, noHistory: *noHistory, historyDir: *historyDir, ignore: rules, org: org,
-		owners: owner.NewKeys(rules.OwnerKeys()).WithAliases(rules.OwnerAliases()), proPreview: *proPreview}
+		owners: owner.NewKeys(rules.OwnerKeys()).WithAliases(rules.OwnerAliases()), proPreview: *proPreview, plan: lic.Plan}
 
 	var rep *report.Report
 	if *orgMode {
@@ -356,6 +358,7 @@ func runDefault(args []string) int {
 			return 1
 		}
 	}
+	noteFixScripts(rep)
 	if len(rep.NotOffered) > 0 {
 		report.WriteNotOffered(os.Stderr, rep.NotOffered)
 	}
@@ -746,6 +749,7 @@ type settings struct {
 	orgPlans    *orgPlans // -org: every scanned account's Savings Plans
 	orgHub      *orgHub   // -org: the Organization management account's Cost Optimization Hub
 	proPreview  bool      // free plan: also run Pro checks for an aggregate only
+	plan        string    // the license plan, which gates the paid features ("": o.Plan)
 }
 
 // scanAccount runs the whole pipeline for one account: regions, checks, Cost
@@ -777,7 +781,11 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	findings, skipped, unjudged = append(findings, gf...), append(skipped, gs...), append(append(unjudged, gu...), hcParked...)
 	af, as := acceleratorFindings(ctx, cfg, regions, st.o, st.owners)
 	findings, skipped = append(findings, af...), append(skipped, as...)
-	paid := license.Rank(st.o.Plan) >= license.Rank(license.PlanPro)
+	licPlan := st.plan
+	if licPlan == "" {
+		licPlan = st.o.Plan
+	}
+	paid := license.Rank(licPlan) >= license.Rank(license.PlanPro) // history: paid plans
 	var parked []string
 	paidRegions := regionsForPaidReads(regions, openRegions)
 	findings, cliffs, skipped, parked, ceReq, activeCommitments := paidAccountWithReservations(ctx, cfg, st, account, paidRegions, paidRegions, findings, cliffs, skipped, asgMembers, natTraffic)
@@ -786,7 +794,10 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	}
 	unjudged = append(unjudged, parked...)
 	rep := report.New(version, account, st.o.Now, regions, findings, skipped, st.minUSD)
-	rep.Plan = st.o.Plan
+	rep.Plan = licPlan
+	if st.o.Plan != licPlan {
+		rep.ChecksPlan = st.o.Plan
+	}
 	rep.Org = st.org
 	rep.OrgHub = st.orgHub.ok()
 	rep.PriceNote = report.PriceNoteFor(priceSources)
@@ -815,7 +826,11 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	rep.EMRClusters = emrClusters
 	rep.SpotGroupCounts = spotGroups
 	rep.ActiveCommitments = activeCommitments
-	rep.SetUpcoming(cliffs)
+	if license.Rank(licPlan) >= license.Rank(license.PlanPro) {
+		rep.SetUpcoming(cliffs)
+	} else {
+		rep.CalendarDates = len(cliffs) // the cost-cliff calendar is Pro: a free report only counts its dates
+	}
 	rep.SetOptions(scanOptions)
 	rep.Settings = fmt.Sprintf("min-usd=%g snapshot-age=%d stopped-days=%d secret-days=%d min-log-gib=%g usage-days=%d min-ingest-gib=%g",
 		st.minUSD, st.o.SnapshotAgeDays, st.o.StoppedDays, st.o.SecretDays, st.o.MinLogGiB, st.o.UsageDays, st.o.MinIngestGiBMonth)
@@ -851,3 +866,11 @@ type stringList []string
 
 func (l *stringList) String() string     { return strings.Join(*l, ",") }
 func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
+
+// freePlanHelp is the -help line on what runs without a key.
+func freePlanHelp() string {
+	if license.Rank(awsScanPlan(license.PlanFree)) >= license.Rank(license.PlanPro) {
+		return fmt.Sprintf("Without a key: all %d AWS checks, priced, on the account of your credentials. A key adds the Pro and Team features below.\n", len(checks.All))
+	}
+	return fmt.Sprintf("Without a key: the %d free AWS checks. The official release runs all AWS checks free on one account.\n", checks.Count(license.PlanFree))
+}

@@ -10,11 +10,11 @@ import (
 	"github.com/ThePun1sh3R/costhound/internal/license"
 )
 
-// writeFreeUpsell is the public free build's closing pitch: how many Pro
-// checks exist. Official (pro-tag) builds replace this with a -pro-preview invite.
+// writeFreeUpsell is the open-source build's closing pitch: the official
+// release runs every AWS check free. Official (pro-tag) builds replace this.
 func writeFreeUpsell(w io.Writer, _ *Report) {
-	if n := checks.Count(license.PlanPro); n > 0 {
-		fmt.Fprintf(w, "Pro adds %d more checks (usage-based idle resources, AWS Compute Optimizer and Cost Optimization Hub advice, extended-support cliffs, ...): %s\n", n, license.RenewURL)
+	if n := checks.Count(license.PlanPro) + checks.Count(license.PlanTeam); n > 0 {
+		fmt.Fprintf(w, "The official release runs %d more AWS checks, also free on one account, each finding priced (usage-based idle resources, AWS Compute Optimizer and Cost Optimization Hub advice, extended support, ...): %s\n", n, releaseURL)
 	}
 	writeFreeUpsellTail(w)
 }
@@ -25,3 +25,6 @@ func writeFreeUpsellTail(w io.Writer) {
 	}
 	fmt.Fprint(w, "costhound Pro also writes each fix as a script to review and run, with a backup where AWS allows one, and a rollback (costhound plan).\n\n")
 }
+
+// releaseURL is where the official release binaries are.
+const releaseURL = "https://github.com/ThePun1sh3R/costhound/releases/latest"

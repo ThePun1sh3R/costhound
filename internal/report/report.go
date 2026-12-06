@@ -29,9 +29,12 @@ const maxFixLines = 3
 
 // Report is one scan.
 type Report struct {
-	Tool              string            `json:"tool"`
-	Version           string            `json:"version"`
-	Plan              string            `json:"plan"` // "free" or "pro"
+	Tool    string `json:"tool"`
+	Version string `json:"version"`
+	Plan    string `json:"plan"` // "free" or "pro"
+	// ChecksPlan is the plan whose checks ran, when it isn't Plan: the official
+	// release runs every AWS check on every plan; Plan still gates paid features.
+	ChecksPlan        string            `json:"checks_plan,omitempty"`
 	Account           string            `json:"account"`
 	Org               string            `json:"org,omitempty"`                // the AWS Organization, when known
 	OrgHub            bool              `json:"org_hub,omitempty"`            // this run read the Organization's Cost Optimization Hub
@@ -179,6 +182,11 @@ type Report struct {
 	// ProPreview is the free-plan -pro-preview aggregate only (count and
 	// dollars). Never holds finding details, names or IDs.
 	ProPreview *ProPreview `json:"pro_preview,omitempty"`
+	// FixScriptable and CalendarDates feed a free report's closing line: how
+	// many findings Pro writes a fix script for, and how many dates its
+	// cost-cliff calendar holds. Not in the JSON.
+	FixScriptable int `json:"-"`
+	CalendarDates int `json:"-"`
 	// FreeIncomplete is set when the free scan hit the shared deadline before
 	// any -pro-preview Pro scan. Drives the "report below is incomplete" line;
 	// not saved.
