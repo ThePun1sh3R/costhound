@@ -2,6 +2,7 @@
 
 Pro and Team can run 110 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
 Pro and Team can run 109 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
+Pro and Team can run 111 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -310,6 +311,7 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 <details>
 <summary><b>Show the 110 Azure checks</b></summary>
 <summary><b>Show the 109 Azure checks</b></summary>
+<summary><b>Show the 111 Azure checks</b></summary>
 
 | Check | What it finds |
 |---|---|

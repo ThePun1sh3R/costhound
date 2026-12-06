@@ -25,13 +25,14 @@
     --provisioned-throughput-in-mibps 150 \
     --tags Key=Name,Value="$prov_nm" Key=e2e-fixture,Value=pro29g --query FileSystemId)
 
-  python3 - "$dir" "$region" "$idle_fs" "$nomount_fs" "$prov_fs" <<'PY'
+  # Idle EFS publishes no ClientConnections samples. Seed only provisioned throughput metrics.
+  python3 - "$dir" "$prov_fs" <<'PY'
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
 import sys
 
-output, region, idle_fs, nomount_fs, prov_fs = sys.argv[1:]
+output, prov_fs = sys.argv[1:]
 now = datetime.now(timezone.utc)
 end = now.replace(hour=0, minute=0, second=0, microsecond=0)
 if end == now:
@@ -40,7 +41,6 @@ start = end - timedelta(days=1)
 peak_mibps = 60.0
 peak_sum = peak_mibps * 3600 * (1024 * 1024)
 read_b, write_b, meta_b = 70e9, 14e9, 1.4e9
-gib = 1 << 30
 
 def point(metric, value, at, fs_id):
     return {"MetricName": metric, "Value": value, "Timestamp": at.isoformat(),
@@ -49,11 +49,6 @@ def point(metric, value, at, fs_id):
 def write_batches(prefix, points):
     for i in range(0, len(points), 250):
         Path(output, f"{prefix}-{i}.json").write_text(json.dumps(points[i:i + 250]))
-
-idle_pts = []
-for hrs in (6, 18):
-    idle_pts.append(point("ClientConnections", 0.0, now - timedelta(hours=hrs), idle_fs))
-write_batches("efs-idle-conn", idle_pts)
 
 prov_pts = []
 at = start
@@ -66,7 +61,7 @@ for h in range(24):
     prov_pts.append(point("TotalIOBytes", val, ts, prov_fs))
 write_batches("efs-prov", prov_pts)
 PY
-  for batch in "$dir"/efs-idle-conn-*.json "$dir"/efs-prov-*.json; do
+  for batch in "$dir"/efs-prov-*.json; do
     p29 cloudwatch put-metric-data --namespace AWS/EFS --metric-data "file://$batch"
   done
 
