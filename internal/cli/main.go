@@ -153,8 +153,8 @@ func runDefault(args []string) int {
 	stoppedDays := fs.Int("stopped-days", 7, "report instances stopped for at least this many days")
 	secretDays := fs.Int("secret-days", 90, "report secrets nobody has read for this many days")
 	minLogGiB := fs.Float64("min-log-gib", 1, "list never-expiring log groups this big one by one (smaller ones are grouped)")
-	usageDays := fs.Int("usage-days", 14, "Pro: days of CloudWatch usage to judge a resource by (and its minimum age)")
-	minIngest := fs.Float64("min-ingest-gib", 10, "Pro: list log groups ingesting at least this many GiB a month")
+	usageDays := fs.Int("usage-days", 14, "days of CloudWatch usage to judge a resource by (and its minimum age)")
+	minIngest := fs.Float64("min-ingest-gib", 10, "list log groups ingesting at least this many GiB a month")
 	noCostExplorer := fs.Bool("no-cost-explorer", false, "skip the Cost Explorer reads (underused commitments, data-transfer spend; ~$0.01 per request)")
 	concurrency := fs.Int("concurrency", 6, "regions scanned at the same time")
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up after this long")
@@ -826,11 +826,7 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	rep.EMRClusters = emrClusters
 	rep.SpotGroupCounts = spotGroups
 	rep.ActiveCommitments = activeCommitments
-	if license.Rank(licPlan) >= license.Rank(license.PlanPro) {
-		rep.SetUpcoming(cliffs)
-	} else {
-		rep.CalendarDates = len(cliffs) // the cost-cliff calendar is Pro: a free report only counts its dates
-	}
+	setCalendar(rep, licPlan, cliffs)
 	rep.SetOptions(scanOptions)
 	rep.Settings = fmt.Sprintf("min-usd=%g snapshot-age=%d stopped-days=%d secret-days=%d min-log-gib=%g usage-days=%d min-ingest-gib=%g",
 		st.minUSD, st.o.SnapshotAgeDays, st.o.StoppedDays, st.o.SecretDays, st.o.MinLogGiB, st.o.UsageDays, st.o.MinIngestGiBMonth)
@@ -873,4 +869,14 @@ func freePlanHelp() string {
 		return fmt.Sprintf("Without a key: all %d AWS checks, priced, on the account of your credentials, and every Azure and Google Cloud check\n(preview) on one subscription or project (costhound azure, costhound gcp). A key adds the Pro and Team features below.\n", len(checks.All))
 	}
 	return fmt.Sprintf("Without a key: the %d free AWS checks. The official release runs every check free on one account,\nsubscription or project, Azure and Google Cloud included.\n", checks.Count(license.PlanFree))
+}
+
+// setCalendar keeps the cost-cliff calendar on a paid license; a free
+// report only counts its dates, for its closing line.
+func setCalendar(rep *report.Report, licPlan string, cliffs []checks.Cliff) {
+	if license.Rank(licPlan) >= license.Rank(license.PlanPro) {
+		rep.SetUpcoming(cliffs)
+		return
+	}
+	rep.CalendarDates = len(cliffs)
 }
