@@ -30,6 +30,11 @@ while IFS= read -r f; do
     cmd/costhound-license/*|internal/fixplan/*|scripts/e2e-bundle.sh|scripts/demo-report.go|scripts/demo-history.go|LICENSE-PRO|.gitleaksignore) skipped=$((skipped + 1)); continue ;;
     internal/report/report.html|internal/report/cloud_report.html|internal/report/summary_report.html|internal/dashboard/dashboard.html|internal/azure/testdata/*) skipped=$((skipped + 1)); continue ;; # assets used only by paid Go files
   esac
+  case "$f" in
+    .github/*|.gitignore) ;;
+    .*) echo "$f: a hidden top-level file or folder other than .github and .gitignore (a tool's scratch folder?); remove it or list it here (nothing was exported)" >&2
+        exit 1 ;;
+  esac
   if [[ "$f" == *.go ]]; then
     case "$(head -n 1 "$f")" in
       '//go:build pro') skipped=$((skipped + 1)); continue ;;
