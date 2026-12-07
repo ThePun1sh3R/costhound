@@ -615,6 +615,7 @@ type ECSService struct {
 	Scaled                     bool // Application Auto Scaling has a scalable target for it
 	ScaleBounds                *ECSScaleBounds
 	NonProdTags                []string // matching environment tags from the service or its cluster
+	EnvTagged                  bool     // service itself has env/environment/stage/tier (don't inherit cluster's)
 	CloudMap                   bool     // ServiceRegistries is non-empty (traffic outside target groups)
 	ServiceConnect             bool     // a deployment has Service Connect enabled
 }
