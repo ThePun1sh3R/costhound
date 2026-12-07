@@ -50,9 +50,9 @@ costhound serve                              # Team: local dashboard on http://1
 | `-version` | off | print the version and plan, then exit |
 | `-license` | | Pro/Team key, or a file holding it (also `$COSTHOUND_LICENSE`) |
 | `-html` | | Pro: write the interactive HTML report to this file |
-| `-usage-days` | 14 | Pro: days of CloudWatch usage to judge a resource by |
-| `-min-ingest-gib` | 10 | Pro: list log groups ingesting at least this much a month |
-| `-no-cost-explorer` | off | skip Cost Explorer reads for underused commitments and data-transfer charges (about $0.01 per request) |
+| `-usage-days` | 14 | days of CloudWatch usage to judge a resource by |
+| `-min-ingest-gib` | 10 | list log groups ingesting at least this much a month |
+| `-no-cost-explorer` | off | skip the Cost Explorer reads for data-transfer spend and underused commitments ($0.01 per request) |
 | `-pro-preview` | off | Does nothing now: the official release runs every check without a key. |
 | `-no-history` | off | Pro: don't save this run or compare it with the last one |
 | `-history-dir` | `costhound/runs` in your config folder | Pro: where runs are kept |

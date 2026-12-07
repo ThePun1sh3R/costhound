@@ -23,9 +23,9 @@ Every check runs free in the official release, priced, on one AWS account, Azure
 
 A license key is checked offline and is tied to the AWS accounts (or AWS Organization), Azure subscriptions (or a Team tenant) and GCP projects it was bought for. Keys are sold at [costhound.dev](https://costhound.dev/pricing) (USDC on Base today, with card payments planned).
 
-Without a key, Azure and Google Cloud fix commands that delete, stop or release something are printed commented out behind a "verify first:" line unless the finding has high confidence. Every Azure and Google Cloud finding is labeled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml).
+Without a key, an Azure or Google Cloud fix command that changes anything (backups included) is printed commented out behind a "verify first:" line unless the finding has high confidence; only read-only commands such as `az ... show` or `gcloud ... describe` stay runnable. Every Azure and Google Cloud finding is labeled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml).
 
-Usage-based checks read CloudWatch metrics (GetMetricData: $0.01 per 1,000 metrics in US East) and, when you hold Savings Plans or Reserved Instances, Cost Explorer (about $0.01 per request; `-no-cost-explorer` skips it). Both land on your own AWS bill.
+An AWS scan makes CloudWatch reads (GetMetricData, $0.01 per 1,000 metrics in US East) and one to seven Cost Explorer requests ($0.01 each): one for data-transfer spend on every scan, plus, when you hold Reserved Instances or Savings Plans, one per service with active reservations (EC2, ElastiCache, OpenSearch, RDS, Redshift) and one for Savings Plans; very large accounts may need extra pages. AWS bills them to the scanned account, usually cents. `-no-cost-explorer` skips the Cost Explorer requests.
 
 `-pro-preview` is from releases where only the open-source checks ran without a key; it now does nothing.
 

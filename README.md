@@ -87,6 +87,7 @@ Open `report.html` to sort and filter findings and see what each fix could save.
 
 - Scans are read-only, including Azure transfer spend (`Microsoft.CostManagement/query/read`). costhound refuses every write call before sending it.
 - Reports stay on your machine unless you share them. No telemetry.
+- An AWS scan's CloudWatch and Cost Explorer reads cost a few cents, billed by AWS to the scanned account: [details](docs/plans.md#plans-and-checks).
 - You review each fix and decide whether to run it.
 
 ## More

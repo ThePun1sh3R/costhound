@@ -3875,9 +3875,13 @@ PY
 
 # The official release without a key: every AWS check runs on this account,
 # and the paid features stay refused (HTML, calendar, history and the ledger).
-"$BIN" -regions $R -json -min-usd 0 -html .e2e/keyless.html -history-dir .e2e/keyless-hist > .e2e/report-keyless.json 2> .e2e/keyless.err
-"$BIN" -regions $R -min-usd 0 -no-history > .e2e/report-keyless.txt 2> /dev/null
-"$BIN" -regions $R -min-usd 0 -no-history -ics .e2e/keyless.ics > /dev/null 2> .e2e/keyless-ics.err && echo 0 > .e2e/keyless-ics.code || echo $? > .e2e/keyless-ics.code
+# No key anywhere: no COSTHOUND_LICENSE, and an empty config folder and home
+# (a developer machine may hold <config dir>/costhound/license).
+KEYLESS_HOME=$(mktemp -d)
+keyless() { env -u COSTHOUND_LICENSE HOME="$KEYLESS_HOME" XDG_CONFIG_HOME="$KEYLESS_HOME/config" XDG_CACHE_HOME="$KEYLESS_HOME/cache" "$@"; }
+keyless "$BIN" -regions $R -json -min-usd 0 -html .e2e/keyless.html -history-dir .e2e/keyless-hist > .e2e/report-keyless.json 2> .e2e/keyless.err
+keyless "$BIN" -regions $R -min-usd 0 -no-history > .e2e/report-keyless.txt 2> /dev/null
+keyless "$BIN" -regions $R -min-usd 0 -no-history -ics .e2e/keyless.ics > /dev/null 2> .e2e/keyless-ics.err && echo 0 > .e2e/keyless-ics.code || echo $? > .e2e/keyless-ics.code
 "$BIN" checks -cloud aws -json > .e2e/checks-aws.json
 python3 - <<'PY'
 import json, os, sys
@@ -3888,6 +3892,8 @@ err, txt = open(".e2e/keyless.err").read(), open(".e2e/report-keyless.txt").read
 bad = []
 if r.get("plan") != "free" or r.get("checks_plan") != "team":
     bad.append(f"plan {r.get('plan')!r}, checks_plan {r.get('checks_plan')!r}: want free, team")
+if "not accepted" in err or "Running on the free plan" in err:
+    bad.append("a license key was found; the keyless part must run with none: " + err.strip()[:200])
 if not paid:
     bad.append("no finding from a Pro or Team check without a key")
 if r.get("upcoming") or r.get("ledger"):
@@ -3905,6 +3911,7 @@ if bad:
     print("E2E FAIL (keyless release):\n  " + "\n  ".join(bad)); sys.exit(1)
 print(f"E2E PASS (keyless release): {len(r['findings'])} findings, {len(paid)} Pro/Team checks ran without a key; HTML, calendar and history refused")
 PY
+rm -rf "$KEYLESS_HOME"
 
 # Paid plans, when the seller's signing key is on this machine: a Team key for
 # moto's account, a 0-day usage window (moto resources are brand new), and the

@@ -22,7 +22,7 @@ costhound -profile <your-profile>
 
 - An IAM user instead of a role: `aws iam attach-user-policy --user-name <user> --policy-arn …`. With IAM Identity Center (SSO): add `iam-policy.json` as the inline policy of a permission set, then `aws sso login --profile <your-profile>`.
 - Every check (the official release, with or without a key): also attach [`iam-policy-pro-services.json`](../iam-policy-pro-services.json). AWS caps one policy at 6,144 characters, so some reads live in this second one.
-- Two reads cost a little, on your own AWS bill: CloudWatch GetMetricData for the usage-based checks ($0.01 per 1,000 metrics in US East) and, only when you hold Savings Plans or Reserved Instances, Cost Explorer (about $0.01 per request; `-no-cost-explorer` skips it).
+- Two kinds of read cost a little, billed by AWS to the scanned account: CloudWatch GetMetricData ($0.01 per 1,000 metrics in US East) and one to seven Cost Explorer requests per scan ($0.01 each; see [plans](plans.md#plans-and-checks)). `-no-cost-explorer` skips the Cost Explorer requests.
 - Whole AWS Organization (Team): see [organization permissions](#aws-organizations-team).
 
 ### Azure and Google Cloud (preview, every plan)

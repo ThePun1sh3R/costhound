@@ -1,6 +1,6 @@
 # Google Cloud setup (preview)
 
-Every plan can run 85 Google Cloud preview checks, priced; without a key, on one project per run. Each finding is labelled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml). Without a key, a fix command that deletes, stops or releases something is printed commented out behind "verify first:" unless the finding has high confidence. See [what it scans](#what-it-scans).
+Every plan can run 85 Google Cloud preview checks, priced; without a key, on one project per run. Each finding is labelled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml). Without a key, a fix command that changes anything (backups included) is printed commented out behind "verify first:" unless the finding has high confidence; read-only commands stay runnable. See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
