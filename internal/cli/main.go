@@ -174,7 +174,7 @@ func runDefault(args []string) int {
 	now := time.Now()
 	lic := license.Resolve(*licenseFlag, license.PublicKey, now)
 	if lic.Problem != "" {
-		fmt.Fprintf(os.Stderr, "costhound: license from %s not accepted: %s. Running on the free plan.\n", lic.From, lic.Problem)
+		fmt.Fprintf(os.Stderr, "costhound: license from %s not accepted, running on the free plan: %s\n", lic.From, lic.Problem)
 	}
 	if w := license.ExpiryWarning(lic.Claims, now); w != "" {
 		fmt.Fprintln(os.Stderr, w)
@@ -248,7 +248,7 @@ func runDefault(args []string) int {
 		}
 	}
 	if lic = lic.ForAccount(account, org); lic.Problem != "" {
-		fmt.Fprintf(os.Stderr, "costhound: %s. Running on the free plan.\n", lic.Problem)
+		fmt.Fprintf(os.Stderr, "costhound: running on the free plan: %s\n", lic.Problem)
 	}
 
 	now = time.Now()

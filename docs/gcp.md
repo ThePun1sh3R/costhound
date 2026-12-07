@@ -93,14 +93,14 @@ Repeat the bindings for every project you scan. Pass the same or another project
 
 ## 3. Check your setup
 
-`-check` verifies read-only access on every plan, even without a license.
+`-check` verifies read-only access on every plan, even without a license (then on one project). With a key it checks every project you pass and notes the ones the key doesn't cover; a scan with a key that covers some of them but not all stops before any read and names the ones to add.
 
 ```
 costhound gcp -check -projects <project-id>[,…] -quota-project <project-id>
 costhound gcp -check -projects <project-id> -quota-project <project-id> -json
 ```
 
-Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. A NOTE may say your key does not cover the project.
+Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. A NOTE names any project your key does not cover.
 
 | Status | Meaning | Example |
 |---|---|---|

@@ -44,14 +44,14 @@ After `az login`, find your tenant and subscription IDs.
 az account show --query "{tenant:tenantId, subscription:id}" -o table
 ```
 
-`-check` verifies read-only access on every plan, even without a license.
+`-check` verifies read-only access on every plan, even without a license (then on one subscription). With a key it checks every subscription you pass and notes the ones the key doesn't cover; a scan with a key that covers some of them but not all stops before any read and names the ones to add.
 
 ```
 costhound azure -check -auth cli -tenant <tenant-guid> -subscriptions <sub-guid>[,…]
 costhound azure -check -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -json
 ```
 
-Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. A NOTE may say your key does not cover the subscription.
+Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. A NOTE names any subscription your key does not cover.
 
 | Status | Meaning | Example |
 |---|---|---|

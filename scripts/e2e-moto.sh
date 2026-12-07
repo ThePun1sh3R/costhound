@@ -3892,7 +3892,7 @@ err, txt = open(".e2e/keyless.err").read(), open(".e2e/report-keyless.txt").read
 bad = []
 if r.get("plan") != "free" or r.get("checks_plan") != "team":
     bad.append(f"plan {r.get('plan')!r}, checks_plan {r.get('checks_plan')!r}: want free, team")
-if "not accepted" in err or "Running on the free plan" in err:
+if "not accepted" in err or "running on the free plan" in err.lower():
     bad.append("a license key was found; the keyless part must run with none: " + err.strip()[:200])
 if not paid:
     bad.append("no finding from a Pro or Team check without a key")
