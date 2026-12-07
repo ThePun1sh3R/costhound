@@ -149,6 +149,7 @@ func fixture() *inventory.Region {
 			{NatGatewayId: aws.String("nat-2"), VpcId: aws.String("vpc-b"), State: ec2types.NatGatewayStateAvailable, CreateTime: ago(30)},
 			{NatGatewayId: aws.String("nat-3"), VpcId: aws.String("vpc-c"), State: ec2types.NatGatewayStateDeleted},
 		},
+		NATRouted: map[string]bool{"nat:nat-1": true, "nat:nat-2": true},
 		VpcEndpoints: []ec2types.VpcEndpoint{
 			{VpcId: aws.String("vpc-b"), VpcEndpointType: ec2types.VpcEndpointTypeGateway, ServiceName: aws.String("com.amazonaws.eu-west-1.s3"), State: ec2types.State("available")},
 			{VpcEndpointId: aws.String("vpce-s3-paid"), VpcId: aws.String("vpc-a"), VpcEndpointType: ec2types.VpcEndpointTypeInterface, ServiceName: aws.String("com.amazonaws.eu-west-1.s3"), State: ec2types.State("available"), SubnetIds: []string{"s1", "s2"}},
