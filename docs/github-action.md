@@ -39,7 +39,7 @@ jobs:
           path: costhound-report.json
 ```
 
-The role needs the read-only [`iam-policy.json`](../iam-policy.json) (add [`iam-policy-pro-services.json`](../iam-policy-pro-services.json) for Pro and Team). It trusts GitHub's OIDC provider, limited to your repository and branch:
+The role needs the read-only [`iam-policy.json`](../iam-policy.json) (add [`iam-policy-pro-services.json`](../iam-policy-pro-services.json) for every check). It trusts GitHub's OIDC provider, limited to your repository and branch:
 
 ```json
 {
@@ -62,10 +62,10 @@ Check the trust conditions in your own setup before you use them.
 
 | Input | Default | What it does |
 |---|---|---|
-| `cloud` | `aws` | `aws`, `azure` or `gcp`. Azure and Google Cloud need a Pro or Team key. |
+| `cloud` | `aws` | `aws`, `azure` or `gcp`. Azure and Google Cloud are in preview. |
 | `args` | | Extra flags, separated by spaces or new lines. Quotes aren't supported. The action adds `-json`. |
 | `version` | the tag you pinned, else the latest release | The costhound release to run, `vX.Y.Z`. |
-| `license` | | A Pro or Team key from a secret. The action masks it. Without one, the free plan runs. |
+| `license` | | A Pro or Team key from a secret. The action masks it. Without one, the free plan runs: every check, one account, subscription or project. |
 | `report` | `costhound-report.json` | Where the JSON report goes. |
 | `summary` | `totals` | `totals`: checks, counts and $ only. `findings`: also regions and resource names (don't use it on a public repository). `none`: no summary. |
 

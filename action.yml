@@ -7,7 +7,7 @@ branding:
 
 inputs:
   cloud:
-    description: "aws, azure or gcp (Azure and Google Cloud need a Pro or Team key)."
+    description: "aws, azure or gcp (Azure and Google Cloud are in preview)."
     default: aws
   args:
     description: "Extra costhound flags, separated by spaces or new lines, for example: -regions eu-west-1 -fail-over 500. Quotes aren't supported. The action adds -json itself."
@@ -16,7 +16,7 @@ inputs:
     description: "costhound release to run (vX.Y.Z). Empty: the version of this action's tag when you pin one (ThePun1sh3R/costhound@vX.Y.Z), else the latest release."
     default: ""
   license:
-    description: "Pro or Team key. Pass it from a secret; the action masks it and never prints it. Empty: free plan."
+    description: "Pro or Team key. Pass it from a secret; the action masks it and never prints it. Empty: free plan (every check, one account, subscription or project)."
     default: ""
   report:
     description: "Where to write the JSON report."

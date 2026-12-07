@@ -34,7 +34,7 @@ Download the Windows `.exe` from [Releases](https://github.com/ThePun1sh3R/costh
 go install github.com/ThePun1sh3R/costhound@latest
 ```
 
-This installs the free build. Use a release binary for Pro or Team. Make sure your Go binary directory is on your PATH.
+This builds the open-source 43 AWS checks. The release binary runs every check, free, on AWS, Azure and Google Cloud, and takes a Pro or Team key. Make sure your Go binary directory is on your PATH.
 
 ## Verify a manual download
 

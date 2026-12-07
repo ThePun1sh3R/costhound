@@ -38,9 +38,6 @@
 - **Go**. Run `go install github.com/ThePun1sh3R/costhound@latest` for the open-source build.
 
 The downloaded binary runs every check free, on one AWS account, Azure subscription or Google Cloud project per run; `go install` builds the open-source 43-check AWS subset.
-- **Docker**. Run `docker run --rm ghcr.io/thepun1sh3r/costhound -version` ([AWS login in a container](docs/install.md#docker)).
-- **GitHub Actions**. Use the [costhound action](docs/github-action.md).
-- **Go**. Run `go install github.com/ThePun1sh3R/costhound@latest` for the free build.
 
 The installer checks the SHA-256 sum before installing. If `costhound` isn't found, add `~/.local/bin` to your PATH ([details](docs/install.md)).
 
