@@ -26,8 +26,8 @@ func TestAzureGCPFreeBuildMessage(t *testing.T) {
 			t.Fatalf("%s exit %d, want 2", cmd, code)
 		}
 		s := errBuf.String()
-		if !strings.Contains(s, "Azure and GCP are Pro features") || !strings.Contains(s, "https://costhound.dev") {
-			t.Fatalf("%s message missing pricing link:\n%s", cmd, s)
+		if !strings.Contains(s, "free on one subscription or project (preview); this open-source build covers AWS") || !strings.Contains(s, "/releases/latest") {
+			t.Fatalf("%s message missing the release link:\n%s", cmd, s)
 		}
 		if strings.Contains(s, "not in builds from source") {
 			t.Fatalf("%s still says source-only:\n%s", cmd, s)

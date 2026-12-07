@@ -24,8 +24,8 @@ import (
 const proOnly = "is in the official costhound release (Pro/Team), not in builds from source"
 const proOnlyPlural = "are in the official costhound release (Pro/Team), not in builds from source"
 
-// cloudProOnly is shown when a free build is asked to scan Azure or GCP.
-const cloudProOnly = "costhound: Azure and GCP are Pro features. See " + license.RenewURL + "."
+// cloudProOnly is shown when a build from source is asked to scan Azure or GCP.
+const cloudProOnly = "costhound: Azure and Google Cloud checks are in the downloaded release, free on one subscription or project (preview); this open-source build covers AWS. Download it: https://github.com/ThePun1sh3R/costhound/releases/latest"
 
 func run(args []string) int {
 	if len(args) > 0 && (args[0] == "azure" || args[0] == "gcp") {
