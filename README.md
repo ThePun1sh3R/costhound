@@ -33,8 +33,8 @@
 ## Install
 
 - **Linux or macOS** (also AWS CloudShell). Run `curl -fsSL https://raw.githubusercontent.com/ThePun1sh3R/costhound/main/install.sh | sh`.
-- **Homebrew** (macOS and Linux). Run `brew install thepun1sh3r/costhound/costhound`.
 - **Windows**. Download the `.exe` from [Releases](https://github.com/ThePun1sh3R/costhound/releases).
+- **GitHub Actions**. Use the [costhound action](docs/github-action.md).
 - **Go**. Run `go install github.com/ThePun1sh3R/costhound@latest` for the open-source build.
 
 The downloaded binary runs every check free, on one AWS account, Azure subscription or Google Cloud project per run; `go install` builds the open-source 43-check AWS subset.

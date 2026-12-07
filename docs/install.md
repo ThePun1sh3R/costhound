@@ -20,30 +20,6 @@ Pin a version with `COSTHOUND_VERSION` (for example `v0.3.0`):
 curl -fsSL https://raw.githubusercontent.com/ThePun1sh3R/costhound/main/install.sh | COSTHOUND_VERSION=v0.3.0 sh
 ```
 
-## Homebrew
-
-```sh
-brew install thepun1sh3r/costhound/costhound
-```
-
-The formula installs the same release binary as the installer, checked against its SHA-256 sum. Update with `brew upgrade costhound`.
-
-## Docker
-
-```sh
-docker run --rm ghcr.io/thepun1sh3r/costhound -version
-```
-
-The image holds only the release binary on a minimal base with no shell, and runs as a non-root user. Images exist for Intel and ARM Linux; pin a release with `ghcr.io/thepun1sh3r/costhound:vX.Y.Z`. Give the container short-lived AWS credentials through the environment rather than mounting `~/.aws`:
-
-```sh
-eval "$(aws configure export-credentials --profile <name> --format env)"
-docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-  -e AWS_REGION=us-east-1 ghcr.io/thepun1sh3r/costhound
-```
-
-For Pro or Team, add `-e COSTHOUND_LICENSE`. The text or `-json` report prints to your terminal. Files such as `-html` reports and the run history stay inside the container unless you mount a folder and point those flags at it.
-
 ## GitHub Actions
 
 See [GitHub Action](github-action.md).
