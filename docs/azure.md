@@ -312,15 +312,15 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 
 | Check | What it finds |
 |---|---|
-| Unattached managed disks | Disks in diskState Unattached, billed for capacity until deleted |
-| Stopped-but-allocated VMs | VMs in PowerState/stopped that still incur compute; deallocate stops that charge (disks stay billed) |
+| Unattached managed disks | Disks in diskState Unattached, billed for capacity until deleted; Kubernetes PersistentVolume-tagged disks are medium confidence and unpriced (review reclaim policy; disk inventory cannot tell if the AKS cluster is gone) |
+| Stopped-but-allocated VMs | VMs in PowerState/stopped that still incur compute; deallocate stops that charge (disks stay billed); an active same-series VM reservation or tenant savings plan leaves the finding unpriced (commitment keeps billing unless another VM uses it) |
 | Disks kept on deallocated VMs | Managed disks still attached to a PowerState/deallocated VM |
 | Premium SSD disks that fit Standard SSD | Premium_LRS/ZRS disks on running VMs whose composite IOPS and throughput peaks fit the same-size Standard SSD tier (50% headroom); prices capacity gap minus Standard SSD transactions |
 | Busy Premium SSD data disks cheaper as Premium SSD v2 | Premium_LRS data disks on zonal running VMs (P15+) whose peaks fit Premium SSD v2 at provisioned IOPS and MB/s with 50% headroom; prices Premium tier capacity minus v2 capacity and billable performance |
 | Premium SSD v2 or Ultra disks over-provisioned | PremiumV2_LRS or UltraSSD_LRS disks on running VMs whose provisioned IOPS and MB/s exceed composite disk peaks (50% headroom); prices billable provisioned performance |
-| Idle running VMs | Running VMs with covered low CPU, network and disk ops over the metric window; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set |
-| Idle Uniform virtual machine scale sets | Uniform scale sets with capacity and covered low CPU, network and disk ops on the set resource |
-| Non-production scale set or AKS node pool without Spot | Uniform scale sets or AKS user node pools tagged non-production that still run regular-priority VMs; priced at today's Spot list-price delta; does not read tenant reservations or savings plans |
+| Idle running VMs | Running VMs with covered low CPU, network and disk ops over the metric window; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set; a covering reservation or savings plan leaves the finding unpriced |
+| Idle Uniform virtual machine scale sets | Uniform scale sets with capacity and covered low CPU, network and disk ops on the set resource; a covering reservation or savings plan leaves the finding unpriced |
+| Non-production scale set or AKS node pool without Spot | Uniform scale sets or AKS user node pools tagged non-production that still run regular-priority VMs; priced at today's Spot list-price delta; does not read tenant reservations or savings plans; a production env tag on the pool or cluster vetoes Spot advice |
 | Non-production VMs idle at the same hours every week | Running non-production VMs idle on the same weekly schedule for at least two weeks (hourly CPU and network from Azure Monitor); priced at pay-as-you-go for the deallocated hours unless an active tenant savings plan or a same-region VM reservation for that series covers them; auto-shutdown fix comments only |
 | Non-production scale sets idle at the same hours every week | Uniform non-production scale sets (not AKS or other service-owned) idle on the same weekly schedule for at least two weeks (hourly busiest-instance CPU and network from Azure Monitor); priced at pay-as-you-go for the instance-hours at capacity 0 unless an active tenant savings plan or a matching reservation may cover them; skipped when an autoscale schedule already targets the set |
 | Azure ML clusters with idle minimum nodes | Azure Machine Learning compute clusters whose minimum keeps dedicated nodes running that no job used in 14 days; prices the unused nodes at the VM list rate |
@@ -330,9 +330,9 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 | Reservations Azure Cost Management recommends buying | VM, SQL, Cosmos DB and App Service reservation purchase advice from Consumption reservation recommendations (30-day lookback, Single scope); not waste, not in the total or ledger |
 | Managed HSM pools nobody uses | Pools awaiting activation for at least 7 days or with zero service API hits across 14 full UTC days. |
 | Deleted Managed HSM pools still billed until purge | Soft-deleted pools that can be purged early. Estimates the charges through the scheduled purge date, capped at 730 hours. |
-| Azure scale set one size too big | Every instance in a Uniform scale set has enough CPU, memory, disk and network headroom to move one size down in the same family. Skips idle sets and sets with autoscale. |
+| Azure scale set one size too big | Every instance in a Uniform scale set has enough CPU, memory, disk and network headroom to move one size down in the same family. Skips idle sets and sets with autoscale; a covering reservation or savings plan leaves the finding unpriced. |
 | AMD sibling for Intel D/E scale sets | Uniform scale sets on Intel D- and E-series sizes whose AMD sibling costs less per instance with the same gates on every instance; skips sets flagged idle, oversized or Spot-candidate in the same scan |
-| Oversized running VMs | Running VMs whose peaks fit the next smaller available size in the same Azure SKU family; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set |
+| Oversized running VMs | Running VMs whose peaks fit the next smaller available size in the same Azure SKU family; skips VMs with Hybrid Benefit, RHEL/SLES BYOS or other licenseType set; a covering reservation or savings plan leaves the finding unpriced |
 | AMD sibling for Intel D/E VMs | Running Intel D- and E-series VMs whose AMD sibling with the same vCPUs and memory costs at least $10 and 3% less at pay-as-you-go; prices before Monitor; skips VMs flagged idle, oversized, stopped-allocated, previous-generation or off-hours in the same scan |
 | Previous-generation running VMs | Standalone running VMs on v1–v3 sizes Microsoft has announced for retirement when a cheaper D/E v5 size in the same region has at least the same vCPUs and memory; skips Ultra or ephemeral OS disks and VMs flagged idle, oversized or stopped-allocated in the same scan |
 | Unused Standard static public IPv4 | Standard static public IPv4 addresses with no IP configuration or NAT gateway |
@@ -351,14 +351,14 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 | Empty Standard DTU SQL elastic pools | Active Standard DTU pools with a complete empty database list |
 | Idle Standard DTU SQL elastic pools | Active Standard DTU pools with databases listed but covered low pool DTU, no pool sessions and zero successful connections on every database |
 | Oversized Gen5 vCore SQL elastic pools | General Purpose or Business Critical Gen5 elastic pools whose pool-level metric peaks fit one vCore size down in the same tier |
-| Unused Azure Hybrid Benefit (`azure-hybrid-benefit-unused`) | Windows VMs and Uniform scale sets paying Windows Server rates, plus SQL VMs, provisioned vCore single databases, vCore elastic pools and SQL Managed Instances paying the SQL license meter. Savings require eligible licenses. |
-| Idle Standard/Premium Azure Firewalls | Standard or Premium Firewalls with covered zero DataProcessed |
+| Unused Azure Hybrid Benefit (`azure-hybrid-benefit-unused`) | Purchase advice (not waste): Windows VMs and Uniform scale sets paying Windows Server rates, plus SQL VMs, provisioned vCore single databases, vCore elastic pools and SQL Managed Instances paying the SQL license meter. Estimate stays in Evidence; `Priced=false` so it is not in the waste total. Savings require eligible licenses. |
+| Idle Standard/Premium Azure Firewalls | Standard or Premium Firewalls with covered zero DataProcessed; hub (AZFW_Hub) firewalls are low confidence |
 | Premium Azure Firewalls on Standard fit | Premium firewalls with a policy chain showing no TLS inspection, IDPS or URL filtering and busiest-hour DataProcessed under Standard headroom; prices Premium minus Standard deployment hours |
 | Idle PostgreSQL/MySQL flexible servers | Running flexible servers with covered low CPU and zero active connections |
 | Non-production PostgreSQL and MySQL flexible servers idle at the same hours every week | Running non-production flexible servers idle on the same weekly schedule for at least two weeks (hourly CPU and connections from Azure Monitor); priced at compute for the stopped hours; stop/start fix comments only |
 | Oversized PostgreSQL/MySQL flexible servers | General Purpose and Memory Optimized servers whose covered CPU, memory, I/O and connection peaks fit the next smaller SKU in the same series |
 | High availability on non-production PostgreSQL/MySQL flexible servers | Running General Purpose or Memory Optimized flexible servers with zone-redundant or same-zone HA and common dev/staging tags; prices the standby compute (and notes standby storage) |
-| Idle Azure Cache for Redis | Caches with covered zero clients and commands processed |
+| Idle Azure Cache for Redis | Caches with covered zero clients and commands processed; Premium geo-replication links (linkedServers) skip the cache when a peer is present, and unread links leave it unjudged |
 | Oversized Azure Cache for Redis | Standard C2–C6 and Premium P2–P5 caches whose per-shard memory, server load and connection peaks fit one size down in the same tier |
 | Empty AKS Standard clusters | AKS Standard clusters with every node pool at zero nodes and no autoscaling growth |
 | Idle AKS clusters | Running VMSS-backed AKS clusters with no ready pods outside system namespaces over the covered idle window |
