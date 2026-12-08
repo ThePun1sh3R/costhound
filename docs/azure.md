@@ -55,11 +55,11 @@ Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role 
 
 | Status | Meaning | Example |
 |---|---|---|
-| OK | Ready | `OK   credentials: mode cli (allowed on Pro)` · `OK   subscription <guid>: readable` · `OK   Retail Prices API: reachable` |
+| OK | Ready | `OK   credentials: mode cli (your own az login)` · `OK   subscription <guid>: readable` · `OK   Retail Prices API: reachable` |
 | NOTE | Not blocking | `NOTE Microsoft.Sql on <guid>: provider not registered (nothing to scan there)` |
-| FIX | Must fix before a scan | `FIX  subscription <guid>: … — grant Reader on subscription <guid>` · `FIX  credentials: … — az login` · `FIX  Retail Prices API: unreachable — allow HTTPS to prices.azure.com` |
+| FIX | Must fix before a scan | `FIX  subscription <guid>: … — grant Reader on subscription <guid>` · `FIX  credentials: az isn't signed in to tenant <guid>, or the sign-in expired — run az login --tenant <guid>, then run costhound again` · `FIX  Retail Prices API: unreachable — allow HTTPS to prices.azure.com` |
 
-On Pro, a service-principal token (even via `-auth cli`) is FIX: use interactive `az login`. Service-principal mode itself needs Team.
+A service-principal or managed-identity token (even via `-auth cli`) is FIX without a Team key: sign in as yourself with `az login --tenant <guid>`. Service-principal mode itself needs Team.
 
 ## 4. Run a scan
 
@@ -299,7 +299,7 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 | FIX | What to do |
 |---|---|
 | `credentials` / `az login` / `az isn't signed in to tenant …` | Run `az login --tenant <guid>` for that tenant; a service principal or managed identity needs a Team key |
-| `-tenant` / `-subscriptions` requires a GUID | Find both with `az account show --query "{tenant:tenantId, subscription:id}" -o tsv` |
+| `-tenant` / `-subscriptions` requires a GUID | Find both with `az account show --query "{tenant:tenantId, subscription:id}" -o table` |
 | `grant Reader on subscription …` | Assign Reader at subscription scope (not only a resource group) |
 | `use -tenant for this subscription's Entra tenant` | Pass that subscription's tenant GUID in `-tenant` |
 | `service-principal … needs a Team license` | Upgrade, or use `-auth cli` |

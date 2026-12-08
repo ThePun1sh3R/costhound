@@ -104,7 +104,7 @@ Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role 
 
 | Status | Meaning | Example |
 |---|---|---|
-| OK | Ready | `OK   credentials: ADC type authorized_user (allowed on Pro)` · `OK   quota-project: my-quota` · `OK   compute on my-proj: enabled and readable` |
+| OK | Ready | `OK   credentials: ADC type authorized_user (your own user login)` · `OK   quota-project: my-quota` · `OK   compute on my-proj: enabled and readable` |
 | NOTE | Not blocking | `NOTE storage on my-proj: API not enabled (nothing to scan there)` · `NOTE catalog key: $COSTHOUND_GCP_CATALOG_KEY not set (snapshot prices will be used)` |
 | FIX | Must fix before a scan | `FIX  credentials: Application Default Credentials not found — gcloud auth application-default login` · `FIX  project my-proj: … — grant roles/viewer on project my-proj` · `FIX  recommender on my-proj: … — grant roles/recommender.viewer on project my-proj` · `FIX  quota-project: not set — set -quota-project or $GOOGLE_CLOUD_QUOTA_PROJECT` |
 
