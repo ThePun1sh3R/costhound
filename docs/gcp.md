@@ -251,7 +251,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 
 | Check | What it finds |
 |---|---|
-| Unattached Persistent Disks | READY disks with no users, unattached for 7+ days, billed for capacity until deleted |
+| Unattached Persistent Disks | READY disks with no users, unattached for 7+ days, billed for capacity until deleted; Kubernetes PersistentVolume disks (CSI description, goog-gke-volume / kubernetes.io labels, or pvc-<uuid> name) are medium confidence and unpriced |
 | Disks kept on stopped VMs | Persistent Disks still attached to a TERMINATED VM |
 | Unused static public IPv4 | RESERVED static external IPv4 addresses with no users |
 | Public IPv4 on VMs | Attached external IPv4 on running VMs and confirmed static IPv4 on stopped VMs. Spot and preemptible findings are unpriced. A static address must also be released for the saving, since a detached one bills more. |
