@@ -108,7 +108,7 @@ Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role 
 | NOTE | Not blocking | `NOTE storage on my-proj: API not enabled (nothing to scan there)` · `NOTE catalog key: $COSTHOUND_GCP_CATALOG_KEY not set (snapshot prices will be used)` |
 | FIX | Must fix before a scan | `FIX  credentials: Application Default Credentials not found — gcloud auth application-default login` · `FIX  project my-proj: … — grant roles/viewer on project my-proj` · `FIX  recommender on my-proj: … — grant roles/recommender.viewer on project my-proj` · `FIX  quota-project: not set — set -quota-project or $GOOGLE_CLOUD_QUOTA_PROJECT` |
 
-On Pro, a service-account ADC is FIX. Service accounts need Team.
+A service-account ADC is FIX without a Team key. Sign in as yourself with `gcloud auth application-default login`.
 
 ## 4. Run a scan
 
@@ -235,11 +235,12 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 
 | FIX | What to do |
 |---|---|
-| `Application Default Credentials not found` / `gcloud auth application-default login` | Run that login; on Pro use a user ADC, not a service account |
+| `Application Default Credentials not found` / `gcloud auth application-default login` | Run that login; a service-account ADC needs a Team key |
 | `grant roles/viewer on project …` | Bind Viewer on the project |
 | `grant roles/recommender.viewer on project …` | Bind Recommender Viewer on the project |
-| `quota-project: not set` | Pass `-quota-project` or set `$GOOGLE_CLOUD_QUOTA_PROJECT` |
-| `credentials … (not allowed on Pro)` / service accounts need Team | Upgrade, or switch to `gcloud auth application-default login` |
+| `quota-project: not set` / `-quota-project is required` | Pass `-quota-project` (a project you can bill API quota to, usually the one you scan) or set `$GOOGLE_CLOUD_QUOTA_PROJECT` |
+| `-projects requires …` | Find project IDs with `gcloud projects list` |
+| `credentials … (not allowed…)` / service accounts need Team | Upgrade, or switch to `gcloud auth application-default login` |
 | `project is not ACTIVE` | Use an ACTIVE project ID |
 | API NOTE, not FIX | API not enabled; nothing to scan there |
 

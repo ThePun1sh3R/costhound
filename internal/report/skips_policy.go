@@ -85,7 +85,7 @@ func skipPolicyHintForActions(actions []string) string {
 		files = append(files, policyFileBase)
 	}
 	if needPro {
-		files = append(files, policyFilePro+" (Pro)")
+		files = append(files, policyFilePro)
 	}
 	var attach string
 	switch {

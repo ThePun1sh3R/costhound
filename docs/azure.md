@@ -298,7 +298,8 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 
 | FIX | What to do |
 |---|---|
-| `credentials` / `az login` | Run `az login` for the right tenant; on Pro use a user login, not a service principal |
+| `credentials` / `az login` / `az isn't signed in to tenant …` | Run `az login --tenant <guid>` for that tenant; a service principal or managed identity needs a Team key |
+| `-tenant` / `-subscriptions` requires a GUID | Find both with `az account show --query "{tenant:tenantId, subscription:id}" -o tsv` |
 | `grant Reader on subscription …` | Assign Reader at subscription scope (not only a resource group) |
 | `use -tenant for this subscription's Entra tenant` | Pass that subscription's tenant GUID in `-tenant` |
 | `service-principal … needs a Team license` | Upgrade, or use `-auth cli` |
