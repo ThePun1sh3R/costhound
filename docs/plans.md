@@ -1,10 +1,11 @@
 # Plans and checks
 
 Every check runs free in the official release, on one AWS account, Azure subscription or Google Cloud project per run, with most findings priced (unpriced ones say why): AWS (149 checks), Azure (111 checks) and Google Cloud (85 checks), the last two in preview. A key adds what you do with the findings.
+Every check runs free in the official release, priced, on one AWS account, Azure subscription or Google Cloud project per run: AWS (150 checks), Azure (111 checks) and Google Cloud (86 checks), the last two in preview. A key adds what you do with the findings.
 
 | | Checks |
 |---|---|
-| **AWS** | 149: 43 open source, 106 more in the official release |
+| **AWS** | 150: 43 open source, 107 more in the official release |
 | **Azure** (preview) | 111 |
 | **Google Cloud** (preview) | 85 |
 | **Total** | 345 |
@@ -14,6 +15,8 @@ Every check runs free in the official release, on one AWS account, Azure subscri
 | **Azure** (preview) | 108 | Pro, Team |
 | **Google Cloud** (preview) | 84 | Pro, Team |
 | **Total** | 342 | |
+| **Google Cloud** (preview) | 86 |
+| **Total** | 347 |
 
 | | Free | Pro | Team |
 |---|---|---|---|
@@ -112,7 +115,7 @@ An AWS scan makes CloudWatch reads (GetMetricData, $0.01 per 1,000 metrics in US
 | Interface endpoints in zones nothing in the VPC runs in | An interface endpoint bills every hour for each zone it has a network interface in. Zones where nothing in the VPC runs can go, keeping at least two for availability |
 | Non-production NAT gateways cheaper to share with another zone | A zone's own NAT gateway bills hours and an IPv4 address every month. When a dev or test one moves so little that cross-zone transfer costs less, its subnets can use the VPC's busiest NAT |
 | Data-transfer charges by kind and region, from your bill | Where the data-transfer dollars of the last 30 days went, from Cost Explorer: inter-AZ, NAT gateway processing, internet and CloudFront egress, other regions, Transit Gateway and interface endpoint processing, per region from $25. Each names its top services, the busiest NAT gateways where CloudWatch already measured them, how much the findings above already price of it, and the steps for the rest. Billed cost to review, not added to the waste total (one Cost Explorer request, about $0.01; skipped with `-no-cost-explorer`) |
-| Missing Cost Anomaly Detection monitors and recent cost anomalies | Flags accounts that own no monitors and explains how to create one for free. An AWS Organizations management account may already monitor a member account's spending. Shows anomalies AWS last detected in the past 30 calendar days (UTC, including today) with at least $10 in cumulative impact and no `PLANNED_ACTIVITY` feedback. Includes dates, services, regions, usage types and linked accounts. Impact is excluded from the waste total and savings ledger. Each read stops after five pages. The estimate uses about $0.01 per HTTP attempt, including retries. `-no-cost-explorer` skips both reads. |
+| Missing Cost Anomaly Detection monitors and recent cost anomalies | Flags accounts that own no monitors and explains how to create one for free. An AWS Organizations management account may already monitor a member account's spending; under `-org`, member accounts do not get the no-monitors finding. Shows anomalies AWS last detected in the past 30 calendar days (UTC, including today) with at least $10 in cumulative impact and no `PLANNED_ACTIVITY` or `NO` feedback. Includes dates, services, regions, usage types and linked accounts. Impact is excluded from the waste total and savings ledger. Each read stops after five pages. The estimate uses about $0.01 per HTTP attempt, including retries. `-no-cost-explorer` skips both reads. |
 | Load balancers with targets but no traffic | ALB/NLB with targets and no requests, redirects, connections or bytes in 14 days |
 | Interface and Gateway Load Balancer endpoints with no traffic | Endpoints that processed nothing: interface endpoints are billed $7.30/mo per AZ, Gateway Load Balancer endpoints $7.30/mo each (their fix lists the routes that target them, as comments) |
 | Log groups that ingest the most | Standard-class log groups that ingest 10 GB or more a month, and what the Essentials class (formerly Infrequent Access) saves on ingestion, or S3 for VPC flow logs |

@@ -91,14 +91,7 @@
         "workspaces:DescribeWorkspaces",
         "workspaces:DescribeWorkspacesConnectionStatus",
         "workspaces:DescribeWorkspaceBundles",
-        "workspaces:DescribeWorkspaceImages"
-      ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "CosthoundPaidPlansReadOnly",
-      "Effect": "Allow",
-      "Action": [
+        "workspaces:DescribeWorkspaceImages",
         "ec2:DescribeNetworkInterfaces",
         "ec2:DescribeFlowLogs",
         "cloudwatch:GetMetricData",
