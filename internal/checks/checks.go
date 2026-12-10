@@ -331,7 +331,7 @@ func Run(r *inventory.Region, o Options) []Finding {
 	var out []Finding
 	for _, c := range All {
 		if c.Run != nil && c.Included(o.Plan) {
-			for _, f := range c.Run(r, o) {
+			for _, f := range runCheck(c, r, o) {
 				f = adjustEMRAutoTerm(adjustFargateArch(adjustEMRPrice(withDefaults(f), out), out), out)
 				if f.Check == "" {
 					continue
@@ -347,6 +347,17 @@ func Run(r *inventory.Region, o Options) []Finding {
 		}
 	}
 	return out
+}
+
+func runCheck(c Check, r *inventory.Region, o Options) []Finding {
+	defer func() {
+		if value := recover(); value != nil {
+			r.Skipped = append(r.Skipped, inventory.Skip{
+				Region: r.Name, What: "check " + c.ID, Error: fmt.Sprintf("internal error: %v", value),
+			})
+		}
+	}()
+	return c.Run(r, o)
 }
 
 func days(now time.Time, t *time.Time) int {

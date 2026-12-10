@@ -119,6 +119,27 @@ func TestProbeAccountRegionsUsesFullyBlockedRegions(t *testing.T) {
 	}
 }
 
+func TestProbePanicLeavesOtherRegionOpen(t *testing.T) {
+	const failedRegion = "eu-west-1"
+	const openRegion = "eu-north-1"
+	healthy := &probeFakeEC2{}
+	old := newRegionProbeEC2
+	newRegionProbeEC2 = func(_ context.Context, _ aws.Config, region string) inventory.EC2API {
+		if region == failedRegion {
+			panic("probe fixture panic")
+		}
+		return healthy
+	}
+	t.Cleanup(func() { newRegionProbeEC2 = old })
+
+	_, open, blocked, skips := probeAccountRegions(context.Background(), aws.Config{}, []string{failedRegion, openRegion}, 1)
+	want := inventory.Skip{Region: failedRegion, What: "internal error", Error: "internal error: probe fixture panic"}
+	if !slices.Equal(skips, []inventory.Skip{want}) || !slices.Equal(open, []string{openRegion}) ||
+		len(blocked) != 0 || healthy.calls.Load() == 0 {
+		t.Fatalf("want open=%s and skip=%+v, got open=%v blocked=%v skips=%+v", openRegion, want, open, blocked, skips)
+	}
+}
+
 func TestProbeAccountRegionsDedupesDuplicateRegions(t *testing.T) {
 	f := &probeFakeEC2{}
 	old := newRegionProbeEC2

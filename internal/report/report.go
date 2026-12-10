@@ -216,6 +216,9 @@ type ProPreview struct {
 	Partial    bool    `json:"partial"` // a Pro read was denied or skipped
 }
 
+// IssuesURL is the costhound issue tracker.
+const IssuesURL = "https://github.com/ThePun1sh3R/costhound/issues"
+
 // New builds a report, dropping priced findings under minUSD (counted in
 // Hidden) and sorting the rest biggest first (unpriced last).
 func New(version, account string, at time.Time, regions []string, findings []checks.Finding, skipped []inventory.Skip, minUSD float64) *Report {

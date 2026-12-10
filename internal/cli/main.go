@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -69,10 +70,24 @@ var version = "dev"
 
 // Main runs costhound with the process's arguments and exits with its code.
 func Main(v string) {
+	defer func() {
+		if value := recover(); value != nil {
+			panicText := strings.NewReplacer("\r", "\\r", "\n", "\\n").Replace(fmt.Sprint(value))
+			fmt.Fprintf(os.Stderr, "costhound %s: internal error: %s (nothing was changed). Report it at %s\n", version, panicText, report.IssuesURL)
+			if os.Getenv("COSTHOUND_DEBUG") == "1" {
+				os.Stderr.Write(debug.Stack())
+			}
+			os.Exit(1)
+		}
+	}()
 	if v != "" && v != "dev" {
 		version = v
 	}
 	os.Exit(run(os.Args[1:]))
+}
+
+func panicSkip(region, what string, value any) inventory.Skip {
+	return inventory.Skip{Region: region, What: what, Error: fmt.Sprintf("internal error: %v", value)}
 }
 
 func runDefault(args []string) int {
@@ -509,142 +524,154 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 	priceList := pricing.NewFromConfig(pc)
 	sources := map[string]string{}
 	jobs := make(chan string)
+	scanRegion := func(region string) {
+		defer func() {
+			if value := recover(); value != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				skipped = append(skipped, panicSkip(region, inventory.RegionScanError, value))
+				customOK = false
+				done++
+			}
+		}()
+		ctx := runlog.InRegion(ctx, region)
+		c := cfg.Copy()
+		c.Region = region
+		clients := inventory.Clients{
+			EC2:         ec2.NewFromConfig(c),
+			Logs:        cloudwatchlogs.NewFromConfig(c),
+			ELB:         elb.NewFromConfig(c),
+			Secrets:     secretsmanager.NewFromConfig(c),
+			ECR:         ecr.NewFromConfig(c),
+			Lambda:      lambda.NewFromConfig(c),
+			ElastiCache: elasticache.NewFromConfig(c),
+			DynamoDB:    dynamodb.NewFromConfig(c),
+			AutoScaling: applicationautoscaling.NewFromConfig(c),
+			FastRestore: ec2.NewFromConfig(c),
+			Backup:      backup.NewFromConfig(c),
+			EFS:         efs.NewFromConfig(c),
+			Kinesis:     kinesis.NewFromConfig(c),
+
+			ImageRefs:     ec2.NewFromConfig(c),
+			ASG:           autoscaling.NewFromConfig(c),
+			Hosts:         ec2.NewFromConfig(c),
+			Offerings:     ec2.NewFromConfig(c),
+			KMS:           kms.NewFromConfig(c),
+			RDS:           rds.NewFromConfig(c),
+			EKS:           eks.NewFromConfig(c),
+			Routes:        ec2.NewFromConfig(c),
+			Classic:       classicelb.NewFromConfig(c),
+			APIGateway:    apigateway.NewFromConfig(c),
+			CloudTrail:    cloudtrail.NewFromConfig(c),
+			ELBTags:       elb.NewFromConfig(c),
+			ELBRules:      elb.NewFromConfig(c),
+			Alarms:        cloudwatch.NewFromConfig(c),
+			Capacity:      ec2.NewFromConfig(c),
+			Fleets:        ec2.NewFromConfig(c),
+			SpotFleets:    ec2.NewFromConfig(c),
+			Batch:         batch.NewFromConfig(c),
+			DMS:           dms.NewFromConfig(c),
+			PCA:           acmpca.NewFromConfig(c),
+			RolesAnywhere: rolesanywhere.NewFromConfig(c),
+			ACM:           acm.NewFromConfig(c),
+			WorkSpaces:    workspaces.NewFromConfig(c),
+		}
+		var inv *inventory.Region
+		if baseline := baselines[region]; baseline != nil {
+			inv = inventory.LoadAfterProbe(ctx, account, baseline, clients)
+		} else {
+			inv = inventory.Load(ctx, region, account, clients)
+		}
+		inv.Buckets = slices.Clone(buckets.by[region])
+		inventory.LoadS3RetainedStorage(ctx, inv, s3.NewFromConfig(c), priceList, o.Now)
+		loadPaid(ctx, c, inv, o, account, priceList) // paid plans: usage, the Price List, commitments
+		f := checks.Run(inv, o)
+		cl := checks.Cliffs(inv, o)
+		ro := checks.RegionOptions(inv, o)
+		// One owner lookup for findings, cliffs and options.
+		all := make([]checks.Finding, 0, len(f)+len(cl)+len(ro))
+		all = append(all, f...)
+		for _, x := range cl {
+			all = append(all, checks.Finding{TagRef: x.TagRef})
+		}
+		for _, x := range ro {
+			all = append(all, checks.Finding{TagRef: x.TagRef})
+		}
+		owner.AttachWithNativeTags(ctx, inv, all, taggingClient(c), owners, serviceOwnerTags(ctx, c, inv, all))
+		f = all[:len(f)]
+		if o.Creators {
+			stampCreated(inv, f)
+		}
+		off := len(f)
+		for i := range cl {
+			cl[i].Owner, cl[i].OwnerFrom = all[off+i].Owner, all[off+i].OwnerFrom
+		}
+		off += len(cl)
+		for i := range ro {
+			ro[i].Owner, ro[i].OwnerFrom = all[off+i].Owner, all[off+i].OwnerFrom
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		standard += inv.StandardAlarms()
+		if n, ok := inv.CustomMetricCount(); ok {
+			custom += n
+		} else {
+			customOK = false
+		}
+		if names := inventory.InstanceASGNames(inv.Instances); len(names) > 0 {
+			asgMembers[region] = names
+		}
+		for _, in := range inv.Instances {
+			if s := in.State; s != nil && (s.Name == "stopped" || s.Name == "stopping") {
+				stopped = append(stopped, "|"+region+"|"+aws.ToString(in.InstanceId))
+			}
+		}
+		for _, name := range inv.EKSNames { // every listed cluster, even one whose details couldn't be read: it exists
+			eksClusters = append(eksClusters, "|"+region+"|"+name)
+		}
+		recordOpenSearchDataNodes(inv, searchNodes)
+		for _, u := range inv.Unjudged {
+			unjudged = append(unjudged, "|"+region+"|"+u)
+		}
+		recordRedshiftClusters(inv, warehouses)
+		recordEC2SQLServer(inv, sqlServer)
+		recordEBSPerformance(inv, ebsPerformance)
+		recordRDSInstanceClasses(inv, dbClasses)
+		recordAuroraStorageTypes(inv, auroraTypes)
+		recordCacheGroupEngines(inv, cacheEng)
+		recordDynamoDBBilling(inv, ddbBilling)
+		recordFlowLogIDs(inv, flowLogIDs)
+		recordS3BucketTiering(inv, s3Tiering)
+		recordNATShareAssets(inv, natShareAssets)
+		recordNATTraffic(inv, natTraffic)
+		recordRDSDeployments(inv, rdsDeployments)
+		recordECSClusterCounts(inv, ecsCounts)
+		recordEKSNodeGroups(inv, eksGroups)
+		recordEKSClusterNodes(inv, eksNodes)
+		recordOffHoursASGs(inv, offHoursASGs)
+		if o.Plan == license.PlanTeam {
+			recordOffHoursECS(inv, offHoursECS)
+			recordOffHoursEC2(inv, offHoursEC2)
+			recordOffHoursDBs(inv, offHoursDBs)
+		}
+		recordEMRClusters(inv, emrClusters)
+		inv.ObserveSpotGroups(spotGroups)
+		cliffs = append(cliffs, cl...)
+		options = append(options, ro...)
+		if inv.Prices != nil {
+			sources[region] = inv.Prices.Source
+		}
+		findings = append(findings, f...)
+		skipped = append(skipped, inv.Skipped...)
+		done++
+		fmt.Fprintf(os.Stderr, "  %-16s done (%d/%d)\n", region, done, len(regions))
+	}
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for region := range jobs {
-				ctx := runlog.InRegion(ctx, region)
-				c := cfg.Copy()
-				c.Region = region
-				clients := inventory.Clients{
-					EC2:         ec2.NewFromConfig(c),
-					Logs:        cloudwatchlogs.NewFromConfig(c),
-					ELB:         elb.NewFromConfig(c),
-					Secrets:     secretsmanager.NewFromConfig(c),
-					ECR:         ecr.NewFromConfig(c),
-					Lambda:      lambda.NewFromConfig(c),
-					ElastiCache: elasticache.NewFromConfig(c),
-					DynamoDB:    dynamodb.NewFromConfig(c),
-					AutoScaling: applicationautoscaling.NewFromConfig(c),
-					FastRestore: ec2.NewFromConfig(c),
-					Backup:      backup.NewFromConfig(c),
-					EFS:         efs.NewFromConfig(c),
-					Kinesis:     kinesis.NewFromConfig(c),
-
-					ImageRefs:     ec2.NewFromConfig(c),
-					ASG:           autoscaling.NewFromConfig(c),
-					Hosts:         ec2.NewFromConfig(c),
-					Offerings:     ec2.NewFromConfig(c),
-					KMS:           kms.NewFromConfig(c),
-					RDS:           rds.NewFromConfig(c),
-					EKS:           eks.NewFromConfig(c),
-					Routes:        ec2.NewFromConfig(c),
-					Classic:       classicelb.NewFromConfig(c),
-					APIGateway:    apigateway.NewFromConfig(c),
-					CloudTrail:    cloudtrail.NewFromConfig(c),
-					ELBTags:       elb.NewFromConfig(c),
-					ELBRules:      elb.NewFromConfig(c),
-					Alarms:        cloudwatch.NewFromConfig(c),
-					Capacity:      ec2.NewFromConfig(c),
-					Fleets:        ec2.NewFromConfig(c),
-					SpotFleets:    ec2.NewFromConfig(c),
-					Batch:         batch.NewFromConfig(c),
-					DMS:           dms.NewFromConfig(c),
-					PCA:           acmpca.NewFromConfig(c),
-					RolesAnywhere: rolesanywhere.NewFromConfig(c),
-					ACM:           acm.NewFromConfig(c),
-					WorkSpaces:    workspaces.NewFromConfig(c),
-				}
-				var inv *inventory.Region
-				if baseline := baselines[region]; baseline != nil {
-					inv = inventory.LoadAfterProbe(ctx, account, baseline, clients)
-				} else {
-					inv = inventory.Load(ctx, region, account, clients)
-				}
-				inv.Buckets = slices.Clone(buckets.by[region])
-				inventory.LoadS3RetainedStorage(ctx, inv, s3.NewFromConfig(c), priceList, o.Now)
-				loadPaid(ctx, c, inv, o, account, priceList) // paid plans: usage, the Price List, commitments
-				f := checks.Run(inv, o)
-				cl := checks.Cliffs(inv, o)
-				ro := checks.RegionOptions(inv, o)
-				// One owner lookup for findings, cliffs and options.
-				all := make([]checks.Finding, 0, len(f)+len(cl)+len(ro))
-				all = append(all, f...)
-				for _, x := range cl {
-					all = append(all, checks.Finding{TagRef: x.TagRef})
-				}
-				for _, x := range ro {
-					all = append(all, checks.Finding{TagRef: x.TagRef})
-				}
-				owner.AttachWithNativeTags(ctx, inv, all, taggingClient(c), owners, serviceOwnerTags(ctx, c, inv, all))
-				f = all[:len(f)]
-				if o.Creators {
-					stampCreated(inv, f)
-				}
-				off := len(f)
-				for i := range cl {
-					cl[i].Owner, cl[i].OwnerFrom = all[off+i].Owner, all[off+i].OwnerFrom
-				}
-				off += len(cl)
-				for i := range ro {
-					ro[i].Owner, ro[i].OwnerFrom = all[off+i].Owner, all[off+i].OwnerFrom
-				}
-				mu.Lock()
-				cliffs = append(cliffs, cl...)
-				options = append(options, ro...)
-				if inv.Prices != nil {
-					sources[region] = inv.Prices.Source
-				}
-				findings = append(findings, f...)
-				skipped = append(skipped, inv.Skipped...)
-				standard += inv.StandardAlarms()
-				if n, ok := inv.CustomMetricCount(); ok {
-					custom += n
-				} else {
-					customOK = false
-				}
-				if names := inventory.InstanceASGNames(inv.Instances); len(names) > 0 {
-					asgMembers[region] = names
-				}
-				for _, in := range inv.Instances {
-					if s := in.State; s != nil && (s.Name == "stopped" || s.Name == "stopping") {
-						stopped = append(stopped, "|"+region+"|"+aws.ToString(in.InstanceId))
-					}
-				}
-				for _, name := range inv.EKSNames { // every listed cluster, even one whose details couldn't be read: it exists
-					eksClusters = append(eksClusters, "|"+region+"|"+name)
-				}
-				recordOpenSearchDataNodes(inv, searchNodes)
-				for _, u := range inv.Unjudged {
-					unjudged = append(unjudged, "|"+region+"|"+u)
-				}
-				recordRedshiftClusters(inv, warehouses)
-				recordEC2SQLServer(inv, sqlServer)
-				recordEBSPerformance(inv, ebsPerformance)
-				recordRDSInstanceClasses(inv, dbClasses)
-				recordAuroraStorageTypes(inv, auroraTypes)
-				recordCacheGroupEngines(inv, cacheEng)
-				recordDynamoDBBilling(inv, ddbBilling)
-				recordFlowLogIDs(inv, flowLogIDs)
-				recordS3BucketTiering(inv, s3Tiering)
-				recordNATShareAssets(inv, natShareAssets)
-				recordNATTraffic(inv, natTraffic)
-				recordRDSDeployments(inv, rdsDeployments)
-				recordECSClusterCounts(inv, ecsCounts)
-				recordEKSNodeGroups(inv, eksGroups)
-				recordEKSClusterNodes(inv, eksNodes)
-				recordOffHoursASGs(inv, offHoursASGs)
-				if o.Plan == license.PlanTeam {
-					recordOffHoursECS(inv, offHoursECS)
-					recordOffHoursEC2(inv, offHoursEC2)
-					recordOffHoursDBs(inv, offHoursDBs)
-				}
-				recordEMRClusters(inv, emrClusters)
-				inv.ObserveSpotGroups(spotGroups)
-				done++
-				fmt.Fprintf(os.Stderr, "  %-16s done (%d/%d)\n", region, done, len(regions))
-				mu.Unlock()
+				scanRegion(region)
 			}
 		}()
 	}

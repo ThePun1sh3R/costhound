@@ -137,7 +137,11 @@ func FullyBlockedRegions(regions []string, skipped []inventory.Skip) []string {
 // probe was denied in the region and EC2 worked elsewhere in this account.
 func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Skip, blocked []Blocked, notOffered []NotOffered, regionDenials []inventory.Skip) {
 	failedIn := map[string]map[string]bool{} // call -> regions where it failed
+	aborted := map[string]bool{}
 	for _, s := range skipped {
+		if s.What == inventory.RegionScanError {
+			aborted[s.Region] = true
+		}
 		if failedIn[s.What] == nil {
 			failedIn[s.What] = map[string]bool{}
 		}
@@ -176,7 +180,7 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 	}
 	var ec2Worked bool
 	for _, region := range regions {
-		if !isGlobalRegion(region) && (len(byRegion[region]) == 0 || reached[region]) {
+		if !aborted[region] && !isGlobalRegion(region) && (len(byRegion[region]) == 0 || reached[region]) {
 			ec2Worked = true
 			break
 		}
@@ -187,7 +191,7 @@ func splitSkips(regions []string, skipped []inventory.Skip) (real []inventory.Sk
 	// usual per-call comparison applies.
 	worksSomewhere := func(call string) bool {
 		for _, r := range regions {
-			if isGlobalRegion(r) {
+			if aborted[r] || isGlobalRegion(r) {
 				continue
 			}
 			if ec2Worked && allBaselineDenied[r] && !isBaselineEC2Call(call) {

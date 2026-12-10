@@ -106,9 +106,7 @@ func probeAccountRegions(ctx context.Context, cfg aws.Config, regions []string, 
 		go func() {
 			defer wg.Done()
 			for region := range jobs {
-				pctx, cancel := context.WithTimeout(ctx, perProbe)
-				r := inventory.ProbeEC2(runlog.InRegion(pctx, region), region, newRegionProbeEC2(pctx, cfg, region))
-				cancel()
+				r := probeRegion(ctx, cfg, region, perProbe)
 				mu.Lock()
 				baselines[region] = r
 				mu.Unlock()
@@ -121,15 +119,23 @@ func probeAccountRegions(ctx context.Context, cfg aws.Config, regions []string, 
 	close(jobs)
 	wg.Wait()
 
+	var probedRegions []string
+	var probeSkips []inventory.Skip
 	for _, region := range regions {
-		skips = append(skips, baselines[region].Skipped...)
+		regionSkips := baselines[region].Skipped
+		if len(regionSkips) == 1 && regionSkips[0].What == inventory.RegionScanError {
+			skips = append(skips, regionSkips[0])
+			continue
+		}
+		probedRegions = append(probedRegions, region)
+		probeSkips = append(probeSkips, regionSkips...)
 	}
-	blocked = report.FullyBlockedRegions(regions, skips)
+	blocked = report.FullyBlockedRegions(probedRegions, probeSkips)
 	blockedSet := map[string]bool{}
 	for _, region := range blocked {
 		blockedSet[region] = true
 	}
-	for _, region := range regions {
+	for _, region := range probedRegions {
 		if blockedSet[region] {
 			continue
 		}
@@ -138,11 +144,20 @@ func probeAccountRegions(ctx context.Context, cfg aws.Config, regions []string, 
 	if len(blocked) > 0 {
 		fmt.Fprintf(os.Stderr, "costhound: skipping %d blocked region(s) up front\n", len(blocked))
 	}
-	// Only the blocked regions' probe skips are needed outside the open-region
-	// LoadAfterProbe path; open regions keep theirs on the baseline Region.
-	skips = skips[:0]
+	// Open regions keep their probe skips on the baseline Region.
 	for _, region := range blocked {
 		skips = append(skips, baselines[region].Skipped...)
 	}
 	return baselines, open, blocked, skips
+}
+
+func probeRegion(ctx context.Context, cfg aws.Config, region string, timeout time.Duration) (baseline *inventory.Region) {
+	defer func() {
+		if value := recover(); value != nil {
+			baseline = &inventory.Region{Name: region, Skipped: []inventory.Skip{panicSkip(region, inventory.RegionScanError, value)}}
+		}
+	}()
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return inventory.ProbeEC2(runlog.InRegion(pctx, region), region, newRegionProbeEC2(pctx, cfg, region))
 }
