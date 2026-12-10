@@ -92,11 +92,6 @@ type Skip struct {
 // RegionScanError is the Skip.What for an internal failure that aborts a region.
 const RegionScanError = "internal error"
 
-// IsScanPanic reports whether a region or check stopped at a panic boundary.
-func (s Skip) IsScanPanic() bool {
-	return s.What == RegionScanError || strings.HasPrefix(s.What, "check ")
-}
-
 // TargetIP is a load balancer target registered by IP address (canonical
 // form). VPC is its target group's VPC, or "" for a target outside it
 // (AvailabilityZone "all": a peered VPC or on premises).
