@@ -16,7 +16,7 @@ The [costhound GitHub Action](github-action.md) does the install, checksum check
 
 Unset gates and no webhook → exit 0. A Pro or free key ignores the Team flags (prints a note, still exits 0).
 
-**Azure and GCP only:** if any gate is set and the scan is incomplete (timeout/cancel, or unread/failed sources), costhound skips the gate and exits **1** so CI does not pass an incomplete report.
+With any gate set, costhound exits **1** after an AWS region or check panic, or when an Azure or GCP scan is incomplete due to cancellation, timeout, or unread or failed sources.
 
 `-fail-on-new` needs a previous run in `-history-dir`. With no previous run (or `-no-history`), Azure/GCP print why and fail nothing; AWS only fails when a diff exists and new waste is > 0. If the history cache is missed (evicted or first run), `-fail-on-new` has nothing to compare with and will not catch new waste — keep `.costhound-runs` warm with a daily schedule (workflows below), or store it on a branch/artifact yourself.
 

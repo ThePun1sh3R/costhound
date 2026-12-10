@@ -212,6 +212,7 @@ Other checks look for databases, caches and VMs a size bigger than their peaks Â
 
 - The next scan checks each fix and counts it once in the savings ledger. See [verified savings](#verified-savings-pro-and-team).
 - A failed read or a gap in the metrics can hold a finding back. Each finding shows its confidence and evidence.
+- If costhound exits with an internal error, rerun with `COSTHOUND_DEBUG=1` to capture a stack trace for your bug report.
 - Pro writes scripts you can review and run. See [fix bundles](fix-bundles.md) for checks, backups and rollback.
 - Owners come from tags or, when requested, from whoever created the resource. Team also shows whether Terraform manages it.
 - Scans use read-only APIs and run locally without an account or telemetry. See [Safety](permissions.md#safety) for details.
