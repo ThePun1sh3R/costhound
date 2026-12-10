@@ -1,6 +1,7 @@
 # Azure setup (preview)
 
 Every plan can run 111 Azure preview checks, including the Azure Advisor check; without a key, on one subscription per run. Most findings are priced; unpriced ones say why. Each finding is labelled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml). Without a key, a fix command that changes anything (backups included) is printed commented out behind "verify first:" unless the finding has high confidence; read-only commands stay runnable. See [what it scans](#what-it-scans).
+Pro and Team can run 112 Azure preview checks, including the Azure Advisor check. The report is labelled Azure (preview). See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -25,6 +26,8 @@ az role assignment create --assignee <your-object-id-or-upn> --role Reader --sco
 Reservation and savings-plan purchase advice (`azure-reservation-to-buy`, `azure-savings-plan-to-buy`) call Cost Management reads on each subscription (`Microsoft.Consumption/reservationRecommendations/read`, `Microsoft.CostManagement/benefitRecommendations/read`). Grant **Cost Management Reader** on the subscription when Reader alone returns empty or forbidden on those paths.
 
 `azure-data-transfer-spend` sends one fixed Cost Management query (`Microsoft.CostManagement/query/read`). Reader usually covers it. If the query returns forbidden, grant **Cost Management Reader** on the subscription. On Enterprise Agreement accounts, turn on **AO view charges**.
+
+For `azure-databricks-always-on-cluster`, **Reader** on the subscription covers the workspace list (`Microsoft.Databricks/workspaces/read`). The managed resource group inherits that role for VM inventory and Azure Monitor metrics (`Microsoft.Compute/virtualMachines/read` and `Microsoft.Insights/metrics/read`). The check uses ARM credentials only.
 
 Team, unattended service principal (secret in `$AZURE_CLIENT_SECRET`, never on the command line):
 
@@ -224,6 +227,10 @@ The estimate adds 50% CPU and 25% memory headroom to peak use, caps scale-in at 
 
 `azure-vm-off-hours` targets up to 200 running non-production VMs per subscription (no scale-set members, AKS nodes, Spot VMs, or protect tags) that show the same off-hours idle pattern across at least two full weeks of hourly Azure Monitor metrics: CPU maximum at most min(10%, 50/vCPU) and network totals at most 1 MB. Savings use the same pay-as-you-go hourly rate as `azure-idle-running-vm`. After pricing, an exact-size same-region Shared/Single-scope VM reservation unprices within shared quantity; a same-series different size, a savings plan, or a failed reservations/savings-plan read keeps the row priced with a coverage note. Fix comments describe auto-shutdown and manual start times only; the ledger books when a stretch goes dark in the latest week or the VM is deleted.
 
+`azure-databricks-always-on-cluster` groups VMs in a workspace's `managedResourceGroupId` by `ClusterId`. Every member requires `Vendor=Databricks` and a matching `ClusterName`. The check skips groups with `JobId`, `RunName`, `InstancePoolId`, `DatabricksInstancePoolId` or `DatabricksInstancePoolCreatorId` tags. It requires hourly VM availability of 1 and peak CPU below 10% on every listed VM for the last 168 complete UTC hours. Denied reads and missing telemetry leave the check unjudged.
+
+The low-confidence estimate uses 730 hours of regional Azure Retail Prices VM compute. DBU cost not included. Live tag propagation and metric coverage are unverified. ARM supplies current VM membership and hourly evidence. Review the cluster type, workload and auto-termination settings in Databricks, then set an appropriate timeout there. The fix bundle gives review guidance only and the savings ledger cannot verify the change through ARM.
+
 `azure-vmss-off-hours` targets up to 200 Uniform non-production scale sets per subscription (not AKS-managed, not Flexible orchestration, capacity at least 1, Regular priority, no protect tags) that repeat the same weekly idle stretches across at least two full weeks of hourly metrics on the scale set resource: Percentage CPU maximum at most min(10%, 50/vCPU) and network totals at most 1 MB. Scale sets already targeted by an enabled autoscale setting with a recurrence or fixed-date profile are skipped; metric-only autoscale stays eligible. Savings are idle hours a month times instance count times the same pay-as-you-go VM hourly rate; reservations and savings plans unprice findings the same way as `azure-vm-off-hours`. Scale sets flagged by `azure-idle-vmss` or `azure-oversized-vmss` in the same scan are skipped. Fix comments show `az monitor autoscale` recurrence profiles only; the ledger books when the scale set is gone, capacity is zero, a scheduled autoscale setting now targets it, or a stretch goes dark in the latest week.
 
 `azure-flexible-server-off-hours` targets up to 200 running non-production PostgreSQL and MySQL flexible servers per subscription (no replicas, no zone-redundant HA, not already flagged by `azure-idle-flexible-server`) that repeat the same weekly idle stretches across at least two full weeks of hourly metrics: `cpu_percent` maximum at most 5% and `active_connections` maximum 0. Savings price flexible-server compute for the stopped hours (storage and backups keep billing); SameZone HA doubles the compute meter. Fix comments are stop/start schedules via Automation runbooks only; the ledger books when the server stops or a new dark stretch appears in the latest week.
@@ -311,7 +318,7 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 ## What it scans
 
 <details>
-<summary><b>Show the 111 Azure checks</b></summary>
+<summary><b>Show the 112 Azure checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -327,6 +334,7 @@ The ARM allowlist permits GET reads and a fixed Cost Management Query POST on sc
 | Non-production VMs idle at the same hours every week | Running non-production VMs idle on the same weekly schedule for at least two weeks (hourly CPU and network from Azure Monitor); priced at pay-as-you-go for the deallocated hours unless an exact-size same-region Shared/Single-scope VM reservation covers them (quantity spent across findings); same-series/Windows/savings plan/failed read keeps the row priced with a coverage note; auto-shutdown fix comments only |
 | Non-production scale sets idle at the same hours every week | Uniform non-production scale sets (not AKS or other service-owned) idle on the same weekly schedule for at least two weeks (hourly busiest-instance CPU and network from Azure Monitor); priced at pay-as-you-go for the instance-hours at capacity 0 unless an exact-size reservation covers them within quantity; same-series/Windows/savings plan/failed read keeps the row priced with a note; skipped when an autoscale schedule already targets the set |
 | Azure ML clusters with idle minimum nodes | Azure Machine Learning compute clusters whose minimum keeps dedicated nodes running that no job used in 14 days; prices the unused nodes at the VM list rate |
+| Azure Databricks clusters whose VMs ran all week with low CPU | Likely all-purpose clusters with seven full days of hourly availability and peak CPU below 10% on every listed VM. Review auto-termination in Databricks. |
 | Azure VM backups still billed after the VM was deleted | Recovery Services vault VM backup items whose source VM is gone, last recovery point at least 7 days old; prices protected-instance and vault storage when the vault holds only those orphans |
 | Reservations and savings plans paid for but not used | Tenant-wide reservations and savings plans with low 30-day utilization; priced VM reservations and USD hourly savings plans |
 | Compute savings plans Azure Cost Management recommends buying | Subscription-scoped Compute savings plan purchase advice from Cost Management benefit recommendations (30-day lookback); not waste, not in the total or ledger |

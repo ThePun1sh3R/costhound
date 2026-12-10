@@ -169,6 +169,7 @@
 | azure | `azure-cosmos-overprovisioned-throughput` | pro (preview) | Cosmos DB overprovisioned throughput | live list price | no |
 | azure | `azure-cosmos-throughput-mode` | pro (preview) | Cosmos DB throughput whose 30-day hourly use costs less on the other billing mode (manual or autoscale) | live list price | no |
 | azure | `azure-data-transfer-spend` | pro (preview) | Data-transfer charges by meter and region, from your bill | cost-only | no |
+| azure | `azure-databricks-always-on-cluster` | pro (preview) | Azure Databricks clusters whose VMs ran all week with low CPU | live list price | no |
 | azure | `azure-deleted-managed-hsm` | pro (preview) | Deleted Managed HSM pools still billed until purge | live list price | no |
 | azure | `azure-disk-provisioned-performance` | pro (preview) | Premium SSD v2 or Ultra disks over-provisioned | live list price | no |
 | azure | `azure-empty-aks-standard` | pro (preview) | Empty AKS Standard clusters | live list price | no |
@@ -277,7 +278,7 @@
 | gcp | `gcp-cold-standard-bucket` | pro (preview) | Standard buckets with no object reads for 30 days | catalog snapshot | no |
 | gcp | `gcp-commitment-expiring` | pro (preview) | Compute Engine resource commitments ending soon or recently ended without renewal | unpriced | no |
 | gcp | `gcp-commitment-underused` | pro (preview) | Compute Engine resource commitments above the vCPU capacity running now | unpriced | no |
-| gcp | `gcp-cud-to-buy` | pro (preview) | Compute Engine resource commitments sized from the steady floor of running VMs | unpriced | no |
+| gcp | `gcp-cud-to-buy` | pro (preview) | Compute Engine resource commitments sized from the steady floor of running VMs | catalog snapshot | no |
 | gcp | `gcp-empty-gke-regional` | pro (preview) | Empty regional GKE Standard clusters | catalog snapshot | no |
 | gcp | `gcp-empty-sole-tenant-node` | pro (preview) | Empty sole-tenant nodes | catalog snapshot | no |
 | gcp | `gcp-gke-autoscaler-min-count` | pro (preview) | Autoscaled GKE node pools at their minimum whose nodes use a small part of their CPU and memory | catalog snapshot | no |

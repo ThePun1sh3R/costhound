@@ -17,6 +17,10 @@ Every check runs free in the official release, priced, on one AWS account, Azure
 | **Total** | 342 | |
 | **Google Cloud** (preview) | 86 |
 | **Total** | 347 |
+| **AWS** | 43 free, 103 more on Pro, 3 more on Team | Free, Pro, Team |
+| **Azure** (preview) | 112 | Pro, Team |
+| **Google Cloud** (preview) | 85 | Pro, Team |
+| **Total** | 346 | |
 
 | | Free | Pro | Team |
 |---|---|---|---|
@@ -27,6 +31,7 @@ Every check runs free in the official release, priced, on one AWS account, Azure
 | **Proves** | | verified savings ledger: each fix costhound confirms, counted once; monthly savings report | summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies, who created it (CloudTrail) | + one report for the whole AWS Organization, Terraform state mapping |
 | **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 104 AWS checks that use billing and usage data: rightsizing, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer and cost anomalies<br>+ Azure (108 checks) and Google Cloud (84 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
+| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (112 checks) and Google Cloud (85 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
 | **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
