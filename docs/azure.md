@@ -47,9 +47,11 @@ az account show --query "{tenant:tenantId, subscription:id}" -o table
 `-check` verifies read-only access on every plan, even without a license (then on one subscription). With a key it checks every subscription you pass and notes the ones the key doesn't cover; a scan with a key that covers some of them but not all stops before any read and names the ones to add.
 
 ```
-costhound azure -check -auth cli -tenant <tenant-guid> -subscriptions <sub-guid>[,…]
-costhound azure -check -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -json
+costhound azure -check -tenant <tenant-guid> -subscriptions <sub-guid>[,…]
+costhound azure -check -tenant <tenant-guid> -subscriptions <sub-guid> -json
 ```
+
+`-auth` defaults to `cli`. Pass `-auth service-principal` with `-client-id` for a service principal.
 
 Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. A NOTE names any subscription your key does not cover.
 
@@ -64,20 +66,20 @@ A service-principal or managed-identity token (even via `-auth cli`) is FIX with
 ## 4. Run a scan
 
 ```
-costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid>[,…]
-costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -json
-costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -html report.html
-costhound azure -auth cli -tenant <tenant-guid> -subscriptions <sub-guid> -out fixes
+costhound azure -tenant <tenant-guid> -subscriptions <sub-guid>[,…]
+costhound azure -tenant <tenant-guid> -subscriptions <sub-guid> -json
+costhound azure -tenant <tenant-guid> -subscriptions <sub-guid> -html report.html
+costhound azure -tenant <tenant-guid> -subscriptions <sub-guid> -out fixes
 ```
 
-Separate multiple subscription IDs with commas. To pass every subscription you can see, use `-subscriptions $(az account list --query "[].id" -o tsv | paste -sd, -)`.
+`-auth` defaults to `cli`. Pass `-auth service-principal` with `-client-id` for a service principal. Separate multiple subscription IDs with commas. To pass every subscription you can see, use `-subscriptions $(az account list --query "[].id" -o tsv | paste -sd, -)`.
 
 <details>
 <summary><b>Show every Azure flag</b></summary>
 
 | Flag | Default | What it does |
 |---|---|---|
-| `-auth` | required | credential mode (`cli` or `service-principal`) |
+| `-auth` | `cli` | credential mode (`cli` or `service-principal`) |
 | `-tenant` | required | Microsoft Entra tenant ID |
 | `-subscriptions` | required | comma-separated Azure subscription IDs |
 | `-client-id` | | service-principal application ID (pass its secret via `$AZURE_CLIENT_SECRET`) |

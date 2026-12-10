@@ -80,7 +80,7 @@ gcloud projects add-iam-policy-binding <project-id> --member="user:<email>" --ro
 gcloud auth application-default login
 ```
 
-Pass `-quota-project <project-id>` on every GCP scan or setup check, or set `$GOOGLE_CLOUD_QUOTA_PROJECT`. costhound sends it as `x-goog-user-project` on every call so Google knows which project to count the call against. You can use any of your projects.
+With one `-projects` value, that project is the quota project. Otherwise pass `-quota-project <project-id>` or set `$GOOGLE_CLOUD_QUOTA_PROJECT`. costhound sends it as `x-goog-user-project` on every call so Google knows which project to count the call against.
 
 Team, service account via ADC (for example `$GOOGLE_APPLICATION_CREDENTIALS`, or an attached account on the host):
 
@@ -89,16 +89,18 @@ gcloud projects add-iam-policy-binding <project-id> --member="serviceAccount:<sa
 gcloud projects add-iam-policy-binding <project-id> --member="serviceAccount:<sa-email>" --role="roles/recommender.viewer"
 ```
 
-Repeat the bindings for every project you scan. Pass the same or another project as `-quota-project`.
+Repeat the bindings for every project you scan. With more than one project, pass `-quota-project` (or set `$GOOGLE_CLOUD_QUOTA_PROJECT`).
 
 ## 3. Check your setup
 
 `-check` verifies read-only access on every plan, even without a license (then on one project). With a key it checks every project you pass and notes the ones the key doesn't cover; a scan with a key that covers some of them but not all stops before any read and names the ones to add.
 
 ```
-costhound gcp -check -projects <project-id>[,…] -quota-project <project-id>
-costhound gcp -check -projects <project-id> -quota-project <project-id> -json
+costhound gcp -check -projects <project-id>
+costhound gcp -check -projects <project-id> -json
 ```
+
+With one project, that project is the quota project. Pass `-quota-project` or set `$GOOGLE_CLOUD_QUOTA_PROJECT` to override; with two or more projects one of those is required.
 
 Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. A NOTE names any project your key does not cover.
 
@@ -113,13 +115,13 @@ A service-account ADC is FIX without a Team key. Sign in as yourself with `gclou
 ## 4. Run a scan
 
 ```
-costhound gcp -projects <project-id>[,…] -quota-project <project-id>
-costhound gcp -projects <project-id> -quota-project <project-id> -json
-costhound gcp -projects <project-id> -quota-project <project-id> -html report.html
-costhound gcp -projects <project-id> -quota-project <project-id> -out fixes
+costhound gcp -projects <project-id>
+costhound gcp -projects <project-id> -json
+costhound gcp -projects <project-id> -html report.html
+costhound gcp -projects <project-id> -out fixes
 ```
 
-Separate multiple project IDs with commas. To pass every project you can see, use `-projects $(gcloud projects list --format="value(projectId)" | paste -sd, -)`.
+With one project, that project is the quota project. Pass `-quota-project` or set `$GOOGLE_CLOUD_QUOTA_PROJECT` to override; with two or more projects one of those is required. Separate multiple project IDs with commas. To pass every project you can see, use `-projects $(gcloud projects list --format="value(projectId)" | paste -sd, -)`.
 
 <details>
 <summary><b>Show every Google Cloud flag</b></summary>
@@ -127,7 +129,7 @@ Separate multiple project IDs with commas. To pass every project you can see, us
 | Flag | Default | What it does |
 |---|---|---|
 | `-projects` | required | comma-separated Google Cloud project IDs |
-| `-quota-project` | `$GOOGLE_CLOUD_QUOTA_PROJECT` | ADC quota project (required via the flag or environment variable) |
+| `-quota-project` | sole `-projects` value, else `$GOOGLE_CLOUD_QUOTA_PROJECT` | ADC quota project (required when scanning more than one project) |
 | `-json` | off | print the scan or setup check as JSON |
 | `-check` | off | verify access only (no findings); works on every plan, including free and no license |
 | `-html` | | Pro: write the interactive HTML report to this file |
