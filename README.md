@@ -28,7 +28,7 @@
 
 | 🔍 Scan | 💲 Price | 🧰 Fix | ✅ Prove |
 |---|---|---|---|
-| Read-only API calls, on your own machine. | From the cloud's own price list. | A fix command for every finding. Pro writes scripts that back up, verify and roll back. | Pro and Team: the next scan confirms each fix and counts the saving once. |
+| Read-only API calls, on your own machine. | From the cloud's own price list. | Fix commands to review before you run them. Pro writes scripts that back up, verify and roll back. | Pro and Team: the next scan confirms each fix and counts the saving once. |
 
 ## Install
 
@@ -78,7 +78,7 @@ Open `report.html` to sort and filter findings and see what each fix could save.
 
 | Plan | What you get |
 |---|---|
-| Free | Every check, priced: 149 AWS checks, 111 Azure and 85 Google Cloud checks in preview. One account, subscription or project per run. Text and JSON reports. |
+| Free | Most findings priced; unpriced ones say why. 149 AWS checks, 111 Azure and 85 Google Cloud checks in preview. One account, subscription or project per run. Text and JSON reports. |
 | Pro | Fix bundles with a backup and a rollback, a ledger of verified savings, HTML, signed and redacted reports, the cost-cliff calendar, who created it (CloudTrail). Up to 3 accounts, subscriptions or projects. |
 | Team | A whole AWS Organization, Azure tenant or list of GCP projects, CI gates, Slack, Terraform mapping and a local dashboard. |
 

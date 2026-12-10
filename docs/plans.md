@@ -1,6 +1,6 @@
 # Plans and checks
 
-Every check runs free in the official release, priced, on one AWS account, Azure subscription or Google Cloud project per run: AWS (149 checks), Azure (111 checks) and Google Cloud (85 checks), the last two in preview. A key adds what you do with the findings.
+Every check runs free in the official release, on one AWS account, Azure subscription or Google Cloud project per run, with most findings priced (unpriced ones say why): AWS (149 checks), Azure (111 checks) and Google Cloud (85 checks), the last two in preview. A key adds what you do with the findings.
 
 | | Checks |
 |---|---|
@@ -13,7 +13,7 @@ Every check runs free in the official release, priced, on one AWS account, Azure
 |---|---|---|---|
 | **For** | anyone | one person: up to 3 slots (AWS accounts, Azure subscriptions or GCP projects) | a company: every account |
 | **Scope per run** | one AWS account (every region), one Azure subscription or one GCP project | up to 3 | a whole AWS Organization, an Azure tenant or the GCP projects you list |
-| **Finds** | every check, priced from the cloud's own price list, with a fix command per finding | the same | the same |
+| **Finds** | most findings priced from the cloud's own price list (unpriced ones say why), with fix commands to review | the same | the same |
 | **Fixes** | | fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | verified savings ledger: each fix costhound confirms, counted once; monthly savings report | summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies, who created it (CloudTrail) | + one report for the whole AWS Organization, Terraform state mapping |
