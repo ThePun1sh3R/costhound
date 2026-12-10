@@ -3996,6 +3996,7 @@ known = {"cloudwatch:GetMetricData", "cloudwatch:ListMetrics", "cost-optimizatio
          "es:DescribeReservedInstances", "redshift:DescribeReservedNodes", "savingsplans:DescribeSavingsPlans",
          # commitment-underused: unjudged when the reservation lists fail; moto has no Cost Explorer utilization
          "ce:GetReservationUtilization", "ce:GetSavingsPlansUtilizationDetails",
+         "ce:GetAnomalyMonitors", "ce:GetAnomalies",  # moto has no Cost Anomaly Detection (500); cost-anomalies stays unjudged
          # the Go SDK speaks CBOR to MemoryDB too (since v1.43), which moto can't answer
          "memorydb:DescribeClusters",
          "rds:DescribeDBProxies", "dax:DescribeClusters", "wafv2:ListWebACLs",
