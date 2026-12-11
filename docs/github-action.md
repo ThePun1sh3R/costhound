@@ -63,7 +63,7 @@ Check the trust conditions in your own setup before you use them.
 | Input | Default | What it does |
 |---|---|---|
 | `cloud` | `aws` | `aws`, `azure` or `gcp`. Azure and Google Cloud are in preview. |
-| `args` | | Extra flags, separated by spaces or new lines. Quotes aren't supported. The action adds `-json`. |
+| `args` | | Extra flags, separated by spaces or new lines. Quotes aren't supported. The action adds `-json`. A word that is not a flag or a flag's value fails the step with exit 2; write on/off flags bare (`-fail-on-new`, not `-fail-on-new true`). |
 | `version` | the tag you pinned, else the latest release | The costhound release to run, `vX.Y.Z`. |
 | `license` | | A Pro or Team key from a secret. The action masks it. Without one, the free plan runs: every check, one account, subscription or project. |
 | `report` | `costhound-report.json` | Where the JSON report goes. |

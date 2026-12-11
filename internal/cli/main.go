@@ -194,7 +194,7 @@ func runDefault(args []string) int {
 	// after it: `costhound scan -profile prod` would scan the default AWS login
 	// in every region. Refuse any word left over, before AWS is read.
 	if fs.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "costhound: unknown command or argument %q, so nothing was scanned. Commands go first, and an AWS scan takes flags only, for example: costhound -profile my-account -regions eu-west-1. See costhound -help.\n", fs.Arg(0))
+		fmt.Fprintf(os.Stderr, "costhound: unknown command or argument %q, so nothing was scanned. Commands go first, and an AWS scan takes flags only, for example: costhound -profile my-account -regions eu-west-1. On/off flags take no value (-no-fix, not -no-fix true). See costhound -help.\n", fs.Arg(0))
 		return 2
 	}
 	if *redactFull != "" && !*redact {
