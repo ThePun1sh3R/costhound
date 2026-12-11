@@ -67,18 +67,18 @@ verify_sum() {
 		echo "SHA256SUMS has no line for $1; refusing to install" >&2
 		exit 1
 	fi
+	# The tools are called by name, not from a variable: zsh doesn't split a
+	# variable into words, and this script is also piped to zsh.
 	if command -v sha256sum >/dev/null 2>&1; then
-		_check='sha256sum -c -'
+		(cd "$tmpdir" && printf '%s\n' "$_line" | sha256sum -c -) && return 0
 	elif command -v shasum >/dev/null 2>&1; then
-		_check='shasum -a 256 -c -'
+		(cd "$tmpdir" && printf '%s\n' "$_line" | shasum -a 256 -c -) && return 0
 	else
 		echo "need sha256sum or shasum to verify the download" >&2
 		exit 1
 	fi
-	if ! (cd "$tmpdir" && printf '%s\n' "$_line" | $_check); then
-		echo "checksum mismatch for $1; refusing to install" >&2
-		exit 1
-	fi
+	echo "checksum mismatch for $1; refusing to install" >&2
+	exit 1
 }
 
 main() {
@@ -129,17 +129,19 @@ main() {
 
 	# Newer releases also ship ${asset}.gz, a much smaller download. Take it
 	# when this release lists it and gunzip is here; a release without it (an
-	# older pinned version), or a failed .gz download, falls back to the plain
-	# binary.
+	# older pinned version), a failed .gz download, or a .gz that matched its
+	# checksum but that gunzip can't unpack, falls back to the plain binary
+	# (the plain download replaces whatever a failed unpack left behind).
+	# A .gz that doesn't match its checksum stops the install.
 	got=
 	if command -v gunzip >/dev/null 2>&1 && [ -n "$(sums_line "${asset}.gz")" ]; then
 		if download_to "${asset_url}.gz" "$tmpdir/${asset}.gz" 2>/dev/null; then
 			verify_sum "${asset}.gz"
-			if ! gunzip -c "$tmpdir/${asset}.gz" > "$tmpdir/$asset"; then
-				echo "could not unpack ${asset}.gz; refusing to install" >&2
-				exit 1
+			if gunzip -c "$tmpdir/${asset}.gz" > "$tmpdir/$asset"; then
+				got=gz
+			else
+				echo "could not unpack ${asset}.gz; downloading the plain binary instead" >&2
 			fi
-			got=gz
 		else
 			rm -f "$tmpdir/${asset}.gz"
 		fi

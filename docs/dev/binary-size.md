@@ -60,6 +60,7 @@ All `//go:embed` files together are 0.3 MB, so there is nothing to gain there: 1
 ## Keeping it small
 
 - Two tests in `binsize_test.go` fail when a non-test Go file imports `text/template` or `html/template` or calls a method lookup (`Method`, `Methods`, `MethodByName`), or when either build links a template package through a dependency. Fill placeholders with plain string code instead.
+- `make release` fails when a binary is over 100,000,000 bytes (`MAX_BINARY_BYTES` in the Makefile). That also catches what the tests can't see: a dependency that looks methods up by name without a template package.
 - The release also ships a `.gz` of each binary and the installer prefers it: 20.2 MB to download.
 - The service clients are probably still the largest part (not measured since the change). A client can only go when no check needs that service.
 - Not worth it: compressing embedded files (0.3 MB in total), and executable packers, which slow every start and trip virus scanners.

@@ -13,10 +13,10 @@ import (
 	"testing"
 )
 
-// The installer tests run install.sh offline: a stand-in curl serves the
-// release files from a local folder and logs every URL it was asked for, and
-// PATH holds only the tools the installer needs, so a case can leave gunzip
-// out.
+// The installer tests run install.sh offline: a stand-in curl (or wget)
+// serves the release files from a local folder and logs every URL it was
+// asked for, and PATH holds only the tools the installer needs, so a case
+// can leave gunzip or sha256sum out.
 
 const installTag = "v9.9.9"
 
@@ -53,44 +53,89 @@ func installAsset(t *testing.T) string {
 	return "costhound_" + installTag + "_" + runtime.GOOS + "_" + runtime.GOARCH
 }
 
+// fakeWget understands the one form install.sh uses: wget -qO DEST URL.
+// Like the real one, it leaves an empty DEST behind when the download fails.
+const fakeWget = `#!/bin/sh
+url=
+out=
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-qO) out=$2; shift ;;
+		-*) ;;
+		*) url=$1 ;;
+	esac
+	shift
+done
+echo "$url" >> "$FIXTURE_LOG"
+: > "$out"
+f="$FIXTURE_DIR/${url##*/}"
+[ -f "$f" ] || exit 8
+cp "$f" "$out"
+`
+
+// brokenGunzip is a gunzip that is installed but can't unpack anything.
+const brokenGunzip = "#!/bin/sh\necho 'gunzip: broken' >&2\nexit 1\n"
+
+// installTools says what a case's PATH folder holds besides the basics.
+type installTools struct {
+	noGunzip     bool // no gunzip at all
+	brokenGunzip bool // a gunzip that always fails
+	noSha256sum  bool // only shasum, as on macOS
+	wget         bool // wget instead of curl
+}
+
 // installToolDir builds the PATH folder: links to the real tools plus the
-// stand-in curl.
-func installToolDir(t *testing.T, withGunzip bool) string {
+// stand-in curl or wget.
+func installToolDir(t *testing.T, o installTools) string {
 	t.Helper()
 	dir := t.TempDir()
-	tools := []string{"uname", "tr", "mktemp", "awk", "head", "rm", "mkdir", "cp", "chmod", "cat", "sed", "grep"}
-	if withGunzip {
-		// gunzip is a shell wrapper around gzip on many systems.
-		tools = append(tools, "gunzip", "gzip")
+	write := func(name, script string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for _, name := range tools {
+	link := func(name string, optional bool) bool {
 		p, err := exec.LookPath(name)
 		if err != nil {
-			t.Skipf("%s isn't installed", name)
+			if !optional {
+				t.Skipf("%s isn't installed", name)
+			}
+			return false
 		}
 		if err := os.Symlink(p, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
+		return true
 	}
-	sum := false
-	for _, name := range []string{"sha256sum", "shasum"} {
-		if p, err := exec.LookPath(name); err == nil {
-			if err := os.Symlink(p, filepath.Join(dir, name)); err != nil {
-				t.Fatal(err)
+	for _, name := range []string{"uname", "tr", "mktemp", "awk", "head", "rm", "mkdir", "cp", "chmod", "cat", "sed", "grep"} {
+		link(name, false)
+	}
+	switch {
+	case o.brokenGunzip:
+		write("gunzip", brokenGunzip)
+	case !o.noGunzip:
+		// gunzip is a shell wrapper around gzip on many systems.
+		link("gunzip", false)
+		link("gzip", false)
+	}
+	link("install", true)
+	link("perl", true) // shasum is a perl script
+	if o.noSha256sum {
+		if !link("shasum", true) {
+			// No real shasum here: a stand-in that takes shasum's arguments.
+			real, err := exec.LookPath("sha256sum")
+			if err != nil {
+				t.Skip("neither sha256sum nor shasum is installed")
 			}
-			sum = true
+			write("shasum", "#!/bin/sh\n[ \"$1\" = -a ] && [ \"$2\" = 256 ] || exit 2\nshift 2\nexec "+real+" \"$@\"\n")
 		}
-	}
-	if !sum {
+	} else if a, b := link("sha256sum", true), link("shasum", true); !a && !b {
 		t.Skip("neither sha256sum nor shasum is installed")
 	}
-	for _, name := range []string{"install", "perl"} { // optional: install(1); shasum is a perl script
-		if p, err := exec.LookPath(name); err == nil {
-			_ = os.Symlink(p, filepath.Join(dir, name))
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(fakeCurl), 0o755); err != nil {
-		t.Fatal(err)
+	if o.wget {
+		write("wget", fakeWget)
+	} else {
+		write("curl", fakeCurl)
 	}
 	return dir
 }
@@ -132,7 +177,8 @@ func TestInstallScript(t *testing.T) {
 	cases := []struct {
 		name     string
 		files    map[string][]byte // the release's files, SHA256SUMS included
-		noGunzip bool
+		tools    installTools
+		shell    string // "" = sh
 		wantOK   bool
 		wantGets []string // file names asked for, in order
 		wantErr  string   // part of stderr when the install must fail
@@ -172,9 +218,95 @@ func TestInstallScript(t *testing.T) {
 				asset + ".gz": gz,
 				"SHA256SUMS":  []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
 			},
-			noGunzip: true,
+			tools:    installTools{noGunzip: true},
 			wantOK:   true,
 			wantGets: []string{"SHA256SUMS", asset},
+		},
+		{
+			name: "gz that gunzip can't unpack falls back to the plain binary",
+			files: map[string][]byte{
+				asset:         raw,
+				asset + ".gz": gz,
+				"SHA256SUMS":  []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:    installTools{brokenGunzip: true},
+			wantOK:   true,
+			wantGets: []string{"SHA256SUMS", asset + ".gz", asset},
+		},
+		{
+			name: "gz that gunzip can't unpack and a bad plain binary refuses",
+			files: map[string][]byte{
+				asset:         []byte("#!/bin/sh\necho tampered\n"),
+				asset + ".gz": gz,
+				"SHA256SUMS":  []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:    installTools{brokenGunzip: true},
+			wantGets: []string{"SHA256SUMS", asset + ".gz", asset},
+			wantErr:  "checksum mismatch for " + asset,
+		},
+		{
+			name: "zsh runs the script: gz asset",
+			files: map[string][]byte{
+				asset:         raw,
+				asset + ".gz": gz,
+				"SHA256SUMS":  []byte(otherPlatform + sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			shell:    "zsh",
+			wantOK:   true,
+			wantGets: []string{"SHA256SUMS", asset + ".gz"},
+		},
+		{
+			name: "zsh runs the script: bad checksum refuses",
+			files: map[string][]byte{
+				asset:         raw,
+				asset + ".gz": gz,
+				"SHA256SUMS":  []byte(sumLine(raw, asset) + wrong + "  " + asset + ".gz\n"),
+			},
+			shell:    "zsh",
+			wantGets: []string{"SHA256SUMS", asset + ".gz"},
+			wantErr:  "checksum mismatch for " + asset + ".gz",
+		},
+		{
+			name: "shasum only: gz asset",
+			files: map[string][]byte{
+				asset:         raw,
+				asset + ".gz": gz,
+				"SHA256SUMS":  []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:    installTools{noSha256sum: true},
+			wantOK:   true,
+			wantGets: []string{"SHA256SUMS", asset + ".gz"},
+		},
+		{
+			name: "shasum only: bad checksum refuses",
+			files: map[string][]byte{
+				asset:        raw,
+				"SHA256SUMS": []byte(wrong + "  " + asset + "\n"),
+			},
+			tools:    installTools{noSha256sum: true},
+			wantGets: []string{"SHA256SUMS", asset},
+			wantErr:  "checksum mismatch for " + asset,
+		},
+		{
+			name: "wget instead of curl: gz asset",
+			files: map[string][]byte{
+				asset:         raw,
+				asset + ".gz": gz,
+				"SHA256SUMS":  []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:    installTools{wget: true},
+			wantOK:   true,
+			wantGets: []string{"SHA256SUMS", asset + ".gz"},
+		},
+		{
+			name: "wget instead of curl: gz listed but not downloadable falls back",
+			files: map[string][]byte{
+				asset:        raw,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:    installTools{wget: true},
+			wantOK:   true,
+			wantGets: []string{"SHA256SUMS", asset + ".gz", asset},
 		},
 		{
 			name: "bad checksum of the gz asset refuses, with no fallback",
@@ -238,9 +370,15 @@ func TestInstallScript(t *testing.T) {
 			log := filepath.Join(t.TempDir(), "gets.log")
 			tmp := t.TempDir()
 
-			cmd := exec.Command(sh, script)
+			shell := sh
+			if c.shell != "" {
+				if shell, err = exec.LookPath(c.shell); err != nil {
+					t.Skipf("%s isn't installed", c.shell)
+				}
+			}
+			cmd := exec.Command(shell, script)
 			cmd.Env = []string{
-				"PATH=" + installToolDir(t, !c.noGunzip),
+				"PATH=" + installToolDir(t, c.tools),
 				"HOME=" + home,
 				"TMPDIR=" + tmp,
 				"COSTHOUND_VERSION=" + installTag,
