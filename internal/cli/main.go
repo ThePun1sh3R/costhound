@@ -947,7 +947,7 @@ func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 // freePlanHelp is the -help line on what runs without a key.
 func freePlanHelp() string {
 	if license.Rank(awsScanPlan(license.PlanFree)) >= license.Rank(license.PlanPro) {
-		return fmt.Sprintf("Without a key: all %d AWS checks, priced, on the account of your credentials, and every Azure and Google Cloud check\n(preview) on one subscription or project (costhound azure, costhound gcp). A key adds the Pro and Team features below.\n", len(checks.All))
+		return fmt.Sprintf("Without a key: all %d AWS checks, most findings priced, on the account of your credentials, and every Azure and Google Cloud check\n(preview) on one subscription or project (costhound azure, costhound gcp). A key adds the Pro and Team features below.\n", len(checks.All))
 	}
 	return fmt.Sprintf("Without a key: the %d free AWS checks. The official release runs every check free on one account,\nsubscription or project, Azure and Google Cloud included.\n", checks.Count(license.PlanFree))
 }

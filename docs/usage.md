@@ -214,7 +214,7 @@ ignore:
   </picture>
 </p>
 
-Other checks look for databases, caches and VMs a size bigger than their peaks · disks paying for speed they never use · old versions billed extra for extended support · cheaper versions of the same thing (gp3, Graviton, newer instance types) · storage and logs that grow forever · network charges with a free alternative · licences you already own · the clouds' own advisor tips, priced and without duplicates. [Every check, generated from the code](checks.md).
+Other checks look for databases, caches and VMs a size bigger than their peaks · disks paying for speed they never use · old versions billed extra for extended support · cheaper versions of the same thing (gp3, Graviton, newer instance types) · storage and logs that grow forever · network charges with a free alternative · licences you already own · the clouds' own advisor tips, most of them priced, without duplicates. [Every check, generated from the code](checks.md).
 
 - The next scan checks each fix and counts it once in the savings ledger. See [verified savings](#verified-savings-pro-and-team).
 - A failed read or a gap in the metrics can hold a finding back. Each finding shows its confidence and evidence.

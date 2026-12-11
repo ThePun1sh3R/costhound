@@ -1,5 +1,5 @@
 name: costhound cloud waste scan
-description: Read-only scan for cloud resources you pay for and don't use (AWS, Azure, Google Cloud), priced in $/month, with a fix for each finding.
+description: Read-only scan for cloud resources you pay for and don't use (AWS, Azure, Google Cloud), most findings priced in $/month, with fix commands to review.
 author: Amin Payandeh Far
 branding:
   icon: dollar-sign
