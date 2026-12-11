@@ -326,7 +326,7 @@ func TestInstallScript(t *testing.T) {
 				"SHA256SUMS":  []byte(sumLine(raw, asset) + sumLine(other, asset+".gz")),
 			},
 			wantGets: []string{"SHA256SUMS", asset + ".gz"},
-			wantErr:  "checksum mismatch for " + asset,
+			wantErr:  "checksum mismatch for " + asset + ";",
 		},
 		{
 			name: "gz without a line for the binary itself refuses",
