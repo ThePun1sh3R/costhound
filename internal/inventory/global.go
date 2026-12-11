@@ -165,7 +165,7 @@ func loadHealthChecks(ctx context.Context, r *Region, c GlobalClients, skip func
 	if c.Alarms == nil {
 		r.HealthCheckAlarmsUnknown = true
 	} else {
-		ap := cloudwatch.NewDescribeAlarmsPaginator(c.Alarms, &cloudwatch.DescribeAlarmsInput{})
+		ap := cloudwatch.NewDescribeAlarmsPaginator(c.Alarms, &cloudwatch.DescribeAlarmsInput{MaxRecords: aws.Int32(alarmsPageSize)})
 		if err := drain(ctx, ap.HasMorePages, ap.NextPage, func(o *cloudwatch.DescribeAlarmsOutput) {
 			for _, a := range o.MetricAlarms {
 				if aws.ToString(a.Namespace) == "AWS/Route53" {

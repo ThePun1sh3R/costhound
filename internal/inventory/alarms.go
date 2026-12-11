@@ -38,13 +38,18 @@ type AlarmStat struct {
 	Period     int // seconds
 }
 
+// alarmsPageSize is the most alarms DescribeAlarms returns in one call; its
+// default is 50, which doubles the calls of an account with many alarms.
+const alarmsPageSize = 100
+
 // loadAlarms reads the region's metric alarms, and its composite alarms
 // only to know which metric alarms they name.
 func loadAlarms(ctx context.Context, r *Region, c AlarmsAPI, skip func(string, error)) {
 	var alarms []Alarm
 	var rules []string
 	p := cloudwatch.NewDescribeAlarmsPaginator(c, &cloudwatch.DescribeAlarmsInput{
-		AlarmTypes: []cwtypes.AlarmType{cwtypes.AlarmTypeMetricAlarm, cwtypes.AlarmTypeCompositeAlarm}})
+		AlarmTypes: []cwtypes.AlarmType{cwtypes.AlarmTypeMetricAlarm, cwtypes.AlarmTypeCompositeAlarm},
+		MaxRecords: aws.Int32(alarmsPageSize)})
 	if err := drain(ctx, p.HasMorePages, p.NextPage, func(o *cloudwatch.DescribeAlarmsOutput) {
 		for _, a := range o.MetricAlarms {
 			name := aws.ToString(a.AlarmName)

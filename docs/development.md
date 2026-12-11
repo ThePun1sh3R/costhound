@@ -11,3 +11,5 @@ Real-AWS smoke test, on an account you own. It creates tiny tagged waste for abo
 ```
 make build && scripts/real-aws-smoke.sh <profile> <account-id>
 ```
+
+How a scan scales with the size of the account (API calls, CloudWatch metrics, memory), measured on moto with `scripts/scale-moto.sh`: [dev/scale.md](dev/scale.md).

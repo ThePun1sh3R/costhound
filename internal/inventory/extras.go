@@ -323,9 +323,13 @@ func loadExtras(ctx context.Context, r *Region, c Clients, skip func(string, err
 	}
 }
 
+// ecrPageSize is the most repositories or images ECR returns in one call; its
+// default is 100, ten times the calls for a repository with many images.
+const ecrPageSize = 1000
+
 func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 	var repos []ecrtypes.Repository
-	p := ecr.NewDescribeRepositoriesPaginator(c, &ecr.DescribeRepositoriesInput{})
+	p := ecr.NewDescribeRepositoriesPaginator(c, &ecr.DescribeRepositoriesInput{MaxResults: aws.Int32(ecrPageSize)})
 	if err := drain(ctx, p.HasMorePages, p.NextPage, func(o *ecr.DescribeRepositoriesOutput) {
 		repos = append(repos, o.Repositories...)
 	}); err != nil {
@@ -346,6 +350,7 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 		ip := ecr.NewDescribeImagesPaginator(c, &ecr.DescribeImagesInput{
 			RepositoryName: rp.RepositoryName,
 			Filter:         &ecrtypes.DescribeImagesFilter{TagStatus: ecrtypes.TagStatusUntagged},
+			MaxResults:     aws.Int32(ecrPageSize),
 		})
 		if err := drain(ctx, ip.HasMorePages, ip.NextPage, func(o *ecr.DescribeImagesOutput) {
 			for _, img := range o.ImageDetails {
