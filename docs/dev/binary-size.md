@@ -1,14 +1,19 @@
 # What fills the binary
 
-Measured on the official build (`-tags pro`) for linux/amd64 at v0.13.2, Go 1.27.4. 1 MB is 1,000,000 bytes.
+The release binary was 191.5 MB up to v0.13.2. One change to the HTML report brought it to 69.3 MB (20.2 MB as the `.gz` download). This page keeps the measurement that found it.
+
+Measured on the official build (`-tags pro`) for linux/amd64, Go 1.27.4, with `make release`. 1 MB is 1,000,000 bytes.
 
 | Build | Size | gzip -9 |
 |---|---|---|
-| Release binary (`-s -w -trimpath`) | 191.5 MB | 42.8 MB |
-| Same, without `-s -w` (debug info and symbol table kept) | 265.9 MB | |
+| Release binary, v0.13.2 | 191.5 MB | 42.8 MB |
+| Release binary, after the change | 69.3 MB | 20.2 MB |
+| v0.13.2 without `-s -w` (debug info and symbol table kept) | 265.9 MB | |
 | Open-source build (`go install`, stripped) | 35.9 MB | 10.7 MB |
 
-The 191.5 MB by section: machine code 108.4 MB, function tables for stack traces (`.gopclntab`) 54.4 MB, type information 18.5 MB, read-only data 6.8 MB, other data 3.5 MB.
+The rest of this page describes the 191.5 MB binary.
+
+By section: machine code 108.4 MB, function tables for stack traces (`.gopclntab`) 54.4 MB, type information 18.5 MB, read-only data 6.8 MB, other data 3.5 MB.
 
 ## By package
 
@@ -44,17 +49,19 @@ Top 15 packages (an SDK service counts with its `types` and `schemas` packages):
 
 ## Why the SDK is that big
 
-The binary holds every operation of every service client it imports, not only the ones costhound calls: all 830 EC2 operations, 426 of SageMaker, 301 of Glue. The Go linker drops unused methods only when nothing in the program can look a method up by name at run time. `text/template` can, and the HTML report of the official build (`internal/report/html.go`) uses it to fill two placeholders. It is the only such caller in the program (`go build -ldflags=-dumpdep`). The open-source build has no HTML report (and fewer checks) and is 35.9 MB.
+The binary holds every operation of every service client it imports, not only the ones costhound calls: all 830 EC2 operations, 426 of SageMaker, 301 of Glue. The Go linker drops unused methods only when nothing in the program can look a method up by name at run time. `text/template` can, and the HTML report of the official build used it to fill two placeholders. It was the only such caller in the program (`go build -ldflags=-dumpdep`). The open-source build has no HTML report (and fewer checks) and is 35.9 MB.
+
+The HTML report now cuts its page at the two placeholders with plain string code and writes the same bytes as before. With the linker dropping unused operations again, the binary is 69.3 MB.
 
 ## Embedded files
 
 All `//go:embed` files together are 0.3 MB, so there is nothing to gain there: 102 fix-bundle scripts (208,803 bytes), `report.html` (29,630), `cloud_report.html` (23,879), `dashboard.html` (16,427), `summary_report.html` (9,362), `iam-policy.json` (8,123), `iam-policy-pro-services.json` (2,082). The price tables are Go code, not embedded files, and are small.
 
-## What could shrink it
+## Keeping it small
 
-- Fill the two placeholders of the HTML report with plain string replacement instead of `text/template`. Measured on a scratch copy with only that change: 191.5 MB becomes 69.3 MB (20.2 MB gzipped). Nothing else may bring `text/template`, `html/template` or `reflect`'s `Method`/`MethodByName` back in, or the size returns; a test on the size of the built binary would catch that.
-- Compressed downloads: the release now also ships a `.gz` of each binary and the installer prefers it. 42.8 MB instead of 191.5 MB today, about 20 MB after the change above.
-- After that, the service clients are probably still the largest part (not measured yet). A client can only go when no check needs that service.
+- Two tests in `binsize_test.go` fail when a non-test Go file imports `text/template` or `html/template` or calls a method lookup (`Method`, `Methods`, `MethodByName`), or when either build links a template package through a dependency. Fill placeholders with plain string code instead.
+- The release also ships a `.gz` of each binary and the installer prefers it: 20.2 MB to download.
+- The service clients are probably still the largest part (not measured since the change). A client can only go when no check needs that service.
 - Not worth it: compressing embedded files (0.3 MB in total), and executable packers, which slow every start and trip virus scanners.
 
 ## Measure it again
