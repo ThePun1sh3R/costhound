@@ -49,6 +49,12 @@ func buyTo(args []string, stdout, stderr io.Writer, lookup buyAccounts) int {
 		}
 		return 2
 	}
+	// A stray word would drop the flags after it (-profile included) and read
+	// the default AWS login.
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "costhound buy: unknown argument %q; it takes flags only, for example: costhound buy -plan team -profile my-account. See costhound buy -h.\n", fs.Arg(0))
+		return 2
+	}
 	if err := checkBuyPlan(*plan); err != nil {
 		fmt.Fprintf(stderr, "costhound: %v\n", err)
 		return 2
@@ -104,7 +110,7 @@ func resolveBuyAccounts(ctx context.Context, profile string, org bool) ([]string
 	if profile != "" {
 		opts = append(opts, config.WithSharedConfigProfile(profile))
 	}
-	cfg, err := config.LoadDefaultConfig(ctx, opts...)
+	cfg, err := loadAWSConfig(ctx, opts...)
 	if err != nil {
 		return nil, errors.New(configHelp(err))
 	}

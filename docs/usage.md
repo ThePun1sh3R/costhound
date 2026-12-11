@@ -15,6 +15,8 @@ costhound buy                      # purchase link with this account's ID alread
 costhound checks                   # every check, per cloud and plan (no license needed)
 ```
 
+A scan takes flags only, and a command (`checks`, `buy`, `azure`, ...) goes first. Any other word stops costhound with exit 2 before it reads AWS, so `costhound scan -profile prod` never falls back to your default login. `costhound help` and `costhound version` work like `-help` and `-version`.
+
 Pro and Team:
 
 ```

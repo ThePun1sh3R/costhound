@@ -68,6 +68,10 @@ import (
 // -ldflags "-X main.version=v0.1.0"; a go install build reads the module's.
 var version = "dev"
 
+// loadAWSConfig reads the AWS login (profile, keys, region). Tests replace it
+// to prove a command never gets that far.
+var loadAWSConfig = config.LoadDefaultConfig
+
 // Main runs costhound with the process's arguments and exits with its code.
 func Main(v string) {
 	defer func() {
@@ -120,6 +124,10 @@ func runDefault(args []string) int {
 	}
 	if len(args) > 0 && args[0] == "checks" {
 		return runChecksList(args[1:])
+	}
+	// `costhound help` and `costhound version` are the -help and -version flags.
+	if len(args) > 0 && (args[0] == "help" || args[0] == "version") {
+		args = append([]string{"-" + args[0]}, args[1:]...)
 	}
 	fs := flag.NewFlagSet("costhound", flag.ContinueOnError)
 	fs.Usage = func() {
@@ -182,6 +190,13 @@ func runDefault(args []string) int {
 		}
 		return 2
 	}
+	// Parsing stops at the first word that isn't a flag and drops every flag
+	// after it: `costhound scan -profile prod` would scan the default AWS login
+	// in every region. Refuse any word left over, before AWS is read.
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "costhound: unknown command or argument %q, so nothing was scanned. Commands go first, and an AWS scan takes flags only, for example: costhound -profile my-account -regions eu-west-1. See costhound -help.\n", fs.Arg(0))
+		return 2
+	}
 	if *redactFull != "" && !*redact {
 		fmt.Fprintln(os.Stderr, "costhound: -redact-full needs -redact")
 		return 2
@@ -224,7 +239,7 @@ func runDefault(args []string) int {
 	if *profile != "" {
 		opts = append(opts, config.WithSharedConfigProfile(*profile))
 	}
-	cfg, err := config.LoadDefaultConfig(ctx, opts...)
+	cfg, err := loadAWSConfig(ctx, opts...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, configHelp(err))
 		return 1
