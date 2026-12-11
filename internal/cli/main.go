@@ -910,14 +910,24 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 // global services, then Global Accelerator. Orphan alarms a Route 53 health
 // check reads are left out, now that the health checks are read; if that pass
 // stops at an internal error, the alarms are judged as if the health checks
-// couldn't be read (low confidence, with the failover caveat).
+// couldn't be read (low confidence, with the failover caveat), by a plain
+// loop if that rerun stops too.
 func accountGlobals(ctx context.Context, cfg aws.Config, regions []string, st settings, findings []checks.Finding, skipped []inventory.Skip, unjudged []string) ([]checks.Finding, []inventory.Skip, []string) {
 	gf, gs, gu, g := globalFindings(ctx, cfg, st.o, st.owners)
 	kept, hcParked := findings, []string(nil)
 	if !runScanStep(&gs, g.Name, "orphan-alarm", func() { kept, hcParked = healthCheckAlarms(findings, g) }) {
 		unread := &inventory.Region{Name: g.Name, Skipped: []inventory.Skip{{Region: g.Name, What: "route53:ListHealthChecks"}}}
 		func() {
-			defer func() { _ = recover() }() // the skip above already says this pass stopped
+			defer func() {
+				if recover() != nil { // the skip above already says this pass stopped
+					kept, hcParked = slices.Clone(findings), nil
+					for i := range kept {
+						if kept[i].Check == "orphan-alarm" {
+							kept[i].Confidence, kept[i].Why = "low", checks.HealthChecksUnreadWhy+kept[i].Why
+						}
+					}
+				}
+			}()
 			kept, hcParked = healthCheckAlarms(findings, unread)
 		}()
 	}

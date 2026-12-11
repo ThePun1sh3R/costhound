@@ -160,6 +160,10 @@ func AlarmFreeTier(fs []Finding, standard int) {
 	}
 }
 
+// HealthChecksUnreadWhy starts the Why of an orphan alarm judged without
+// the Route 53 health checks.
+const HealthChecksUnreadWhy = "the Route 53 health checks couldn't be read, and one may take its status from this alarm (deleting it can flip DNS failover); "
+
 // HealthCheckAlarms leaves out the orphan alarms a Route 53 health check
 // takes its status from (CLOUDWATCH_METRIC): deleting one can flip DNS
 // failover. They're parked, not fixed. When the health checks couldn't be
@@ -182,8 +186,7 @@ func HealthCheckAlarms(fs []Finding, g *inventory.Region) (kept []Finding, parke
 				continue
 			}
 			if !known {
-				f.Confidence = "low"
-				f.Why = "the Route 53 health checks couldn't be read, and one may take its status from this alarm (deleting it can flip DNS failover); " + f.Why
+				f.Confidence, f.Why = "low", HealthChecksUnreadWhy+f.Why
 			}
 		}
 		kept = append(kept, f)
