@@ -6,7 +6,7 @@
 curl -fsSL https://raw.githubusercontent.com/ThePun1sh3R/costhound/main/install.sh | sh
 ```
 
-The installer selects the binary for your operating system and CPU, downloads it from GitHub Releases and checks its SHA-256 sum before installing. It supports Intel and ARM 64-bit Linux and Mac systems. It uses `sha256sum` or `shasum` to verify the download.
+The installer selects the binary for your operating system and CPU, downloads it from GitHub Releases and checks its SHA-256 sum before installing. It supports Intel and ARM 64-bit Linux and Mac systems. It uses `sha256sum` or `shasum` to verify the download. When the release has a gzipped binary (`.gz`, a much smaller download) and `gunzip` is installed, the installer downloads that one, checks it, unpacks it and checks the unpacked binary too. Otherwise it downloads the plain binary.
 
 By default, it installs to `~/.local/bin`. Set `COSTHOUND_INSTALL_DIR` to use another directory. If your terminal can't find `costhound`, add the install directory to your PATH. For the default directory, run:
 
@@ -38,7 +38,7 @@ This builds the open-source 43 AWS checks. The release binary runs every check, 
 
 ## Verify a manual download
 
-Download the binary and `SHA256SUMS` from the same [release](https://github.com/ThePun1sh3R/costhound/releases). From the download directory, run the matching command.
+Download the binary (or its `.gz`, then unpack it with `gunzip`) and `SHA256SUMS` from the same [release](https://github.com/ThePun1sh3R/costhound/releases). From the download directory, run the matching command.
 
 Linux with GNU coreutils:
 

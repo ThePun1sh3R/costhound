@@ -38,13 +38,15 @@ price-audit:
 	COSTHOUND_LIVE_PRICES=1 go test -tags pro -run TestLivePriceAudit -count=1 -v -timeout 45m ./internal/pricing/
 	COSTHOUND_LIVE_PRICES=1 go test -tags pro -run TestLiveLoaderAudit -count=1 -v -timeout 45m ./internal/inventory/
 
-# Cross-compiled official binaries + checksums in dist/.
+# Cross-compiled official binaries, a .gz of each (the installer prefers it:
+# a much smaller download) + checksums of both in dist/.
 release: test
 	@mkdir -p dist
 	@for p in $(PLATFORMS); do \
 		os=$${p%%/*}; arch=$${p##*/}; ext=; [ $$os = windows ] && ext=.exe; \
 		out=dist/costhound_$(VERSION)_$${os}_$${arch}$$ext; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -tags "$(TAGS)" -trimpath -ldflags "$(LDFLAGS)" -o $$out . && echo $$out; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -tags "$(TAGS)" -trimpath -ldflags "$(LDFLAGS)" -o $$out . && echo $$out && \
+		gzip -9 -n -c $$out > $$out.gz && echo $$out.gz || exit 1; \
 	done
 	@cd dist && sha256sum costhound_$(VERSION)_* > SHA256SUMS
 

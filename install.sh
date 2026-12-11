@@ -54,6 +54,33 @@ download_failed() {
 	exit 1
 }
 
+# Print the SHA256SUMS line of one file name ($1), or nothing.
+sums_line() {
+	awk -v a="$1" '$2 == a || $2 == "*" a' "$tmpdir/SHA256SUMS" | head -n 1
+}
+
+# Check a downloaded file ($1, in $tmpdir) against its SHA256SUMS line only
+# (other platform rows are ignored). Exits when the line is missing or wrong.
+verify_sum() {
+	_line=$(sums_line "$1")
+	if [ -z "$_line" ]; then
+		echo "SHA256SUMS has no line for $1; refusing to install" >&2
+		exit 1
+	fi
+	if command -v sha256sum >/dev/null 2>&1; then
+		_check='sha256sum -c -'
+	elif command -v shasum >/dev/null 2>&1; then
+		_check='shasum -a 256 -c -'
+	else
+		echo "need sha256sum or shasum to verify the download" >&2
+		exit 1
+	fi
+	if ! (cd "$tmpdir" && printf '%s\n' "$_line" | $_check); then
+		echo "checksum mismatch for $1; refusing to install" >&2
+		exit 1
+	fi
+}
+
 main() {
 	uname_s=$(uname -s | tr '[:upper:]' '[:lower:]')
 	case "$uname_s" in
@@ -98,27 +125,30 @@ main() {
 	tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/costhound.XXXXXX")
 	trap 'rm -rf "$tmpdir"' EXIT INT TERM HUP
 
-	download_to "$asset_url" "$tmpdir/$asset" || download_failed "$asset_url"
 	download_to "$sums_url" "$tmpdir/SHA256SUMS" || download_failed "$sums_url"
 
-	line=$(grep " ${asset}$" "$tmpdir/SHA256SUMS" || true)
-	if [ -z "$line" ]; then
-		echo "SHA256SUMS has no line for ${asset}; refusing to install" >&2
-		exit 1
-	fi
-
-	# Verify only this asset's line (other platform rows are ignored).
-	(
-		cd "$tmpdir"
-		if command -v sha256sum >/dev/null 2>&1; then
-			printf '%s\n' "$line" | sha256sum -c -
-		elif command -v shasum >/dev/null 2>&1; then
-			printf '%s\n' "$line" | shasum -a 256 -c -
+	# Newer releases also ship ${asset}.gz, a much smaller download. Take it
+	# when this release lists it and gunzip is here; a release without it (an
+	# older pinned version), or a failed .gz download, falls back to the plain
+	# binary.
+	got=
+	if command -v gunzip >/dev/null 2>&1 && [ -n "$(sums_line "${asset}.gz")" ]; then
+		if download_to "${asset_url}.gz" "$tmpdir/${asset}.gz" 2>/dev/null; then
+			verify_sum "${asset}.gz"
+			if ! gunzip -c "$tmpdir/${asset}.gz" > "$tmpdir/$asset"; then
+				echo "could not unpack ${asset}.gz; refusing to install" >&2
+				exit 1
+			fi
+			got=gz
 		else
-			echo "need sha256sum or shasum to verify the download" >&2
-			exit 1
+			rm -f "$tmpdir/${asset}.gz"
 		fi
-	)
+	fi
+	if [ -z "$got" ]; then
+		download_to "$asset_url" "$tmpdir/$asset" || download_failed "$asset_url"
+	fi
+	# The binary itself is checked either way: downloaded plain or unpacked.
+	verify_sum "$asset"
 
 	mkdir -p "$dest"
 	# Prefer install(1); fall back to cp + chmod for minimal environments.
