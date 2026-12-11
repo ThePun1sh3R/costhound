@@ -94,6 +94,25 @@ func panicSkip(region, what string, value any) inventory.Skip {
 	return inventory.Skip{Region: region, What: what, Error: fmt.Sprintf("internal error: %v", value)}
 }
 
+// runScanStep runs one step of a scan. A panic in it becomes a "check <step>"
+// skip and the scan goes on; it reports whether the step finished.
+func runScanStep(skips *[]inventory.Skip, region, step string, run func()) (finished bool) {
+	defer func() {
+		if value := recover(); value != nil {
+			*skips = append(*skips, panicSkip(region, "check "+step, value))
+		}
+	}()
+	run()
+	return true
+}
+
+// The account-wide passes after the regional scan, as variables so the panic
+// tests can make one of them fail.
+var (
+	attachOwners      = owner.Attach
+	healthCheckAlarms = checks.HealthCheckAlarms
+)
+
 func runDefault(args []string) int {
 	if len(args) > 0 && args[0] == "serve" {
 		return serve(args[1:])
@@ -716,8 +735,11 @@ func globalFindings(ctx context.Context, cfg aws.Config, o checks.Options, owner
 	g := inventory.LoadGlobal(ctx, inventory.GlobalClients{Route53: route53.NewFromConfig(c), Alarms: cloudwatch.NewFromConfig(c)})
 	loadGlobalShield(ctx, cfg, g, o)
 	loadGlobalCloudFront(ctx, cfg, g, o)
-	f := youngZonesOut(ctx, c, o, g, checks.Run(g, o))
-	owner.Attach(ctx, g, f, taggingClient(c), owners)
+	f := checks.Run(g, o)
+	if parked := len(g.Unjudged); !runScanStep(&g.Skipped, g.Name, "creators", func() { f = youngZonesOut(ctx, c, o, g, slices.Clone(f)) }) {
+		g.Unjudged = g.Unjudged[:parked] // the young zones stay reported
+	}
+	runScanStep(&g.Skipped, g.Name, "owner", func() { attachOwners(ctx, g, f, taggingClient(c), owners) })
 	var unjudged []string // "|global|check|key", for the diff (report.Unjudged)
 	for _, u := range g.Unjudged {
 		unjudged = append(unjudged, "|global|"+u)
@@ -750,7 +772,7 @@ func acceleratorFindings(ctx context.Context, cfg aws.Config, regions []string, 
 	g.Accelerators = accs
 	acceleratorUsage(ctx, c, g, o)
 	f := checks.Run(g, o)
-	owner.Attach(ctx, g, f, taggingClient(c), owners)
+	runScanStep(&g.Skipped, g.Name, "owner", func() { attachOwners(ctx, g, f, taggingClient(c), owners) })
 	for i := range g.Skipped {
 		if g.Skipped[i].What == "tag:GetResources" {
 			g.Skipped[i].What = "tag:GetResources (us-west-2)"
@@ -819,13 +841,7 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	natTraffic := map[string]inventory.NATTraffic{} // region → NAT gateway bytes CloudWatch measured (data-transfer-spend)
 	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, scanRegions, st.o, st.concurrency, loadBuckets(ctx, cfg, scanRegions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, offHoursECS, offHoursEC2, offHoursDBs, natTraffic, baselines)
 	skipped = append(blockedSkips, skipped...)
-	gf, gs, gu, g := globalFindings(ctx, cfg, st.o, st.owners)
-	// Orphan alarms a Route 53 health check reads are left out, now that the health checks are read.
-	var hcParked []string
-	findings, hcParked = checks.HealthCheckAlarms(findings, g)
-	findings, skipped, unjudged = append(findings, gf...), append(skipped, gs...), append(append(unjudged, gu...), hcParked...)
-	af, as := acceleratorFindings(ctx, cfg, regions, st.o, st.owners)
-	findings, skipped = append(findings, af...), append(skipped, as...)
+	findings, skipped, unjudged = accountGlobals(ctx, cfg, regions, st, findings, skipped, unjudged)
 	licPlan := st.plan
 	if licPlan == "" {
 		licPlan = st.o.Plan
@@ -888,6 +904,26 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 		attachProPreview(ctx, cfg, account, st, regions, rep, freeTimedOut)
 	}
 	return rep, nil
+}
+
+// accountGlobals adds the account-wide findings to the regional ones: the
+// global services, then Global Accelerator. Orphan alarms a Route 53 health
+// check reads are left out, now that the health checks are read; if that pass
+// stops at an internal error, the alarms are judged as if the health checks
+// couldn't be read (low confidence, with the failover caveat).
+func accountGlobals(ctx context.Context, cfg aws.Config, regions []string, st settings, findings []checks.Finding, skipped []inventory.Skip, unjudged []string) ([]checks.Finding, []inventory.Skip, []string) {
+	gf, gs, gu, g := globalFindings(ctx, cfg, st.o, st.owners)
+	kept, hcParked := findings, []string(nil)
+	if !runScanStep(&gs, g.Name, "orphan-alarm", func() { kept, hcParked = healthCheckAlarms(findings, g) }) {
+		unread := &inventory.Region{Name: g.Name, Skipped: []inventory.Skip{{Region: g.Name, What: "route53:ListHealthChecks"}}}
+		func() {
+			defer func() { _ = recover() }() // the skip above already says this pass stopped
+			kept, hcParked = healthCheckAlarms(findings, unread)
+		}()
+	}
+	findings, skipped, unjudged = append(kept, gf...), append(skipped, gs...), append(append(unjudged, gu...), hcParked...)
+	af, as := acceleratorFindings(ctx, cfg, regions, st.o, st.owners)
+	return append(findings, af...), append(skipped, as...), unjudged
 }
 
 // loadIgnore reads the acknowledgements file: the -ignore-file flag, else
