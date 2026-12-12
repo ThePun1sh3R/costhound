@@ -1393,9 +1393,11 @@ stage_data() {
   if BRA=$(try backup-orphans make_role "$BR" backup.amazonaws.com); then
     own_role "$BR"
     aws iam attach-role-policy --role-name "$BR" --policy-arn arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup
+    # The proof lists vaults: DescribeBackupVault on a deleted vault answers
+    # AccessDeniedException "Insufficient privileges", not a not-found error.
     if try backup-orphans aws backup create-backup-vault --backup-vault-name "cs-$SID" --backup-vault-tags "costhound-smoke=$RUN" > /dev/null; then
       track 2 billable "AWS Backup vault cs-$SID and its recovery points" del_vault "cs-$SID" -- \
-        q backup describe-backup-vault --backup-vault-name "cs-$SID" --query BackupVaultName
+        q backup list-backup-vaults --query "BackupVaultList[?BackupVaultName=='cs-$SID'].BackupVaultName"
       VB=$(mk q ec2 create-volume --availability-zone "$AZ1" --size 1 --volume-type gp3 --tag-specifications "ResourceType=volume,Tags=[$TAGS]" --query VolumeId)
       own_volume "$VB"
       aws ec2 wait volume-available --volume-ids "$VB"
