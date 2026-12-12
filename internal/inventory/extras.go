@@ -344,7 +344,7 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 		untaggedCount           int
 	}
 	got := make([]repoRead, len(repos))
-	started := readItems(ctx, len(repos), func(i int) bool {
+	started := readItems(ctx, len(repos), itemReaders, func(i int) bool {
 		rp, g := repos[i], &got[i]
 		_, g.lifecycleErr = c.GetLifecyclePolicy(ctx, &ecr.GetLifecyclePolicyInput{RepositoryName: rp.RepositoryName})
 		ip := ecr.NewDescribeImagesPaginator(c, &ecr.DescribeImagesInput{
@@ -418,7 +418,7 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API, 
 	}
 	keep := make([]bool, len(out))
 	bucketSkips := make([][]Skip, len(out))
-	started := readItems(ctx, len(out), func(i int) bool {
+	started := readItems(ctx, len(out), itemReaders, func(i int) bool {
 		keep[i], bucketSkips[i] = loadBucket(ctx, &out[i], list, regionClient, allow)
 		return true
 	})
@@ -614,7 +614,7 @@ func loadTables(ctx context.Context, r *Region, c DynamoDBAPI, as AutoScalingAPI
 	// below in list order.
 	described := make([]*dynamodb.DescribeTableOutput, len(names))
 	errs := make([]error, len(names))
-	started := readItems(ctx, len(names), func(i int) bool {
+	started := readItems(ctx, len(names), itemReaders, func(i int) bool {
 		described[i], errs[i] = c.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(names[i])})
 		return true
 	})

@@ -28,12 +28,13 @@ import (
 	"github.com/ThePun1sh3R/costhound/internal/runlog"
 )
 
-// concGate counts calls in flight. The first `want` calls wait until that many
-// are in flight at once, then every call goes through. A loop that reads one
-// item at a time never gets there: each waiting call gives up after two
-// seconds, and the most in flight stays 1. A nil gate does nothing.
+// concGate counts calls in flight. Calls wait until `want` are in flight at
+// once, then every call goes through. A loop that never runs that many at
+// once never gets there: each call gives up after `wait` (two seconds unless
+// set), and the most in flight stays below want. A nil gate does nothing.
 type concGate struct {
 	want      int
+	wait      time.Duration
 	mu        sync.Mutex
 	now, most int
 	calls     int
@@ -41,7 +42,17 @@ type concGate struct {
 	opened    bool
 }
 
-func newConcGate(want int) *concGate { return &concGate{want: want, open: make(chan struct{})} }
+func newConcGate(want int) *concGate {
+	return &concGate{want: want, wait: 2 * time.Second, open: make(chan struct{})}
+}
+
+// newLimitGate waits for one call more than limit: it opens only when a loop
+// runs more than limit at once, so checkBound(t, limit) catches it.
+func newLimitGate(limit int) *concGate {
+	g := newConcGate(limit + 1)
+	g.wait = 50 * time.Millisecond
+	return g
+}
 
 func (g *concGate) enter() {
 	if g == nil {
@@ -58,7 +69,7 @@ func (g *concGate) enter() {
 	g.mu.Unlock()
 	select {
 	case <-g.open:
-	case <-time.After(2 * time.Second):
+	case <-time.After(g.wait):
 	}
 }
 
@@ -71,13 +82,13 @@ func (g *concGate) leave() {
 	g.mu.Unlock()
 }
 
-// checkBound wants more than one call in flight, never more than itemReaders.
-func (g *concGate) checkBound(t *testing.T) {
+// checkBound wants more than one call in flight, never more than limit.
+func (g *concGate) checkBound(t *testing.T, limit int) {
 	t.Helper()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.most <= 1 || g.most > itemReaders {
-		t.Errorf("most calls in flight = %d, want 2..%d", g.most, itemReaders)
+	if g.most <= 1 || g.most > limit {
+		t.Errorf("most calls in flight = %d, want 2..%d", g.most, limit)
 	}
 }
 
@@ -163,7 +174,7 @@ func TestTablesAreDescribedSideBySideInListOrder(t *testing.T) {
 	if err := loadTables(t.Context(), r, f, nil); err != nil {
 		t.Fatal(err)
 	}
-	f.gate.checkBound(t)
+	f.gate.checkBound(t, itemReaders)
 	var got, want []string
 	for _, tb := range r.Tables {
 		got = append(got, tb.Name)
@@ -299,7 +310,7 @@ func TestBucketsAreReadSideBySideWithTheirRegionsClient(t *testing.T) {
 		return clients[region]
 	}
 	buckets, skips := LoadBuckets(t.Context(), list, forRegion, nil)
-	gate.checkBound(t)
+	gate.checkBound(t, itemReaders)
 	var got []string
 	for _, b := range buckets {
 		got = append(got, b.Name)
@@ -445,13 +456,18 @@ func TestBucketReadsAreLoggedOnceEach(t *testing.T) {
 // --- S3 retained storage (ListMultipartUploads, ListParts)
 
 type concStorage struct {
-	gate *concGate
-	deny map[string]bool
+	gate  *concGate
+	deny  map[string]bool
+	block bool // wait for the context to end
 }
 
-func (f *concStorage) ListMultipartUploads(_ context.Context, in *s3.ListMultipartUploadsInput, _ ...func(*s3.Options)) (*s3.ListMultipartUploadsOutput, error) {
+func (f *concStorage) ListMultipartUploads(ctx context.Context, in *s3.ListMultipartUploadsInput, _ ...func(*s3.Options)) (*s3.ListMultipartUploadsOutput, error) {
 	f.gate.enter()
 	defer f.gate.leave()
+	if f.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if f.deny[aws.ToString(in.Bucket)] {
 		return nil, denied()
 	}
@@ -463,7 +479,10 @@ func (f *concStorage) ListParts(context.Context, *s3.ListPartsInput, ...func(*s3
 	return &s3.ListPartsOutput{StorageClass: "STANDARD", Parts: []s3types.Part{{Size: aws.Int64(1 << 30)}}}, nil
 }
 
-func (f *concStorage) ListObjectVersions(context.Context, *s3.ListObjectVersionsInput, ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error) {
+func (f *concStorage) ListObjectVersions(ctx context.Context, _ *s3.ListObjectVersionsInput, _ ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return &s3.ListObjectVersionsOutput{}, nil
 }
 
@@ -474,7 +493,7 @@ func TestRetainedStorageIsListedSideBySideInBucketOrder(t *testing.T) {
 		r.Buckets = append(r.Buckets, Bucket{Name: fmt.Sprintf("s%02d", i), RegionUnknown: i == 6})
 	}
 	LoadS3RetainedStorage(t.Context(), r, f, nil, s3StorageScanAt)
-	f.gate.checkBound(t)
+	f.gate.checkBound(t, itemReaders)
 	if f.gate.callCount() != 13 {
 		t.Errorf("%d upload listings, want 13 (none for the bucket with no known region)", f.gate.callCount())
 	}
@@ -497,11 +516,50 @@ func TestRetainedStorageIsListedSideBySideInBucketOrder(t *testing.T) {
 	}
 }
 
+func TestRetainedStorageListingsStopAtTheDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := &concStorage{gate: newConcGate(itemReaders), block: true}
+	r := &Region{Name: "us-east-1"}
+	for i := range 20 {
+		b := Bucket{Name: fmt.Sprintf("s%02d", i)}
+		if i == 3 || i == 15 { // one read, one never reached
+			b.Versioning = "Enabled"
+		}
+		r.Buckets = append(r.Buckets, b)
+	}
+	cancelWhenFull(f.gate, cancel)
+	LoadS3RetainedStorage(ctx, r, f, nil, s3StorageScanAt)
+	if n := f.gate.callCount(); n != itemReaders {
+		t.Errorf("%d upload listings, want %d (none after the cancel)", n, itemReaders)
+	}
+	// Read or not, every bucket is the same skip and unknown a failed listing gives.
+	uploads := Skip{Region: "us-east-1", What: "s3:ListBucketMultipartUploads", Error: "could not read S3 storage listing"}
+	versions := Skip{Region: "us-east-1", What: "s3:ListBucketVersions", Error: "could not read S3 storage listing"}
+	var want []Skip
+	for i, b := range r.Buckets {
+		want = append(want, uploads)
+		if i == 3 || i == 15 {
+			want = append(want, versions)
+			if b.NoncurrentVersionStorage != (S3RetainedStorage{Incomplete: true}) {
+				t.Errorf("%s versions: %+v", b.Name, b.NoncurrentVersionStorage)
+			}
+		}
+		if b.IncompleteUploadStorage != (S3RetainedStorage{Incomplete: true}) {
+			t.Errorf("%s uploads: %+v", b.Name, b.IncompleteUploadStorage)
+		}
+	}
+	if !reflect.DeepEqual(r.Skipped, want) {
+		t.Errorf("skips %+v", r.Skipped)
+	}
+}
+
 // --- ECR GetLifecyclePolicy and DescribeImages
 
 type concECR struct {
-	gate  *concGate
-	names []string
+	gate   *concGate
+	names  []string
+	panics map[string]any
 }
 
 func (f *concECR) DescribeRepositories(context.Context, *ecr.DescribeRepositoriesInput, ...func(*ecr.Options)) (*ecr.DescribeRepositoriesOutput, error) {
@@ -520,6 +578,9 @@ func (f *concECR) DescribeImages(_ context.Context, in *ecr.DescribeImagesInput,
 }
 
 func (f *concECR) GetLifecyclePolicy(_ context.Context, in *ecr.GetLifecyclePolicyInput, _ ...func(*ecr.Options)) (*ecr.GetLifecyclePolicyOutput, error) {
+	if v, ok := f.panics[aws.ToString(in.RepositoryName)]; ok {
+		panic(v)
+	}
 	f.gate.enter()
 	defer f.gate.leave()
 	switch aws.ToString(in.RepositoryName) {
@@ -541,7 +602,7 @@ func TestReposAreReadSideBySideInListOrder(t *testing.T) {
 	if err := loadRepos(t.Context(), r, f); err != nil {
 		t.Fatal(err)
 	}
-	f.gate.checkBound(t)
+	f.gate.checkBound(t, itemReaders)
 	var got []string
 	for _, rp := range r.Repos {
 		got = append(got, rp.Name)
@@ -559,13 +620,27 @@ func TestReposAreReadSideBySideInListOrder(t *testing.T) {
 	}
 }
 
+func TestRepoPanicIsTheSameRegionSkip(t *testing.T) {
+	f := &concECR{names: []string{"r00", "r01", "r02", "r03", "r04", "r05", "r06"}, panics: map[string]any{"r02": "boom r02", "r05": "boom r05"}}
+	r := &Region{Name: "eu-west-1"}
+	got := recoverSkip(r.Name, func() { _ = loadRepos(t.Context(), r, f) })
+	if want := (Skip{Region: "eu-west-1", What: RegionScanError, Error: "internal error: boom r02"}); got != want {
+		t.Errorf("skip %+v, want %+v", got, want)
+	}
+}
+
 // --- ELB DescribeTargetHealth
+
+// elbMost is the most ELB reads one region's loops may run at once: one
+// failure there drops the region's load balancers, so they stay gentle.
+const elbMost = 4
 
 type concELB struct {
 	gate   *concGate
 	groups int
 	fail   map[string]error
 	slow   map[string]bool
+	block  bool // wait for the context to end
 }
 
 func (f *concELB) DescribeLoadBalancers(context.Context, *elbv2.DescribeLoadBalancersInput, ...func(*elbv2.Options)) (*elbv2.DescribeLoadBalancersOutput, error) {
@@ -580,13 +655,17 @@ func (f *concELB) DescribeTargetGroups(context.Context, *elbv2.DescribeTargetGro
 	return &elbv2.DescribeTargetGroupsOutput{TargetGroups: append(out, elbv2types.TargetGroup{TargetGroupArn: aws.String("tg-unattached")})}, nil
 }
 
-func (f *concELB) DescribeTargetHealth(_ context.Context, in *elbv2.DescribeTargetHealthInput, _ ...func(*elbv2.Options)) (*elbv2.DescribeTargetHealthOutput, error) {
+func (f *concELB) DescribeTargetHealth(ctx context.Context, in *elbv2.DescribeTargetHealthInput, _ ...func(*elbv2.Options)) (*elbv2.DescribeTargetHealthOutput, error) {
 	arn := aws.ToString(in.TargetGroupArn)
 	if arn == "tg-unattached" {
 		return nil, errors.New("a group with no load balancer is not read")
 	}
 	f.gate.enter()
 	defer f.gate.leave()
+	if f.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if f.slow[arn] {
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -598,12 +677,12 @@ func (f *concELB) DescribeTargetHealth(_ context.Context, in *elbv2.DescribeTarg
 }
 
 func TestTargetHealthIsReadSideBySideInListOrder(t *testing.T) {
-	f := &concELB{gate: newConcGate(itemReaders), groups: 20}
+	f := &concELB{gate: newLimitGate(elbMost), groups: 20}
 	lbs, what, err := loadBalancers(t.Context(), f)
 	if err != nil {
 		t.Fatal(what, err)
 	}
-	f.gate.checkBound(t)
+	f.gate.checkBound(t, elbMost)
 	var groups, instances []string
 	for i := range 20 {
 		groups = append(groups, fmt.Sprintf("tg-%02d", i))
@@ -611,6 +690,21 @@ func TestTargetHealthIsReadSideBySideInListOrder(t *testing.T) {
 	}
 	if lb := lbs[0]; !slices.Equal(lb.TargetGroupARNs, groups) || !slices.Equal(lb.TargetInstances, instances) || lb.TargetGroups != 20 || lb.Targets != 20 {
 		t.Errorf("load balancer %+v", lb)
+	}
+}
+
+func TestTargetHealthStopsAtTheDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := &concELB{gate: newConcGate(lbReaders), groups: 20, block: true}
+	cancelWhenFull(f.gate, cancel)
+	lbs, what, err := loadBalancers(ctx, f)
+	if n := f.gate.callCount(); n != lbReaders {
+		t.Errorf("%d DescribeTargetHealth calls, want %d (none after the cancel)", n, lbReaders)
+	}
+	// As before: the region's load balancers are one DescribeTargetHealth skip.
+	if lbs != nil || what != "elasticloadbalancing:DescribeTargetHealth" || !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, %q, %v", lbs, what, err)
 	}
 }
 
@@ -672,10 +766,10 @@ func idleALBs() []LoadBalancer {
 }
 
 func TestListenersAreReadSideBySideInListOrder(t *testing.T) {
-	f := &concListeners{gate: newConcGate(itemReaders)}
+	f := &concListeners{gate: newLimitGate(elbMost)}
 	lbs := idleALBs()
 	loadLBListeners(t.Context(), lbs, f, func(what string, _ error) { t.Errorf("no skip expected: %s", what) })
-	f.gate.checkBound(t)
+	f.gate.checkBound(t, elbMost)
 	for _, lb := range lbs {
 		idle := lb.Type == "application" && lb.Targets == 0
 		if want := map[bool]int{true: 2, false: 0}[idle]; lb.Responds != want || lb.ListenersUnknown {
@@ -722,12 +816,12 @@ func TestListenersFirstFailureInListOrderWins(t *testing.T) {
 // --- the helper itself
 
 func TestReadItemsNothingToRead(t *testing.T) {
-	if n := readItems(t.Context(), 0, func(int) bool { t.Error("no read expected"); return true }); n != 0 {
+	if n := readItems(t.Context(), 0, itemReaders, func(int) bool { t.Error("no read expected"); return true }); n != 0 {
 		t.Errorf("started %d", n)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if n := readItems(ctx, 5, func(int) bool { t.Error("no read after the cancel"); return true }); n != 0 {
+	if n := readItems(ctx, 5, itemReaders, func(int) bool { t.Error("no read after the cancel"); return true }); n != 0 {
 		t.Errorf("started %d after the cancel", n)
 	}
 }

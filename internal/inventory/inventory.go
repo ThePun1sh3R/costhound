@@ -412,12 +412,12 @@ func loadBalancers(ctx context.Context, c ELBAPI) ([]LoadBalancer, string, error
 	}); err != nil {
 		return nil, "elasticloadbalancing:DescribeTargetGroups", err
 	}
-	// DescribeTargetHealth runs itemReaders groups at a time and stops
+	// DescribeTargetHealth runs lbReaders groups at a time and stops
 	// starting new ones at the first failure; the first failure in list order
 	// is the one returned, as when the groups were read one by one.
 	health := make([]*elb.DescribeTargetHealthOutput, len(groups))
 	errs := make([]error, len(groups))
-	started := readItems(ctx, len(groups), func(i int) bool {
+	started := readItems(ctx, len(groups), lbReaders, func(i int) bool {
 		health[i], errs[i] = c.DescribeTargetHealth(ctx, &elb.DescribeTargetHealthInput{TargetGroupArn: groups[i].TargetGroupArn})
 		return errs[i] == nil
 	})
@@ -495,7 +495,7 @@ func loadLBListeners(ctx context.Context, lbs []LoadBalancer, c ELBListenersAPI,
 			idle = append(idle, i)
 		}
 	}
-	// Each load balancer's reads run itemReaders load balancers at a time,
+	// Each load balancer's reads run lbReaders load balancers at a time,
 	// and no new one starts after a failure; the results are used below in
 	// list order, so the first failure in that order is the one skip line.
 	type listenerRead struct {
@@ -503,7 +503,7 @@ func loadLBListeners(ctx context.Context, lbs []LoadBalancer, c ELBListenersAPI,
 		listErr, rulesErr error
 	}
 	got := make([]listenerRead, len(idle))
-	started := readItems(ctx, len(idle), func(k int) bool {
+	started := readItems(ctx, len(idle), lbReaders, func(k int) bool {
 		g := &got[k]
 		var listeners []string
 		lp := elb.NewDescribeListenersPaginator(c, &elb.DescribeListenersInput{LoadBalancerArn: aws.String(lbs[idle[k]].ARN)})

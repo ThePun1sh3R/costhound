@@ -1,6 +1,7 @@
 package report
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"slices"
@@ -375,6 +376,11 @@ func displayReason(err string) string {
 	case strings.HasPrefix(lower, "operation error ") || strings.Contains(lower, "https response error") ||
 		strings.Contains(lower, "request send failed"):
 		return "network error"
+	case err == context.DeadlineExceeded.Error() || err == context.Canceled.Error():
+		// A read the deadline stopped before it started (inventory reads
+		// items side by side) reads like one it cut off mid-call, whose SDK
+		// text is the case above.
+		return "network error"
 	}
 	// "reservation list unreadable: AccessDenied" (after region strip) and
 	// similar "…: <code>" forms.
@@ -469,6 +475,9 @@ func PresentableSkips(regions []string, skipped []inventory.Skip, blocked []Bloc
 			}
 		}
 		gk := groupKeyError(s.Error, known)
+		if displayReason(gk) == "network error" {
+			gk = "network error" // texts that read the same are one row
+		}
 		k := key{what: s.What, err: gk, resource: s.Resource != ""}
 		if _, ok := where[k]; !ok {
 			order = append(order, k)

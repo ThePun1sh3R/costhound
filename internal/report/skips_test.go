@@ -225,6 +225,28 @@ func TestPresentSkipsShortenNetworkError(t *testing.T) {
 	if !strings.Contains(b.String(), "TLS handshake timeout") || !strings.Contains(b.String(), "operation error AppStream") {
 		t.Fatalf("JSON must keep the raw SDK text: %s", b.String())
 	}
+
+	// A timed-out run: the reads the deadline cut off carry the SDK text, the
+	// ones it stopped before they started the bare context error. One row.
+	cut := `operation error S3: GetBucketLifecycleConfiguration, https response error StatusCode: 0, RequestID: , HostID: , canceled, context deadline exceeded`
+	timedOut := []inventory.Skip{
+		{Region: "eu-west-1", What: "s3:GetLifecycleConfiguration", Error: cut},
+		{Region: "eu-west-1", What: "s3:GetLifecycleConfiguration", Error: "context deadline exceeded"},
+		{Region: "us-east-2", What: "s3:GetLifecycleConfiguration", Error: "context deadline exceeded"},
+		{Region: "us-east-2", What: "dynamodb:DescribeTable", Error: "context canceled"},
+	}
+	rows = PresentableSkips([]string{"eu-west-1", "us-east-2"}, timedOut, nil)
+	if len(rows) != 2 || rows[0].What != "dynamodb:DescribeTable" || rows[0].Reason != "network error" ||
+		rows[1].What != "s3:GetLifecycleConfiguration" || rows[1].Reason != "network error" || rows[1].Where != "all scanned regions" {
+		t.Fatalf("timed-out rows = %+v", rows)
+	}
+	b.Reset()
+	if err := New("v", "1", time.Now(), []string{"eu-west-1", "us-east-2"}, nil, timedOut, 0).JSON(&b); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), `"context deadline exceeded"`) || !strings.Contains(b.String(), "operation error S3") {
+		t.Fatalf("JSON must keep both raw texts: %s", b.String())
+	}
 }
 
 func TestPresentSkipsPlainAccessDenied(t *testing.T) {

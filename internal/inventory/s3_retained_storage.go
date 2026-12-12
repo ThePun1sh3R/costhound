@@ -71,7 +71,7 @@ func LoadS3RetainedStorage(ctx context.Context, r *Region, c s3StorageAPI, price
 		uploadsErr, versionsErr error
 	}
 	got := make([]bucketListings, len(r.Buckets))
-	started := readItems(ctx, len(r.Buckets), func(i int) bool {
+	started := readItems(ctx, len(r.Buckets), itemReaders, func(i int) bool {
 		b, g := &r.Buckets[i], &got[i]
 		if b.RegionUnknown {
 			return true
