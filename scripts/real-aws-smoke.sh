@@ -85,19 +85,22 @@ say() { printf '   %s\n' "$*" >&2; }
 # (AWS list prices in eu-north-1; the Free plan's credits pay them.)
 STAGE_TABLE='core|0.09|0|20|stopped t3.micro, a t2.micro try, 1 GiB disk, snapshot, Elastic IP, log group, ALB, NAT gateway; the fix bundle when the signing key is here
 network|0.17|0|35|own VPC: STS (3 zones), KMS and S3 interface endpoints, private NAT gateway, 2 internal Classic LBs, a t3.micro, 2 flow logs; WAF web ACL; Route 53 health check and hosted zone
-compute|0.07|0.30|55|t3.micro with gp2 root, io1 and gp3 data disks, detailed monitoring; Auto Scaling group of one t3.micro; 2 Lambda functions called 310 times (at a concurrency of 5 the failing one runs about 20 minutes); Fargate task; AMI
+compute|0.07|0.20|45|t3.micro with gp2 root, gp3 data disk (and io1 where the plan allows), detailed monitoring; Auto Scaling group of one t3.micro; a Lambda function called 110 times, and a failing one called 130 times where the account runs 20 calls at once; Fargate task; AMI
 data|0.12|0.05|40|secret, ECR repo, 2 buckets, 3 DynamoDB tables, AWS Backup of a deleted disk, 2 EFS, disabled KMS key, 2 trails, API cache, 120 custom metrics, Redis node, Lightsail IP and disk
-rds|0.10|0|60|PostgreSQL 14 db.t3.micro and a read replica, a db.t4g.micro snapshot then deleted, Multi-AZ db.t4g.micro
+rds|0.10|0|75|PostgreSQL 14 db.t3.micro, a db.t4g.micro snapshot then deleted, Multi-AZ db.t4g.micro (after that delete on a two-instance account), a read replica where a third instance is allowed
 eks|0.10|0|35|EKS cluster with no nodes in its own VPC
 search|0.09|0|55|OpenSearch 2.3 domain on one t3.small.search'
 
 # stage | checks it must find | soft checks (CloudWatch may be late). The
 # summary counts these: SMOKE PASS needs every must-find of the chosen stages.
+# Left out, because a Free plan account refuses them (they are tried, and found
+# when planted, but a refusal is only reported): old-instance-type (core),
+# piops-to-gp3 and lambda-errors (compute), idle-rds-replica (rds).
 STAGE_CHECKS='core|stopped-instance unattached-ebs old-snapshots idle-ip log-retention idle-load-balancer nat-no-s3-endpoint nat-no-routes|
 network|paid-s3-endpoint idle-classic-lb flow-logs-duplicate waf-unused-web-acl r53-unused-health-check empty-hosted-zone|endpoint-extra-zones idle-endpoint idle-nat quiet-classic-lb
-compute|ec2-graviton gp2-to-gp3 public-ipv4-in-use ec2-detailed-monitoring piops-to-gp3 spot-candidate-nonprod lambda-timeouts lambda-errors lambda-x86 fargate-x86 unused-ami|idle-ec2 idle-attached-ebs
+compute|ec2-graviton gp2-to-gp3 public-ipv4-in-use ec2-detailed-monitoring spot-candidate-nonprod lambda-timeouts lambda-x86 fargate-x86 unused-ami|idle-ec2 idle-attached-ebs
 data|custom-metrics unused-secret ecr-cleanup s3-abort-mpu s3-versions-no-expiry dynamodb-no-autoscaling backup-orphans efs-no-mount-targets disabled-kms-key cloudtrail-duplicate log-ingest lightsail-waste api-cache-unused elasticache-extended-support elasticache-redis-to-valkey|idle-dynamodb dynamodb-table-class idle-efs idle-elasticache
-rds|rds-graviton rds-extended-support rds-orphan-snapshot rds-multiaz-nonprod|idle-rds idle-rds-replica
+rds|rds-graviton rds-extended-support rds-orphan-snapshot rds-multiaz-nonprod|idle-rds
 eks|empty-eks-cluster|
 search|opensearch-extended-support|idle-opensearch'
 stage_list() { # every check a stage plants, comma-separated
@@ -243,6 +246,34 @@ retry() {
   rm -f "$err"
   return 1
 }
+# retry_on <text> <tries> <seconds> <command...>: retries only while the error says <text>.
+retry_on() {
+  local want=$1 n=$2 s=$3 i err
+  shift 3
+  err=$(mktemp)
+  for ((i = 1; i <= n; i++)); do
+    chk
+    if "$@" 2> "$err"; then rm -f "$err"; return 0; fi
+    grep -qF "$want" "$err" || break
+    if [ "$i" -lt "$n" ]; then sleep "$s"; fi
+  done
+  cat "$err" >&2
+  rm -f "$err"
+  return 1
+}
+# ecs_role: ECS services need the account's ECS service-linked role. ECS makes
+# it on first use, but a service created right then can't assume it yet; when
+# it is missing the run makes it first. It is free, account-wide and other
+# things may use it, so it is kept (named with the free leftovers).
+ecs_role() {
+  local out
+  out=$(q iam get-role --role-name AWSServiceRoleForECS --query Role.RoleName 2>&1) && return 0
+  case "$out" in *NoSuchEntity*) ;; *) printf '%s\n' "$out" >&2; return 1 ;; esac
+  mk aws iam create-service-linked-role --aws-service-name ecs.amazonaws.com > /dev/null || return 1
+  echo "# made the ECS service-linked role AWSServiceRoleForECS (free, account-wide; kept on purpose)" >> "$UNDOFILE"
+  ECS_ROLE_MADE=1
+}
+ECS_ROLE_MADE=""
 is_gone() {
   case "$1" in *NotFound* | *NoSuch* | *Nonexistent* | *"Not Found"* | *"not found"* | *"does not exist"*) return 0 ;; esac
   return 1
@@ -394,6 +425,34 @@ del_vault() {
     aws backup delete-recovery-point --backup-vault-name "$1" --recovery-point-arn "$p"
   done
   retrydel 30 10 aws backup delete-backup-vault --backup-vault-name "$1"
+}
+# backup_volume <volume> <role ARN>: backs the volume up into vault cs-$SID and
+# waits for the job. The role's policy was attached seconds before, and a job
+# that runs before IAM has spread it fails at once ("not authorized ... no
+# identity-based policy allows"): such a job is started again, up to 5 times.
+backup_volume() {
+  local arn="arn:aws:ec2:$R:$ACCOUNT:volume/$1" job st msg n
+  for n in 1 2 3 4 5; do
+    job=$(try backup-orphans retry 6 10 \
+      q backup list-backup-jobs --by-resource-arn "$arn" --query "BackupJobs[?State!='FAILED'] | [0].BackupJobId" -- \
+      q backup start-backup-job --backup-vault-name "cs-$SID" --iam-role-arn "$2" \
+      --resource-arn "$arn" --recovery-point-tags "costhound-smoke=$RUN" --query BackupJobId) || return 1
+    undo 1 stop_backup_job "$job"
+    waitfor 30 COMPLETED q backup describe-backup-job --backup-job-id "$job" --query State 2> /dev/null && return 0
+    st=$(q backup describe-backup-job --backup-job-id "$job" --query State 2> /dev/null) || st="?"
+    msg=$(q backup describe-backup-job --backup-job-id "$job" --query StatusMessage 2> /dev/null | tr '\n' ' ' | cut -c1-300) || msg=""
+    case "$st:$msg" in
+      FAILED:*"not authorized"*"identity-based policy"*)
+        if [ "$n" -lt 5 ]; then
+          say "backup job $job failed while IAM was still spreading the role's policy; starting another in 30 s"
+          sleep 30
+          continue
+        fi ;;
+    esac
+    echo "error|backup-orphans|backup job $job is $st: $msg" >> "$SKIPS"
+    say "SKIPPED (ERROR, fails the run): backup-orphans: backup job $job is $st: $msg"
+    return 1
+  done
 }
 stop_backup_job() { # a job that has finished can't be stopped, and needn't be
   local st
@@ -682,6 +741,7 @@ EOF
   if has eks; then slr+=" AWSServiceRoleForAmazonEKS"; fi
   if has search; then slr+=" AWSServiceRoleForAmazonOpenSearchService"; fi
   [ -z "$slr" ] || NOTES+=("service-linked roles AWS makes on first use, when the account had none yet:$slr")
+  [ -z "$ECS_ROLE_MADE" ] || NOTES+=("AWSServiceRoleForECS: this run made it for the Fargate service; kept on purpose (account-wide; other ECS use needs it)")
   if has rds; then NOTES+=("the DB subnet group named default for the default VPC, if RDS made it for this run"); fi
   if has data; then NOTES+=("the cache subnet group named default, if ElastiCache made it for this run"); fi
   for e in ${NOTES[@]+"${NOTES[@]}"}; do cl "free leftover (costs nothing): $e"; done
@@ -748,8 +808,8 @@ stage_core() {
 
   log "core: running old-generation t2.micro with a gp2 disk (where the region offers t2)"
   if [ -z "$(q ec2 describe-instance-type-offerings --location-type region --filters Name=instance-type,Values=t2.micro --query 'InstanceTypeOfferings[].InstanceType')" ]; then
-    noplant old-instance-type,gp2-to-gp3 "$R doesn't offer t2.micro"
-  elif I2=$(try old-instance-type,gp2-to-gp3 q ec2 run-instances --image-id "$AMI" --instance-type t2.micro \
+    noplant old-instance-type "$R doesn't offer t2.micro"
+  elif I2=$(try old-instance-type q ec2 run-instances --image-id "$AMI" --instance-type t2.micro \
     --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeType=gp2,VolumeSize=8,DeleteOnTermination=true}' \
     --tag-specifications "ResourceType=instance,Tags=[$TAGS]" "ResourceType=volume,Tags=[$TAGS]" --query 'Instances[0].InstanceId'); then
     own_instance "$I2"
@@ -1075,11 +1135,13 @@ stage_compute() {
 import sys, zipfile
 src = ("import time\n\n"
        "def slow(event, context):\n    time.sleep(3)\n\n"
-       "def fail(event, context):\n    time.sleep(30)\n    raise RuntimeError('costhound smoke test: planned failure')\n")
+       "def fail(event, context):\n    time.sleep(180)\n    raise RuntimeError('costhound smoke test: planned failure')\n")
 with zipfile.ZipFile(sys.argv[1], "w") as z:
     z.writestr("smoke.py", src)
 PY
     F1=cs-$SID-timeout F2=cs-$SID-errors
+    LAMBDA_CONC=$(q lambda get-account-settings --query AccountLimit.ConcurrentExecutions 2> /dev/null) || LAMBDA_CONC=""
+    case "$LAMBDA_CONC" in '' | *[!0-9]*) LAMBDA_CONC=1000 ;; esac # unknown: try, and let the 40-minute cap judge
     maybe free "Lambda function $F1" aws lambda delete-function --function-name "$F1"
     if try lambda-x86,lambda-timeouts retry 6 10 q lambda get-function --function-name "$F1" --query Configuration.FunctionName -- \
       aws lambda create-function --function-name "$F1" --runtime python3.12 --architectures x86_64 \
@@ -1097,21 +1159,27 @@ PY
         expect u1 lambda-timeouts "$F1"
       fi
     fi
-    # 200 calls x 30 s x 3008 MB is about 17,600 GB-seconds in a day: about $9 a
-    # month projected (the check's floor is $5, about 113 failed calls), about
-    # $0.30 once, in the free tier. Five at a time they take about 20 minutes:
-    # finish_compute waits for them while the other stages run.
-    maybe free "Lambda function $F2" aws lambda delete-function --function-name "$F2"
-    if try lambda-x86,lambda-errors retry 6 10 q lambda get-function --function-name "$F2" --query Configuration.FunctionName -- \
-      aws lambda create-function --function-name "$F2" --runtime python3.12 --architectures x86_64 \
-      --role "$LRA" --handler smoke.fail --timeout 120 --memory-size 3008 --zip-file "fileb://$ZIP" --tags "costhound-smoke=$RUN" > /dev/null; then
-      track 1 free "Lambda function $F2" aws lambda delete-function --function-name "$F2" -- \
-        q lambda get-function --function-name "$F2" --query Configuration.FunctionName
-      aws lambda wait function-active-v2 --function-name "$F2"
-      aws lambda put-function-event-invoke-config --function-name "$F2" --maximum-retry-attempts 0 > /dev/null
-      expect u1 lambda-x86 "$F2"
-      LAMBDA_T=$(date +%s)
-      if try lambda-errors invoke "$F2" 200; then LAMBDA_F2=$F2; fi
+    # lambda-errors needs $5 a month from the failed calls: at 512 MB (the Free
+    # plan's cap) that is about 19,700 s of them in a day. 112 errors x 180 s is
+    # 20,160 s, about $5.10 a month projected; the 130 calls cost about $0.20
+    # once, in the free tier. The account runs LAMBDA_CONC calls at once: at 20
+    # they take about 17 minutes, at 1,000 about 3. Five at a time (a new
+    # account) would take about 68 minutes, more than the run waits, so the
+    # function isn't made at all there.
+    if [ "$LAMBDA_CONC" -lt 20 ]; then
+      noplant lambda-errors "account Lambda concurrency $LAMBDA_CONC: the \$5 floor needs about 20,000 s of failing calls at 512 MB, about $(((112 * 180 + LAMBDA_CONC * 60 - 1) / (LAMBDA_CONC * 60))) min at $LAMBDA_CONC at once (the run waits at most 40)"
+    else
+      maybe free "Lambda function $F2" aws lambda delete-function --function-name "$F2"
+      if try lambda-errors retry 6 10 q lambda get-function --function-name "$F2" --query Configuration.FunctionName -- \
+        aws lambda create-function --function-name "$F2" --runtime python3.12 --architectures x86_64 \
+        --role "$LRA" --handler smoke.fail --timeout 300 --memory-size 512 --zip-file "fileb://$ZIP" --tags "costhound-smoke=$RUN" > /dev/null; then
+        track 1 free "Lambda function $F2" aws lambda delete-function --function-name "$F2" -- \
+          q lambda get-function --function-name "$F2" --query Configuration.FunctionName
+        aws lambda wait function-active-v2 --function-name "$F2"
+        aws lambda put-function-event-invoke-config --function-name "$F2" --maximum-retry-attempts 0 > /dev/null
+        LAMBDA_T=$(date +%s)
+        if try lambda-errors invoke "$F2" 130; then LAMBDA_F2=$F2; fi
+      fi
     fi
   fi
 
@@ -1119,7 +1187,7 @@ PY
   maybe free "ECS cluster cs-$SID" aws ecs delete-cluster --cluster "cs-$SID"
   maybe free "ECS task definitions of family cs-$SID" note "ecs list-task-definitions --family-prefix cs-$SID, then ecs deregister-task-definition and ecs delete-task-definitions for each"
   maybe billable "ECS service cs-$SID" aws ecs delete-service --cluster "cs-$SID" --service "cs-$SID" --force
-  if try fargate-x86 aws ecs create-cluster --cluster-name "cs-$SID" --tags "key=costhound-smoke,value=$RUN" > /dev/null; then
+  if try fargate-x86 ecs_role && try fargate-x86 aws ecs create-cluster --cluster-name "cs-$SID" --tags "key=costhound-smoke,value=$RUN" > /dev/null; then
     track 2 free "ECS cluster cs-$SID" retrydel 12 10 aws ecs delete-cluster --cluster "cs-$SID" -- \
       q ecs describe-clusters --clusters "cs-$SID" --query "clusters[?status!='INACTIVE'].clusterName"
     TD=$(mk q ecs register-task-definition --family "cs-$SID" --network-mode awsvpc --requires-compatibilities FARGATE --cpu 256 --memory 512 \
@@ -1127,7 +1195,9 @@ PY
       --tags "key=costhound-smoke,value=$RUN" --query taskDefinition.taskDefinitionArn)
     track 2 free "ECS task definition $TD" del_taskdef "$TD" -- \
       q ecs list-task-definitions --family-prefix "cs-$SID" --status ACTIVE --query 'taskDefinitionArns[]'
-    if try fargate-x86 aws ecs create-service --cluster "cs-$SID" --service-name "cs-$SID" --task-definition "$TD" --desired-count 1 \
+    # A service-linked role made a moment ago can't be assumed yet: wait for it.
+    if try fargate-x86 retry_on "Unable to assume the service linked role" 12 10 \
+      aws ecs create-service --cluster "cs-$SID" --service-name "cs-$SID" --task-definition "$TD" --desired-count 1 \
       --launch-type FARGATE --network-configuration "awsvpcConfiguration={subnets=[$SUB1],securityGroups=[$DSG],assignPublicIp=ENABLED}" \
       --tags "key=costhound-smoke,value=$RUN" > /dev/null; then
       track 1 billable "ECS service cs-$SID" aws ecs delete-service --cluster "cs-$SID" --service "cs-$SID" --force -- \
@@ -1193,15 +1263,14 @@ lambda_until() {
   fi
   return 1
 }
-LAMBDA_F2="" LAMBDA_T=0
+LAMBDA_F2="" LAMBDA_T=0 LAMBDA_CONC=1000
 finish_compute() {
-  local left conc
+  local left
   [ -n "$LAMBDA_F2" ] || return 0
   left=$((40 - ($(date +%s) - LAMBDA_T) / 60))
   [ "$left" -gt 1 ] || left=1
-  conc=$(q lambda get-account-settings --query AccountLimit.ConcurrentExecutions 2> /dev/null) || conc="?"
-  log "compute: waiting until $LAMBDA_F2 has failed 120 times ($conc calls at a time; at most $left more minutes)"
-  if lambda_until "$LAMBDA_F2" Errors 120 $((LAMBDA_T - 120)) "$left" 2> /dev/null; then
+  log "compute: waiting until $LAMBDA_F2 has failed 112 times ($LAMBDA_CONC calls at a time; at most $left more minutes)"
+  if lambda_until "$LAMBDA_F2" Errors 112 $((LAMBDA_T - 120)) "$left" 2> /dev/null; then
     expect u1 lambda-errors "$LAMBDA_F2"
   elif [ -n "$LAMBDA_ERR" ]; then
     # CloudWatch itself refused or failed: that is not the account's pace.
@@ -1211,7 +1280,7 @@ finish_compute() {
     # The account's few concurrent calls, and AWS backing off throttled
     # asynchronous calls for up to 5 minutes, set the pace: a shortfall at the
     # cap is the account's limit, not a costhound failure.
-    noplant lambda-errors "account Lambda concurrency $conc: only $LAMBDA_N of 120 errors in 40 min"
+    noplant lambda-errors "account Lambda concurrency $LAMBDA_CONC: only $LAMBDA_N of 112 errors in 40 min"
   fi
 }
 
@@ -1258,7 +1327,7 @@ start_data() {
 }
 
 stage_data() {
-  local B TB RAND BR BRA VB JOB E1 E2 MT K LGI
+  local B TB RAND BR BRA VB E1 E2 MT K LGI
   log "data: secret nobody reads, empty ECR repository"
   maybe billable "secret cs-$SID" aws secretsmanager delete-secret --secret-id "cs-$SID" --force-delete-without-recovery
   maybe free "ECR repository cs-$SID" aws ecr delete-repository --repository-name "cs-$SID" --force
@@ -1330,15 +1399,10 @@ stage_data() {
       VB=$(mk q ec2 create-volume --availability-zone "$AZ1" --size 1 --volume-type gp3 --tag-specifications "ResourceType=volume,Tags=[$TAGS]" --query VolumeId)
       own_volume "$VB"
       aws ec2 wait volume-available --volume-ids "$VB"
-      if JOB=$(try backup-orphans retry 6 10 q backup list-backup-jobs --by-resource-arn "arn:aws:ec2:$R:$ACCOUNT:volume/$VB" --query 'BackupJobs[0].BackupJobId' -- \
-        q backup start-backup-job --backup-vault-name "cs-$SID" --iam-role-arn "$BRA" \
-        --resource-arn "arn:aws:ec2:$R:$ACCOUNT:volume/$VB" --recovery-point-tags "costhound-smoke=$RUN" --query BackupJobId); then
-        undo 1 stop_backup_job "$JOB"
-        if try backup-orphans waitfor 30 COMPLETED q backup describe-backup-job --backup-job-id "$JOB" --query State; then
-          aws ec2 delete-volume --volume-id "$VB"
-          aws ec2 wait volume-deleted --volume-ids "$VB"
-          expect u1 backup-orphans "$VB"
-        fi
+      if backup_volume "$VB" "$BRA"; then
+        aws ec2 delete-volume --volume-id "$VB"
+        aws ec2 wait volume-deleted --volume-ids "$VB"
+        expect u1 backup-orphans "$VB"
       fi
     fi
   fi
@@ -1462,15 +1526,25 @@ finish_data() {
 }
 
 # ---- rds: slow, so it starts first and is waited for last
-PG="" ORPH="" MAZ="" PGV=""
+PG="" ORPH="" MAZ="" PGV="" MAZ_LATER="" RDS_PW=""
+rds_maz() {
+  aws rds create-db-instance --db-instance-identifier "cs-$SID-maz" \
+    --engine postgres --engine-version "$PGV" --db-instance-class db.t4g.micro --allocated-storage 20 --storage-type gp2 \
+    --master-username smoke --master-user-password "$RDS_PW" --backup-retention-period 0 --no-publicly-accessible --multi-az \
+    --tags "Key=env,Value=dev" "Key=costhound-smoke,Value=$RUN" > /dev/null
+}
+# A Free plan account runs two DB instances at once: the PostgreSQL one and the
+# one to snapshot. Then the Multi-AZ one is made once the snapshot's source is
+# deleted, and the read replica (a third) is refused and reported SKIPPED.
 start_rds() {
-  local pw
+  local pw out
   if [ -z "$VPC" ]; then
     noplant "$(stage_list rds)" "no default VPC in $R"
     return 0
   fi
   log "rds (started early): PostgreSQL 14 on db.t3.micro, a db.t4g.micro to snapshot, a Multi-AZ db.t4g.micro tagged env=dev"
   pw=$(rand 12)
+  RDS_PW=$pw
   local d
   for d in pg orph maz rr; do
     maybe billable "RDS instance cs-$SID-$d" aws rds delete-db-instance --db-instance-identifier "cs-$SID-$d" --skip-final-snapshot --delete-automated-backups
@@ -1491,17 +1565,21 @@ start_rds() {
     ORPH=cs-$SID-orph
     own_rds 1 "$ORPH"
   fi
-  if try rds-multiaz-nonprod,idle-rds aws rds create-db-instance --db-instance-identifier "cs-$SID-maz" \
-    --engine postgres --engine-version "$PGV" --db-instance-class db.t4g.micro --allocated-storage 20 --storage-type gp2 \
-    --master-username smoke --master-user-password "$pw" --backup-retention-period 0 --no-publicly-accessible --multi-az \
-    --tags "Key=env,Value=dev" "Key=costhound-smoke,Value=$RUN" > /dev/null; then
+  chk
+  if out=$(mk rds_maz 2>&1); then
+    MAZ=cs-$SID-maz
+    own_rds 1 "$MAZ"
+  elif [ -n "$ORPH" ] && [[ $out == *InstanceQuotaExceeded* ]]; then
+    MAZ_LATER=1
+    say "the account runs only two DB instances at once: the Multi-AZ one is made once $ORPH is deleted"
+  elif try rds-multiaz-nonprod,idle-rds mk rds_maz; then
     MAZ=cs-$SID-maz
     own_rds 1 "$MAZ"
   fi
 }
 finish_rds() {
   local RR=""
-  [ -n "$PG$ORPH$MAZ" ] || return 0
+  [ -n "$PG$ORPH$MAZ$MAZ_LATER" ] || return 0
   if [ -n "$PG" ]; then
     log "rds: waiting for $PG, then its read replica"
     if try rds-graviton,rds-extended-support,idle-rds-replica aws rds wait db-instance-available --db-instance-identifier "$PG"; then
@@ -1529,6 +1607,13 @@ finish_rds() {
           expect u1 rds-orphan-snapshot "$ORPH"
         fi
       fi
+    fi
+  fi
+  if [ -n "$MAZ_LATER" ]; then
+    log "rds: Multi-AZ db.t4g.micro tagged env=dev, now that the account has a free instance slot"
+    if try rds-multiaz-nonprod,idle-rds mk rds_maz; then
+      MAZ=cs-$SID-maz
+      own_rds 1 "$MAZ"
     fi
   fi
   if [ -n "$MAZ" ] && try rds-multiaz-nonprod,idle-rds aws rds wait db-instance-available --db-instance-identifier "$MAZ"; then

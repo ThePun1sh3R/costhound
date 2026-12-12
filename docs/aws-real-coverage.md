@@ -4,10 +4,10 @@ Which AWS checks the real-AWS smoke test (`scripts/real-aws-smoke.sh`) plants an
 
 | Status | Checks |
 |---|---|
-| planted-now | 59 |
+| planted-now | 56 |
 | planted-aged | 36 |
 | too-expensive | 5 |
-| blocked-by-free-plan | 38 |
+| blocked-by-free-plan | 41 |
 | cannot-plant-purchase | 4 |
 | covered-only-by-moto-e2e | 3 |
 | other | 5 |
@@ -33,22 +33,22 @@ Without `--yes` (or `SMOKE_CONFIRM=yes`) it checks the account ID, prints the pl
 
 | Stage | Must find | Soft (u0) | $/hour | One-off | Minutes alone |
 |---|---|---|---|---|---|
-| core | u1: stopped-instance, unattached-ebs, old-snapshots, idle-ip, log-retention, idle-load-balancer, nat-no-s3-endpoint (old-instance-type and gp2-to-gp3 on a t2.micro when the account allows one). u0: nat-no-routes. Then the fix bundle (when the signing key is on the machine) deletes the disk, the IP and the load balancer through costhound's own apply.sh scripts | cost-hub (u1, account state) | 0.09 | 0 | 20 |
+| core | u1: stopped-instance, unattached-ebs, old-snapshots, idle-ip, log-retention, idle-load-balancer, nat-no-s3-endpoint (old-instance-type and gp2-to-gp3 on a t2.micro where the region and plan allow one). u0: nat-no-routes. Then the fix bundle (when the signing key is on the machine) deletes the disk, the IP and the load balancer through costhound's own apply.sh scripts | cost-hub (u1, account state) | 0.09 | 0 | 20 |
 | network | u1: paid-s3-endpoint, idle-classic-lb, flow-logs-duplicate, waf-unused-web-acl, r53-unused-health-check, empty-hosted-zone | endpoint-extra-zones, idle-endpoint, idle-nat, quiet-classic-lb | 0.17 | 0 | 35 |
-| compute | u1: ec2-graviton, gp2-to-gp3, public-ipv4-in-use, ec2-detailed-monitoring, piops-to-gp3, spot-candidate-nonprod, lambda-timeouts, lambda-errors, lambda-x86, fargate-x86, unused-ami | idle-ec2, idle-attached-ebs | 0.07 | 0.30 (Lambda, inside its free tier) | 55 |
+| compute | u1: ec2-graviton, gp2-to-gp3, public-ipv4-in-use, ec2-detailed-monitoring, spot-candidate-nonprod, lambda-timeouts, lambda-x86, fargate-x86, unused-ami (piops-to-gp3 and lambda-errors where the account allows them) | idle-ec2, idle-attached-ebs | 0.07 | 0.20 (Lambda, where the account runs 20 calls at once; inside its free tier) | 45 |
 | data | u1: custom-metrics, unused-secret, ecr-cleanup, s3-abort-mpu, s3-versions-no-expiry, dynamodb-no-autoscaling, backup-orphans, efs-no-mount-targets, disabled-kms-key, cloudtrail-duplicate, log-ingest, lightsail-waste, api-cache-unused, elasticache-extended-support, elasticache-redis-to-valkey | idle-dynamodb, dynamodb-table-class, idle-efs, idle-elasticache | 0.12 | 0.05 (custom metrics) | 40 |
-| rds | u1: rds-graviton, rds-extended-support, rds-orphan-snapshot, rds-multiaz-nonprod | idle-rds, idle-rds-replica | 0.10 | 0 | 60 |
+| rds | u1: rds-graviton, rds-extended-support, rds-orphan-snapshot, rds-multiaz-nonprod | idle-rds (idle-rds-replica where a third instance is allowed) | 0.10 | 0 | 75 |
 | eks | u1: empty-eks-cluster | - | 0.10 | 0 | 35 |
 | search | u1: opensearch-extended-support | idle-opensearch | 0.09 | 0 | 55 |
 
-`--stage all`: 59 checks (46 must be found, 13 soft), about 90 minutes and about $1.46 at list price; the typical worst case, when every wait runs long, is about $2.35 (an estimate, not a cap). The slow stages (rds, eks, search) are created first and waited for last, so they overlap.
+`--stage all`: 56 checks (44 must be found, 12 soft), plus 4 that a Free plan account refuses and the run reports SKIPPED (old-instance-type, piops-to-gp3, lambda-errors, idle-rds-replica); about 105 minutes and about $1.55 at list price; the typical worst case, when every wait runs long, is about $2.58 (an estimate, not a cap). The slow stages (rds, eks, search) are created first and waited for last, so they overlap.
 
-Compute takes longer than its resources suggest: a new account runs only 5 Lambda calls at once, so the 110 short calls finish before the 200 failing ones start, and those run about 20 minutes. The run polls CloudWatch until the first function has 100 calls and the second 120 errors (lambda-errors needs about 113 for its $5 floor), at most 40 minutes, while the other stages go on. AWS also backs off throttled asynchronous calls for up to 5 minutes, so the pace isn't known in advance: when the errors are still short of 120 at 40 minutes, lambda-errors is SKIPPED with the account's concurrency and the count, not failed.
+Lambda on a Free plan account: a function gets at most 512 MB and the account runs 5 calls at once. lambda-errors needs its failed calls to cost $5 a month, about 20,000 s of them at 512 MB, which takes about 68 minutes five at a time; so compute makes the failing function only where the account runs 20 or more calls at once (130 calls of 180 s, then it waits for 112 errors, at most 40 minutes; still short then, it is SKIPPED with the count). The timeout function (110 calls of 1 s) proves lambda-timeouts and lambda-x86 on any plan. RDS on a Free plan account: two DB instances at once. The PostgreSQL one and the one to snapshot start first; once the snapshot's source is deleted, the Multi-AZ one is made, so rds takes about 75 minutes; the read replica would be a third and is reported SKIPPED.
 
 - **u0 / u1**: the scan that judges the check. u0 runs with `-usage-days 0`, so the idle checks judge minutes-old resources; u1 runs with `-usage-days 1`, so fresh resources are too young for the idle checks and the checks those would take over are judged instead. Both scans pass `-no-cost-explorer` (no $0.01 Cost Explorer requests) and `-no-history`.
 - **Soft**: the check needs CloudWatch's first datapoints for a resource minutes old. The u0 scan is retried (6 tries, 150 s apart, when a stage with soft checks runs); one still not seen is reported as NOT SEEN with the reason, not as a failure.
 - **SKIPPED**: when the account's plan, a quota or the region refuses a create, the run names the checks and AWS's answer and goes on. The Free plan refuses a paid-only service with an AccessDenied that names a service control policy; that counts as the plan. Any other error, a bad request (ValidationException, InvalidParameter) or any other AccessDenied included, is SKIPPED (ERROR) and fails the run.
-- **Result**: SMOKE PASS when every must-find of the chosen stages was found. SMOKE PASS (partial: N of 46 must-finds proven, M skipped) when something was skipped or a soft check wasn't seen, with the list. SMOKE FAIL when a planted resource is missing, a scan never gave a usable report (broken JSON or the wrong plan on its last try), a planted resource has no result, a step errored, or nothing was found at all.
+- **Result**: SMOKE PASS when every must-find of the chosen stages was found. SMOKE PASS (partial: N of 44 must-finds proven, M skipped) when something was skipped or a soft check wasn't seen, with the list. SMOKE FAIL when a planted resource is missing, a scan never gave a usable report (broken JSON or the wrong plan on its last try), a planted resource has no result, a step errored, or nothing was found at all.
 - **Cleanup**: on success, failure, Ctrl-C, TERM or a closed terminal, everything the run created is deleted, with retries. A create that is running when you press Ctrl-C, send TERM or close the terminal finishes first, so what it made is deleted too; once the cleanup starts, Ctrl-C can't stop it. Its output also goes to `.e2e/real-cleanup.log`, so a closed terminal or pipe loses nothing.
 - **Proof**: AWS is asked three ways whether anything is left: each tracked resource by its ID; by name what the tag index can't show (IAM roles, Lightsail, and Route 53 and S3 before their tags are on); and everything carrying the run's tag (EC2 by state, the rest through the Resource Groups Tagging API, in the region and in us-east-1; when the run stopped less than 2 minutes after a create, an empty answer is asked again, and an ARN is taken as already checked only when it holds the exact ID or name of a tracked resource). Anything left is printed with the command that deletes it, and `.e2e/real-undo-<run>.txt` lists everything the run made or was about to make. Free leftovers are named: the custom metrics (CloudWatch has no delete; they expire), the KMS key (7 days pending deletion, not billed), service-linked roles AWS makes on first use, and the default RDS and ElastiCache subnet groups.
 
@@ -60,24 +60,24 @@ Compute takes longer than its resources suggest: a new account runs only 5 Lambd
 | `stopped-instance` | free | planted-now | core, u1: t3.micro launched, then stopped | e2e-bundle.sh, e2e-moto.sh, e2e-pro29x.sh |
 | `idle-ip` | free | planted-now | core, u1: Elastic IP attached to nothing | e2e-bundle.sh, e2e-moto.sh, e2e-pro29n.sh |
 | `old-snapshots` | free | planted-now | core, u1: snapshot of a 1 GiB volume that is then deleted (`-snapshot-age 0`) | e2e-bundle.sh, e2e-moto.sh, e2e-pro30a.sh |
-| `gp2-to-gp3` | free | planted-now | compute, u1: gp2 root disk of the running t3.micro. core also tries a t2.micro, whose gp2 root it expects too; the Free plan refuses that launch, so it is reported SKIPPED | e2e-bundle.sh, e2e-moto.sh, e2e-pro29n.sh, e2e-pro29p.sh, e2e-pro29q.sh, e2e-pro29t.sh, e2e-pro29y.sh, e2e-pro30a.sh, e2e-pro30b.sh, e2e-pro30c.sh |
+| `gp2-to-gp3` | free | planted-now | compute, u1: gp2 root disk of the running t3.micro. core's t2.micro root counts too where the region and plan allow a t2; the Free plan refuses that launch and eu-north-1 offers no t2 | e2e-bundle.sh, e2e-moto.sh, e2e-pro29n.sh, e2e-pro29p.sh, e2e-pro29q.sh, e2e-pro29t.sh, e2e-pro29y.sh, e2e-pro30a.sh, e2e-pro30b.sh, e2e-pro30c.sh |
 | `log-retention` | free | planted-now | core, u1: log group with no retention | e2e-bundle.sh, e2e-moto.sh, e2e-pro29u.sh |
 | `idle-load-balancer` | free | planted-now | core, u1: ALB with a listener and an empty target group | e2e-bundle.sh, e2e-moto.sh |
 | `nat-no-s3-endpoint` | free | planted-now | core, u1: NAT gateway in the default VPC, which has no S3 gateway endpoint | e2e-bundle.sh, e2e-moto.sh |
 | `old-instance-type` | free | blocked-by-free-plan | the Free plan launches only Free Tier types (t3/t4g micro and small, c7i-flex.large, m7i-flex.large). core still tries a t2.micro and reports it SKIPPED with AWS's answer; eu-north-1 offers no t2/m4/c4/r4 anyway | e2e-bundle.sh, e2e-moto.sh, e2e-pro29t.sh, e2e-pro29x.sh, e2e-pro30a.sh, e2e-pro30c.sh |
 | `ec2-graviton` | free | planted-now | compute, u1: running t3.micro (x86); in u0 idle-ec2 may take it, so it is judged in u1 | e2e-moto.sh, e2e-pro29p.sh, e2e-pro29x.sh, e2e-pro29y.sh, e2e-pro30a.sh, e2e-pro30c.sh |
 | `idle-accelerator` | free | blocked-by-free-plan | Global Accelerator is not in the Free plan; it also needs a day of age | e2e-moto.sh, e2e-pro30a.sh |
-| `piops-to-gp3` | free | planted-now | compute, u1: 4 GiB io1 data disk with 100 IOPS, attached to the running t3.micro | e2e-bundle.sh, e2e-moto.sh, e2e-pro29q.sh |
+| `piops-to-gp3` | free | blocked-by-free-plan | the Free plan refuses io1 ("not eligible for Free Tier"). compute still tries a 4 GiB io1 data disk with 100 IOPS on the running t3.micro and expects it where the plan allows; on the Free plan it is reported SKIPPED | e2e-bundle.sh, e2e-moto.sh, e2e-pro29q.sh |
 | `io1-to-io2` | free | too-expensive | needs an io1 Multi-Attach volume of about 32,000 IOPS: $0.0684 per IOPS-month and $0.1311 per GB-month in eu-north-1 come to about $3.10 an hour | e2e-bundle.sh, e2e-moto.sh |
 | `unused-secret` | free | planted-now | data, u1: Secrets Manager secret never read (`-secret-days 0`) | e2e-bundle.sh, e2e-moto.sh |
 | `ecr-cleanup` | free | planted-now | data, u1: empty ECR repository with no lifecycle policy | e2e-bundle.sh, e2e-moto.sh |
-| `lambda-x86` | free | planted-now | compute, u1: two Python functions on x86_64 (the same ones as lambda-errors and lambda-timeouts) | e2e-moto.sh |
+| `lambda-x86` | free | planted-now | compute, u1: the Python function on x86_64 that times out (the same one as lambda-timeouts) | e2e-moto.sh |
 | `s3-abort-mpu` | free | planted-now | data, u1: bucket with no lifecycle rule for incomplete multipart uploads | e2e-bundle.sh, e2e-moto.sh |
 | `paid-s3-endpoint` | free | planted-now | network, u1: S3 interface endpoint in one subnet of the network stage's own VPC, which has no S3 gateway endpoint | e2e-bundle.sh, e2e-moto.sh |
 | `old-cache-nodes` | free | other | eu-north-1 offers no previous-generation node type (cache.t2, m3, m4, r3, r4 have no price there); costhound's moto e2e covers it | e2e-moto.sh |
 | `dynamodb-no-autoscaling` | free | planted-now | data, u1: provisioned table at 1 read and 11 write units (over the check's $5 a month floor), no auto scaling, read and written so idle-dynamodb doesn't take it | e2e-bundle.sh, e2e-moto.sh |
 | `fast-snapshot-restore` | free | too-expensive | $0.784 per AZ-hour in eu-north-1, billed for at least an hour | e2e-pro30a.sh |
-| `backup-orphans` | free | planted-now | data, u1: AWS Backup job of a 1 GiB volume, then the volume is deleted, so the recovery point's source is gone | e2e-moto.sh, e2e-pro29p.sh |
+| `backup-orphans` | free | planted-now | data, u1: AWS Backup job of a 1 GiB volume, then the volume is deleted, so the recovery point's source is gone. A job that fails because IAM hasn't spread the new role's policy yet is started again (up to 5 jobs) | e2e-moto.sh, e2e-pro29p.sh |
 | `efs-no-mount-targets` | free | planted-now | data, u1: EFS file system with no mount target (provisioned at 1 MiB/s, $6 a month, so it costs more than the $0.50 floor) | e2e-pro29g.sh |
 | `unused-ami` | free | planted-now | compute, u1: AMI registered from a snapshot of a blank 1 GiB volume, never launched | e2e-moto.sh |
 | `idle-dedicated-host` | free | blocked-by-free-plan | the Free plan denies ec2:AllocateHosts (a host also costs dollars an hour) | e2e-bundle.sh, e2e-moto.sh |
@@ -118,14 +118,14 @@ Compute takes longer than its resources suggest: a new account runs only 5 Lambd
 | `dynamodb-table-class` | pro | planted-now | data, u0: provisioned table created as Standard-IA at 45 write units, read and written: Standard capacity is 20% cheaper, about $5.80 a month (floors $5 and 15%). Soft: needs its first ConsumedCapacity datapoints, and AWS must not count the creation as a class change (the check waits 30 days after one; then it is planted-aged, 30 days) | e2e-pro29e.sh, e2e-pro29l.sh |
 | `dynamodb-autoscaling-floor` | pro | planted-aged | 15 days: provisioned table with auto scaling whose minimum sits $10 a month above what it uses | e2e-pro29e.sh, e2e-pro29q.sh |
 | `quiet-accelerator` | pro | blocked-by-free-plan | Global Accelerator is not in the Free plan | e2e-pro29w.sh, e2e-pro30a.sh |
-| `lambda-errors` | pro | planted-now | compute, u1: 3008 MB function that sleeps 30 s and then fails, called 200 times asynchronously with retries off; the run waits for 120 errors (about 113 reach the $5 floor), at most 40 minutes; short of that it is SKIPPED as the account's Lambda concurrency: about 17,600 GB-seconds in a day, about $9 a month projected; about $0.30 once, inside the Lambda free tier | e2e-pro29j.sh |
+| `lambda-errors` | pro | blocked-by-free-plan | the Free plan caps a function at 512 MB and a new account runs 5 calls at once: crossing the check's $5 floor at 512 MB takes about 20,000 s of failing calls, about 68 minutes, longer than the run waits (40). Where the account runs 20 or more calls at once, compute plants it: a 512 MB x86 function that sleeps 180 s and then fails, called 130 times asynchronously with retries off; the run waits for 112 errors (about $5.10 a month projected; about $0.20 once, inside the Lambda free tier). Otherwise it is reported SKIPPED with the account's concurrency | e2e-pro29j.sh |
 | `lambda-timeouts` | pro | planted-now | compute, u1: 128 MB function with a 1 s timeout that sleeps 3 s, called 110 times; the run waits for 100 calls in CloudWatch (the check needs 100 or more, p90 duration at the timeout) | e2e-pro29j.sh |
 | `idle-provisioned-concurrency` | pro | planted-aged | 1 day: provisioned concurrency of 1 on a 128 MB alias that nobody calls (about $0.05 a day) | e2e-moto.sh, e2e-pro29j.sh |
 | `aurora-serverless-pause` | pro | planted-aged | 14 days: Aurora Serverless v2 with a 0.5 ACU minimum, idle | e2e-moto.sh, e2e-pro30b.sh, e2e-pro30e.sh |
 | `idle-ecs-service` | pro | planted-aged | 16 days: Fargate service behind an ALB target group with no requests | e2e-bundle.sh, e2e-moto.sh, e2e-pro30e.sh |
 | `ecs-cluster-overprovisioned` | pro | planted-aged | 15 days: three EC2 container instances of one type with little reserved | e2e-pro29l.sh |
 | `fargate-oversized` | pro | planted-aged | 1 day after the service's deployment: 512 CPU / 1024 MB task that idles | e2e-pro29l.sh |
-| `fargate-x86` | pro | planted-now | compute, u1: Fargate service, 256 CPU / 512 MB, x86, one task with a public IP in the default VPC, no load balancer | e2e-pro29l.sh |
+| `fargate-x86` | pro | planted-now | compute, u1: Fargate service, 256 CPU / 512 MB, x86, one task with a public IP in the default VPC, no load balancer. The run makes the ECS service-linked role when the account has none (free, kept) and retries the service while the new role can't be assumed yet | e2e-pro29l.sh |
 | `elasticache-oversized` | pro | planted-aged | 31 days: a non-burstable node (cache.t* is left out by design) with real traffic | e2e-pro29h.sh |
 | `elasticache-redis-to-valkey` | pro | planted-now | data, u1: the Redis 6.2 node (in u0 idle-elasticache may take it) | e2e-pro29h.sh |
 | `rds-oversized` | pro | planted-aged | 2 days (across a UTC midnight): a non-burstable class such as db.m5.xlarge with one client connection a day | e2e-pro29d.sh, e2e-pro30b.sh |
@@ -169,8 +169,8 @@ Compute takes longer than its resources suggest: a new account runs only 5 Lambd
 | `idle-msk` | pro | blocked-by-free-plan | MSK is not in the Free plan | e2e-pro29m.sh |
 | `idle-client-vpn` | pro | blocked-by-free-plan | the Free plan denies Client VPN | e2e-pro29w.sh |
 | `vpn-tunnels-down` | pro | blocked-by-free-plan | the Free plan denies Site-to-Site VPN | e2e-moto.sh, e2e-pro29k.sh |
-| `idle-rds` | pro | planted-now | rds, u0: the Multi-AZ db.t4g.micro, nothing connected (the PostgreSQL 14 database has a replica, so idle-rds leaves it out). Soft: needs its first DatabaseConnections datapoints | e2e-pro29d.sh, e2e-pro29i.sh, e2e-pro29n.sh, e2e-pro30b.sh |
-| `idle-rds-replica` | pro | planted-now | rds, u0: read replica of the PostgreSQL 14 database, nothing connected. Soft: needs its first DatabaseConnections datapoints | e2e-pro29i.sh |
+| `idle-rds` | pro | planted-now | rds, u0: the Multi-AZ db.t4g.micro, nothing connected (where the account allows a replica, the PostgreSQL 14 database has one, so idle-rds leaves it out). Soft: needs its first DatabaseConnections datapoints | e2e-pro29d.sh, e2e-pro29i.sh, e2e-pro29n.sh, e2e-pro30b.sh |
+| `idle-rds-replica` | pro | blocked-by-free-plan | a Free plan account runs two DB instances at once and the replica would be a third (the PostgreSQL one stays; the snapshot's source, then the Multi-AZ one, take the other slot). rds still tries a read replica of the PostgreSQL 14 database and expects it at u0 (soft) where a third instance is allowed; on the Free plan it is reported SKIPPED | e2e-pro29i.sh |
 | `idle-db-cluster` | pro | planted-aged | 1 day: Aurora cluster with one db.t4g.medium writer and no connections | e2e-pro29i.sh, e2e-pro30b.sh |
 | `aurora-storage-config` | pro | planted-aged | 2 days: Aurora cluster with a connection and enough I/O or instance cost for a $20 a month change | e2e-pro29d.sh, e2e-pro30b.sh |
 | `quiet-classic-lb` | pro | planted-now | network, u0: internal Classic Load Balancer with one healthy instance and no requests. Soft: needs its first HealthyHostCount datapoint | e2e-pro29k.sh |
@@ -193,7 +193,7 @@ Compute takes longer than its resources suggest: a new account runs only 5 Lambd
 | `idle-mwaa` | pro | blocked-by-free-plan | MWAA is not in the Free plan | e2e-pro29v.sh |
 | `redshift-orphan-snapshot` | pro | blocked-by-free-plan | Redshift is not in the Free plan; it also needs 30 days | e2e-pro29m.sh, e2e-pro30c.sh |
 | `waf-unused-web-acl` | pro | planted-now | network, u1: regional web ACL with no rules, attached to nothing ($5 a month prorated) | e2e-moto.sh, e2e-pro29n.sh |
-| `rds-multiaz-nonprod` | pro | planted-now | rds, u1: Multi-AZ db.t4g.micro tagged env=dev | e2e-pro29d.sh, e2e-pro30b.sh |
+| `rds-multiaz-nonprod` | pro | planted-now | rds, u1: Multi-AZ db.t4g.micro tagged env=dev. A Free plan account runs two DB instances at once, so there it is made once the snapshot's source is deleted | e2e-pro29d.sh, e2e-pro30b.sh |
 | `burstable-surplus-credits` | pro | planted-aged | 8 days: t3.small in unlimited mode burning CPU above baseline every day | e2e-moto.sh, e2e-pro29f.sh |
 | `workspace-billing-mode` | pro | blocked-by-free-plan | WorkSpaces is not in the Free plan; it also needs 14 days of use and -usage-days 14 | e2e-pro29r.sh |
 | `log-ingest` | pro | planted-now | data, u1: log group with a few events (the check needs -usage-days 1 or more) | e2e-pro29u.sh |
