@@ -12,4 +12,12 @@ Real-AWS smoke test, on an account you own. It creates tiny tagged waste for abo
 make build && scripts/real-aws-smoke.sh <profile> <account-id>
 ```
 
+Real-GCP smoke test, on a project you own. It creates small labelled waste (a few cents to under 50 cents, by stage), scans it, checks every planted resource was found, then deletes it all, even if a step fails. It uses only the gcloud login in `~/.config/gcloud-costhound` and refuses to start with any other, and it only prints the plan and the cost until `COSTHOUND_SMOKE_CONFIRM` names the project:
+
+```
+make build && COSTHOUND_SMOKE_CONFIRM=<project-id> scripts/real-gcp-smoke.sh <project-id> --stage compute   # or sql, gke, all
+```
+
+`--aged` plants what only counts after days and leaves it running (about $0.31 a day); `--check-aged` scans it later and deletes it. Which of the 86 GCP checks a real project can prove, and why the rest can't: [gcp-real-coverage.md](gcp-real-coverage.md).
+
 How a scan scales with the size of the account (API calls, CloudWatch metrics, memory), measured on moto with `scripts/scale-moto.sh`: [dev/scale.md](dev/scale.md).
