@@ -187,9 +187,10 @@ type Report struct {
 	// cost-cliff calendar holds. Not in the JSON.
 	FixScriptable int `json:"-"`
 	CalendarDates int `json:"-"`
-	// FreeIncomplete is set when the free scan hit the shared deadline before
-	// any -pro-preview Pro scan. Drives the "report below is incomplete" line;
-	// not saved.
+	// FreeIncomplete is set when the -timeout deadline or a Ctrl-C (SIGINT,
+	// SIGTERM) cut the scan, before any -pro-preview Pro scan. Drives the
+	// "report below is incomplete" line and makes the CI gates refuse; not
+	// saved.
 	FreeIncomplete bool `json:"-"`
 }
 

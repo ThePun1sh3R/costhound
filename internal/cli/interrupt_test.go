@@ -23,16 +23,21 @@ import (
 
 // fakeSignals stands in for the OS: send hands a signal to the watcher that
 // listens, and exits records the code a second signal would have exited with.
+// Its clock moves two gaps on at each reading, so signals sent one after the
+// other count as two Ctrl-Cs, unless setClock holds it.
 type fakeSignals struct {
 	mu    sync.Mutex
 	c     chan<- os.Signal
 	exits chan int
+	now   time.Time      // the next clock reading
+	step  time.Duration  // how far the clock moves after a reading
+	reads chan time.Time // every clock reading
 }
 
 func installFakeSignals(t *testing.T) *fakeSignals {
 	t.Helper()
-	f := &fakeSignals{exits: make(chan int, 4)}
-	oldNotify, oldExit := notifySignals, exitNow
+	f := &fakeSignals{exits: make(chan int, 4), now: time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC), step: 2 * doubleSignalGap, reads: make(chan time.Time, 16)}
+	oldNotify, oldExit, oldClock := notifySignals, exitNow, signalClock
 	notifySignals = func(c chan<- os.Signal) func() {
 		f.mu.Lock()
 		f.c = c
@@ -46,8 +51,36 @@ func installFakeSignals(t *testing.T) *fakeSignals {
 		}
 	}
 	exitNow = func(code int) { f.exits <- code }
-	t.Cleanup(func() { notifySignals, exitNow = oldNotify, oldExit })
+	signalClock = func() time.Time {
+		f.mu.Lock()
+		at := f.now
+		f.now = f.now.Add(f.step)
+		f.mu.Unlock()
+		select {
+		case f.reads <- at:
+		default:
+		}
+		return at
+	}
+	t.Cleanup(func() { notifySignals, exitNow, signalClock = oldNotify, oldExit, oldClock })
 	return f
+}
+
+// setClock stops the clock at at.
+func (f *fakeSignals) setClock(at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now, f.step = at, 0
+}
+
+// clockRead waits until the watcher has read the clock for a signal.
+func (f *fakeSignals) clockRead(t *testing.T) {
+	t.Helper()
+	select {
+	case <-f.reads:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watcher did not time the signal")
+	}
 }
 
 func (f *fakeSignals) listening() bool {
@@ -88,6 +121,10 @@ func TestWatchInterruptFirstSignalCancelsSecondExits(t *testing.T) {
 		if !interrupted(ctx) || stoppedEarly(ctx) != "interrupted" || !errors.Is(ctx.Err(), context.Canceled) {
 			t.Fatalf("%v: cause=%v err=%v", tc.sig, context.Cause(ctx), ctx.Err())
 		}
+		// The run ends with the signal's code, whatever it would return.
+		if exitAfter(ctx, 0) != tc.code || exitAfter(ctx, 3) != tc.code {
+			t.Fatalf("%v: exitAfter %d/%d, want %d", tc.sig, exitAfter(ctx, 0), exitAfter(ctx, 3), tc.code)
+		}
 		select {
 		case code := <-sigs.exits:
 			t.Fatalf("%v: the first signal exited %d", tc.sig, code)
@@ -123,7 +160,7 @@ func TestWatchInterruptStopWithoutSignal(t *testing.T) {
 		t.Fatal("the scan must listen for Ctrl-C")
 	}
 	stop()
-	if ctx.Err() != nil || stderr.Len() != 0 || sigs.listening() {
+	if ctx.Err() != nil || stderr.Len() != 0 || sigs.listening() || exitAfter(ctx, 3) != 3 {
 		t.Fatalf("stop without a signal: err=%v stderr=%q listening=%v", ctx.Err(), stderr.String(), sigs.listening())
 	}
 
@@ -133,8 +170,43 @@ func TestWatchInterruptStopWithoutSignal(t *testing.T) {
 	ctx, stop = watchInterrupt(past, &stderr, "costhound")
 	defer stop()
 	<-ctx.Done()
-	if interrupted(ctx) || stoppedEarly(ctx) != "timed out" {
+	if interrupted(ctx) || stoppedEarly(ctx) != "timed out" || exitAfter(ctx, 0) != 0 || exitAfter(ctx, 1) != 1 {
 		t.Fatalf("deadline: cause=%v", context.Cause(ctx))
+	}
+}
+
+// One Ctrl-C that reaches costhound twice (the terminal sends it to a
+// wrapper too, which passes it on) is one: the report still prints. A real
+// second one, a second or more later, quits at once.
+func TestWatchInterruptIgnoresADoubledSignal(t *testing.T) {
+	sigs := installFakeSignals(t)
+	t0 := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	sigs.setClock(t0)
+	var stderr lockedBuffer
+	ctx, stop := watchInterrupt(context.Background(), &stderr, "costhound")
+	defer stop()
+	sigs.send(t, os.Interrupt)
+	sigs.clockRead(t)
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first signal did not cancel the scan")
+	}
+	sigs.setClock(t0.Add(300 * time.Millisecond))
+	sigs.send(t, os.Interrupt)
+	sigs.clockRead(t)
+	sigs.setClock(t0.Add(doubleSignalGap + 500*time.Millisecond))
+	sigs.send(t, syscall.SIGTERM)
+	select {
+	case code := <-sigs.exits:
+		if code != 143 {
+			t.Fatalf("exit %d: the doubled Ctrl-C quit; want the later SIGTERM's 143", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the signal after the gap did not exit")
+	}
+	if n := strings.Count(stderr.String(), "interrupted again"); n != 1 || exitAfter(ctx, 0) != 130 {
+		t.Fatalf("%d quit lines, exitAfter %d; stderr:\n%s", n, exitAfter(ctx, 0), stderr.String())
 	}
 }
 
@@ -142,9 +214,10 @@ func TestWatchInterruptStopWithoutSignal(t *testing.T) {
 // account 111122223333, which has three buckets in eu-west-1 with no
 // lifecycle rules. holdLifecycle makes lifecycle reads wait.
 type awsScanStub struct {
-	mu     sync.Mutex
-	held   *heldReads    // nil: every read answers at once
-	closed chan struct{} // closed when the test ends
+	mu      sync.Mutex
+	held    *heldReads    // nil: every read answers at once
+	regions *heldReads    // set: the region listing waits
+	closed  chan struct{} // closed when the test ends
 }
 
 // heldReads are the lifecycle reads of one bucket (every bucket when
@@ -192,9 +265,29 @@ func (s *awsScanStub) holdLifecycle(bucket string) *heldReads {
 	return h
 }
 
+// holdRegionList makes the next scan's region listing wait.
+func (s *awsScanStub) holdRegionList() *heldReads {
+	h := &heldReads{reached: make(chan struct{}), released: make(chan struct{})}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.regions = h
+	return h
+}
+
 func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	q := r.URL.Query()
+	s.mu.Lock()
+	regions := s.regions
+	s.mu.Unlock()
+	if regions != nil && strings.Contains(string(body), "Action=DescribeRegions") {
+		regions.once.Do(func() { close(regions.reached) })
+		select {
+		case <-r.Context().Done():
+		case <-s.closed:
+		}
+		return
+	}
 	switch {
 	case strings.Contains(string(body)+r.URL.RawQuery, "Action=GetCallerIdentity"):
 		w.Header().Set("Content-Type", "text/xml")
@@ -352,7 +445,8 @@ var awsStubScanArgs = []string{"-regions", "eu-west-1", "-json", "-no-history", 
 
 // Ctrl-C during the bucket reads ends the scan like -timeout does: the
 // report prints what was read, the bucket reads it cut short are skips, the
-// stderr line says interrupted, and the exit code is the timeout one.
+// stderr line says interrupted. The exit code is 130, not the timeout's 0:
+// the report is partial.
 func TestAWSScanInterruptPrintsPartialReport(t *testing.T) {
 	stub := startAWSScanStub(t)
 	sigs := installFakeSignals(t)
@@ -375,7 +469,7 @@ func TestAWSScanInterruptPrintsPartialReport(t *testing.T) {
 		t.Fatal("Ctrl-C must end the process again once the scan is done")
 	}
 
-	// The same scan cut by -timeout: same exit code, "timed out" instead.
+	// The same scan cut by -timeout: "timed out" instead, and exit 0 (no gate).
 	held = stub.holdLifecycle("")
 	timedOut := startScan(t, append(awsStubScanArgs, "-timeout", "3s")...)
 	timedOut.await(t, held.reached, "held bucket read")
@@ -386,8 +480,24 @@ func TestAWSScanInterruptPrintsPartialReport(t *testing.T) {
 	if n := lifecycleSkips(t, tStdout); n != 3 {
 		t.Fatalf("timeout lifecycle skips = %d, want 3", n)
 	}
-	if code != tCode {
-		t.Fatalf("interrupt exit %d, timeout exit %d: they must match", code, tCode)
+	if code != 130 || tCode != 0 {
+		t.Fatalf("interrupt exit %d, timeout exit %d: want 130 and 0", code, tCode)
+	}
+}
+
+// Ctrl-C while the regions are listed says so, not "can't list regions".
+func TestAWSScanInterruptBeforeRegions(t *testing.T) {
+	stub := startAWSScanStub(t)
+	sigs := installFakeSignals(t)
+	held := stub.holdRegionList()
+	run := startScan(t, "-json", "-no-history", "-ignore-file", "none", "-timeout", "1m")
+	run.await(t, held.reached, "region listing")
+	sigs.send(t, os.Interrupt)
+	code, stdout, stderr := run.wait(t)
+	if code != 130 || stdout != "" ||
+		!strings.Contains(stderr, "costhound: interrupted before the regions were listed; nothing was scanned") ||
+		strings.Contains(stderr, "can't list regions") {
+		t.Fatalf("exit %d, stdout %q, stderr:\n%s", code, stdout, stderr)
 	}
 }
 

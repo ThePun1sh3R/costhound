@@ -356,7 +356,7 @@ func runDefault(args []string) int {
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "costhound: %v\n", err)
-		return 1
+		return exitAfter(ctx, 1)
 	}
 	// -pro-preview decides free incompleteness inside scanAccount before the
 	// Pro scan; other paths use the shared deadline after the scan returns.
@@ -437,7 +437,9 @@ func runDefault(args []string) int {
 	} else {
 		rep.Text(os.Stdout, !*noFix)
 	}
-	return teamActions(ctx, rep, *slackHook, *failOver, *failOnNew, *failOnUnowned, *failScope)
+	// A scan cut by Ctrl-C or SIGTERM ends with the signal's code, whatever
+	// the gates say: its report is partial.
+	return exitAfter(ctx, teamActions(ctx, rep, *slackHook, *failOver, *failOnNew, *failOnUnowned, *failScope))
 }
 
 // checkRedactFullPath refuses a -redact-full path that can't be created as a
@@ -843,6 +845,9 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	progress := progressOf(ctx)
 	progress.startAccount()
 	regions, err := pickRegions(ctx, cfg, st.regionsFlag)
+	if err != nil && interrupted(ctx) {
+		return nil, errors.New("interrupted before the regions were listed; nothing was scanned")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("can't list regions (%s); pass -regions to choose them yourself", inventory.ShortError(err))
 	}
