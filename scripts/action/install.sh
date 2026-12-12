@@ -46,10 +46,12 @@ want=$(awk -v a="$asset" '$2 == a || $2 == "*" a { print $1 }' "$dir/SHA256SUMS"
 if [ -z "$want" ]; then
   echo "::error::SHA256SUMS of $tag has no line for $asset"; exit 1
 fi
+# Hash from stdin: on Windows runners RUNNER_TEMP is a backslash path, and
+# sha256sum/shasum put a "\" before the hash when the file name has one.
 if command -v sha256sum >/dev/null 2>&1; then
-  got=$(sha256sum "$dir/$asset" | awk '{print $1}')
+  got=$(sha256sum < "$dir/$asset" | awk '{print $1}')
 else
-  got=$(shasum -a 256 "$dir/$asset" | awk '{print $1}')
+  got=$(shasum -a 256 < "$dir/$asset" | awk '{print $1}')
 fi
 if [ "$got" != "$want" ]; then
   echo "::error::checksum mismatch for $asset (want $want, got $got)"; exit 1
