@@ -12,6 +12,7 @@ func TestIncompleteBanner(t *testing.T) {
 		"":             "",
 		CutTimeout:     "Incomplete scan: stopped by -timeout; the totals cover only what was read.",
 		CutInterrupted: "Incomplete scan: interrupted (Ctrl-C or SIGTERM); the totals cover only what was read.",
+		CutCredentials: "Incomplete scan: the AWS login expired during the scan; the totals cover only what was read.",
 		"other":        "Incomplete scan: the totals cover only what was read.",
 	} {
 		if got := IncompleteBanner(reason); got != want {
@@ -24,7 +25,7 @@ func TestIncompleteBanner(t *testing.T) {
 // show. SetIncomplete sets it and clears it.
 func TestSetIncompleteKeepsOneMark(t *testing.T) {
 	r := sample()
-	for _, reason := range []string{CutTimeout, "", CutInterrupted, ""} {
+	for _, reason := range []string{CutTimeout, "", CutInterrupted, "", CutCredentials, ""} {
 		r.SetIncomplete(reason)
 		if r.Incomplete != reason {
 			t.Fatalf("SetIncomplete(%q): Incomplete %q", reason, r.Incomplete)
@@ -75,7 +76,7 @@ func TestAWSReportMarksACutScan(t *testing.T) {
 		t.Fatalf("a full scan's text has the banner:\n%s", fullText.String())
 	}
 
-	for _, reason := range []string{CutTimeout, CutInterrupted} {
+	for _, reason := range []string{CutTimeout, CutInterrupted, CutCredentials} {
 		t.Run(reason, func(t *testing.T) {
 			cut := sample()
 			cut.SetIncomplete(reason)

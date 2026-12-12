@@ -68,6 +68,13 @@ func TestActionScanScriptMarksACutScan(t *testing.T) {
 				"3 findings (1 without a price), plan: team, exit code 130.\n\n" + table + rows,
 		},
 		{
+			name: "the AWS login expired", cloud: "aws", summary: "totals", rc: "1",
+			report:      `{"incomplete":"credentials",` + findings + `}`,
+			wantOutputs: outputs("1", "103.65", "3") + "incomplete=true\n",
+			wantSummary: "### costhound (aws): incomplete scan (the AWS login expired): $103.65 / month of estimated waste in what was read\n\n" +
+				"3 findings (1 without a price), plan: team, exit code 1.\n\n" + table,
+		},
+		{
 			name: "a reason this script doesn't know", cloud: "azure", summary: "totals", rc: "0",
 			report:      `{"incomplete":"<b>x</b>","plan":"team","total_monthly_usd":0,"findings":[]}`,
 			wantOutputs: outputs("0", "0.00", "0") + "incomplete=true\n",

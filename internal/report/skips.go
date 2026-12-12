@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ThePun1sh3R/costhound/internal/inventory"
+	"github.com/ThePun1sh3R/costhound/internal/runlog"
 )
 
 // Blocked records calls denied in one region that worked in another.
@@ -262,6 +263,20 @@ func (r *Report) skipsForDisplay() []inventory.Skip {
 	return append(slices.Clone(r.Skipped), r.regionDenials...)
 }
 
+// skipsToList are the skips the "Couldn't check" section of the text and
+// HTML report lists. After the AWS login expired mid-scan, the reads that
+// the stop cancelled are the cut the banner already names, not one row
+// each. JSON keeps every skip.
+func (r *Report) skipsToList() []inventory.Skip {
+	skips := r.skipsForDisplay()
+	if r.Incomplete != CutCredentials {
+		return skips
+	}
+	return slices.DeleteFunc(slices.Clone(skips), func(s inventory.Skip) bool {
+		return strings.Contains(s.Error, context.Canceled.Error())
+	})
+}
+
 // blockedSet maps exact blocked region ids ("eu-west-1" or "account/eu-west-1").
 // It does not expand account-prefixed entries to a bare region name: another
 // account's denial in the same AWS region must stay visible.
@@ -355,11 +370,33 @@ func groupKeyError(err string, known []string) string {
 	return out
 }
 
+// apiErrorCode is the code in the AWS SDK's "api error <code>: <message>".
+func apiErrorCode(text string) (string, bool) {
+	_, rest, ok := strings.Cut(text, "api error ")
+	if !ok {
+		return "", false
+	}
+	code, _, ok := strings.Cut(rest, ":")
+	return strings.TrimSpace(code), ok && code != ""
+}
+
+// throttledReason is the phrase for an SDK text whose AWS code is a
+// throttle ("..., api error Throttling: Rate exceeded"): its "https
+// response error" would otherwise read as a network error.
+const throttledReason = "throttled"
+
+// expiredReason is the one row that every read refused because the AWS
+// login expired becomes.
+const expiredReason = "credentials expired during the scan"
+
 // displayReason turns a raw skip error into the short phrase shown in the
 // human report. JSON keeps the original text.
 func displayReason(err string) string {
 	if accessDeniedDisplay[err] {
 		return accessDeniedReason
+	}
+	if code, ok := apiErrorCode(err); ok && runlog.IsThrottledCode(code) {
+		return throttledReason
 	}
 	lower := strings.ToLower(err)
 	switch {
@@ -435,8 +472,9 @@ func whereLabel(rs []string, scanned []string) string {
 // per-resource notes of the same check into one row. Every skip whose
 // account+region is in the blocked set is hidden (blocked regions absorb all
 // reasons). DNS "no such host" that stayed in skipped (unread region / global)
-// shows as a network error. Does not change the JSON skip list beyond what
-// splitSkips already wrote.
+// shows as a network error. The reads refused because the AWS login expired
+// are one row, with their count. Does not change the JSON skip list beyond
+// what splitSkips already wrote.
 func PresentableSkips(regions []string, skipped []inventory.Skip, blocked []Blocked) []SkipRow {
 	blockedExact := blockedSet(blocked)
 	known := knownRegions(regions, blocked)
@@ -449,12 +487,19 @@ func PresentableSkips(regions []string, skipped []inventory.Skip, blocked []Bloc
 	where := map[key][]string{}
 	resources := map[key][]string{}
 	var order []key
+	var expired int
+	var expiredWhere []string
 	for _, s := range skipped {
 		if !isGlobalRegion(s.Region) && blockedExact[s.Region] {
 			continue
 		}
 		place := bareRegion(s.Region)
 		places := []string{place}
+		if runlog.ExpiredCredentialsText(s.Error) {
+			expired++
+			expiredWhere = append(expiredWhere, place)
+			continue
+		}
 		if isGlobalRegion(s.Region) {
 			if named := mentionedRegions(s.Error, known); len(named) > 0 {
 				places = named
@@ -475,8 +520,8 @@ func PresentableSkips(regions []string, skipped []inventory.Skip, blocked []Bloc
 			}
 		}
 		gk := groupKeyError(s.Error, known)
-		if displayReason(gk) == "network error" {
-			gk = "network error" // texts that read the same are one row
+		if reason := displayReason(gk); reason == "network error" || reason == throttledReason {
+			gk = reason // texts that read the same are one row
 		}
 		k := key{what: s.What, err: gk, resource: s.Resource != ""}
 		if _, ok := where[k]; !ok {
@@ -502,7 +547,14 @@ func PresentableSkips(regions []string, skipped []inventory.Skip, blocked []Bloc
 		}
 		return order[i].err < order[j].err
 	})
-	out := make([]SkipRow, 0, len(order))
+	out := make([]SkipRow, 0, len(order)+1)
+	if expired > 0 {
+		what := "1 AWS read"
+		if expired > 1 {
+			what = fmt.Sprintf("%d AWS reads", expired)
+		}
+		out = append(out, SkipRow{What: what, Reason: expiredReason, Where: whereLabel(expiredWhere, scanned)})
+	}
 	for _, k := range order {
 		row := SkipRow{
 			What:   k.what,

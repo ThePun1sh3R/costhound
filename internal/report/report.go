@@ -40,7 +40,7 @@ type Report struct {
 	OrgHub            bool              `json:"org_hub,omitempty"`            // this run read the Organization's Cost Optimization Hub
 	ActiveCommitments map[string]string `json:"active_commitments,omitempty"` // commitment-underused ledger: finding key -> state
 	ScannedAt         time.Time         `json:"scanned_at"`
-	Incomplete        string            `json:"incomplete,omitempty"` // a cut scan: CutTimeout or CutInterrupted (set with SetIncomplete); not in a full scan's JSON
+	Incomplete        string            `json:"incomplete,omitempty"` // a cut scan: CutTimeout, CutInterrupted or CutCredentials (set with SetIncomplete); not in a full scan's JSON
 	Regions           []string          `json:"regions"`
 	TotalMonthlyUSD   float64           `json:"total_monthly_usd"`
 	Findings          []checks.Finding  `json:"findings"`
@@ -188,6 +188,13 @@ type Report struct {
 	// cost-cliff calendar holds. Not in the JSON.
 	FixScriptable int `json:"-"`
 	CalendarDates int `json:"-"`
+	// FreeIncomplete is set when the -timeout deadline, a Ctrl-C (SIGINT,
+	// SIGTERM) or an expired AWS login cut the scan, before any -pro-preview
+	// Pro scan. Drives the "report below is incomplete" line and makes the CI
+	// gates refuse; not saved. In a live scan it is Incomplete != ""
+	// (SetIncomplete sets both); a report read back from JSON has only
+	// Incomplete.
+	FreeIncomplete bool `json:"-"`
 }
 
 // Why a scan stopped before every read finished: the Incomplete field of
@@ -195,12 +202,17 @@ type Report struct {
 const (
 	CutTimeout     = "timeout"     // the -timeout deadline
 	CutInterrupted = "interrupted" // Ctrl-C (SIGINT) or SIGTERM
+	CutCredentials = "credentials" // AWS: the login expired during the scan
 )
 
 // SetIncomplete marks the report as cut short for reason (CutTimeout or
 // CutInterrupted), or as a full scan for "". The one place a scan sets the
 // mark; the stderr line, the outputs and the CI gates all read Incomplete, in
 // a live report and in one decoded from JSON.
+// SetIncomplete marks the report as cut short for reason (CutTimeout,
+// CutInterrupted or CutCredentials), or as a full scan for "". The one place
+// a scan sets Incomplete and FreeIncomplete, so they never disagree in a
+// live report. A report decoded from JSON has only Incomplete: read that one.
 func (r *Report) SetIncomplete(reason string) {
 	r.Incomplete = reason
 }
@@ -215,6 +227,8 @@ func IncompleteBanner(reason string) string {
 		return "Incomplete scan: stopped by -timeout; the totals cover only what was read."
 	case CutInterrupted:
 		return "Incomplete scan: interrupted (Ctrl-C or SIGTERM); the totals cover only what was read."
+	case CutCredentials:
+		return "Incomplete scan: the AWS login expired during the scan; the totals cover only what was read."
 	}
 	return "Incomplete scan: the totals cover only what was read."
 }
@@ -418,7 +432,7 @@ func (r *Report) Text(w io.Writer, showFix bool) {
 
 	r.writeAcks(w)
 	blocked := r.blockedForDisplay()
-	writeSkips(w, r.Regions, r.skipsForDisplay(), blocked)
+	writeSkips(w, r.Regions, r.skipsToList(), blocked)
 	if len(blocked) > 0 {
 		writeBlocked(w, blocked)
 	}

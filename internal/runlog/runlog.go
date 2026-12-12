@@ -71,6 +71,7 @@ type Log struct {
 	n       map[Call]int    // Count unset in the key
 	allowed map[string]bool // opt-in reads this run's flags allow
 	regions map[AccountRegion]RegionActivity
+	expired func() // called when a call fails because the login expired
 }
 
 // New starts a run record with a random ID.
@@ -107,7 +108,24 @@ func (l *Log) handle(ctx context.Context, in middleware.InitializeInput, next mi
 	out, md, err := next.HandleInitialize(ctx, in)
 	c.Outcome = outcome(err)
 	l.add(ctx, c)
+	if err != nil && IsExpiredCredentials(err) {
+		l.mu.Lock()
+		expired := l.expired
+		l.mu.Unlock()
+		if expired != nil {
+			expired()
+		}
+	}
 	return out, md, err
+}
+
+// OnExpiredCredentials calls f each time a call fails because the AWS
+// login expired (see IsExpiredCredentials), so the scan can stop at the
+// first one instead of sending every read that is left to fail the same way.
+func (l *Log) OnExpiredCredentials(f func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.expired = f
 }
 
 func (l *Log) add(ctx context.Context, c Call) {
@@ -267,4 +285,65 @@ func IsDeniedCode(c string) bool {
 func IsThrottledCode(c string) bool {
 	_, ok := retry.DefaultThrottleErrorCodes[c]
 	return ok
+}
+
+// expiredCodes are the error codes of an AWS login that expired: AWS's
+// answer to an expired session token (ExpiredToken in the query and XML
+// APIs, ExpiredTokenException in the JSON ones), and SSO OIDC's answer when
+// the refresh token of an SSO session has run out (InvalidGrantException;
+// costhound calls SSO OIDC only to refresh the login). Not
+// InvalidClientTokenId or UnrecognizedClientException: a region the account
+// hasn't enabled, or a key AWS doesn't know, answers those. Not
+// RequestExpired: a clock that is off answers that.
+var expiredCodes = map[string]bool{
+	"ExpiredToken":          true,
+	"ExpiredTokenException": true,
+	"InvalidGrantException": true,
+}
+
+// expiredTexts are the AWS SDK's own words (lower case) when a login it
+// refreshes during the run has expired; these errors carry no AWS code.
+var expiredTexts = []string{
+	"the sso session has expired or is invalid", // credentials/ssocreds InvalidTokenError: the cached SSO token is past its expiry (or gone)
+	"cached sso token is expired",               // credentials/ssocreds SSOTokenProvider: expired, with no refresh token to renew it
+	"login session has expired",                 // credentials/logincreds (aws login): the refresh was refused as expired
+}
+
+// IsExpiredCredentials reports whether err is a call that failed because
+// the run's AWS login expired: an expired session token, SSO session or
+// aws login session. An error that carries an AWS code is judged by that
+// code alone.
+func IsExpiredCredentials(err error) bool {
+	if err == nil {
+		return false
+	}
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		return expiredCodes[api.ErrorCode()]
+	}
+	return hasExpiredText(err.Error())
+}
+
+// ExpiredCredentialsText is IsExpiredCredentials for the text a report
+// keeps of a failed read: a bare code ("ExpiredTokenException"), a code
+// inside a longer text (whole words only), or the SDK's own words.
+func ExpiredCredentialsText(text string) bool {
+	for _, word := range strings.FieldsFunc(text, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+	}) {
+		if expiredCodes[word] {
+			return true
+		}
+	}
+	return hasExpiredText(text)
+}
+
+func hasExpiredText(text string) bool {
+	low := strings.ToLower(text)
+	for _, t := range expiredTexts {
+		if strings.Contains(low, t) {
+			return true
+		}
+	}
+	return false
 }

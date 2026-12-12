@@ -351,6 +351,9 @@ func runDefault(args []string) int {
 	progress := &scanProgress{}
 	ctx, stopWatch := watchScan(withProgress(ctx, progress), os.Stderr, "costhound", progress, func() int { return sentCalls(run) })
 	defer stopWatch()
+	// The first read refused because the AWS login expired stops the scan
+	// the same way: the reads that are left would all fail like it.
+	ctx = stopOnExpiredLogin(ctx, run)
 
 	var rep *report.Report
 	if *orgMode {
@@ -364,6 +367,10 @@ func runDefault(args []string) int {
 		rep, err = scanAccount(ctx, cfg, account, st)
 	}
 	if err != nil {
+		if at, expired := loginExpired(ctx); expired {
+			fmt.Fprintln(os.Stderr, expiredLoginLine(at.Sub(started).Round(time.Second), loginProfile(*profile)))
+			return 1
+		}
 		fmt.Fprintf(os.Stderr, "costhound: %v\n", err)
 		return exitAfter(ctx, 1)
 	}
@@ -409,6 +416,9 @@ func runDefault(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "costhound: %s during the -creators lookups: findings and totals are complete, creators are not, so the report is marked incomplete%s\n", stoppedEarly(ctx), saved)
 	default:
+	if at, expired := loginExpired(ctx); rep.FreeIncomplete && expired {
+		fmt.Fprintln(os.Stderr, expiredLoginLine(at.Sub(started).Round(time.Second), loginProfile(*profile)))
+	} else if rep.FreeIncomplete {
 		after := timeout.String()
 		if interrupted(ctx) {
 			after = time.Since(started).Round(time.Second).String()

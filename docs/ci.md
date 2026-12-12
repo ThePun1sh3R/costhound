@@ -16,7 +16,7 @@ The [costhound GitHub Action](github-action.md) does the install, checksum check
 
 Unset gates and no webhook → exit 0. A Pro or free key ignores the Team flags (prints a note, still exits 0).
 
-With any gate set, costhound exits **1** when an AWS, Azure or GCP scan hit `-timeout`, after an AWS region, check, account-level read or `-creators` lookup stops at an internal error, when an AWS read failed (below), or when an Azure or GCP scan is incomplete due to unread or failed sources. A scan cut by Ctrl-C or SIGTERM exits 130 (143 after SIGTERM), gates or not.
+With any gate set, costhound exits **1** when an AWS, Azure or GCP scan hit `-timeout`, when the AWS login expired during the scan, after an AWS region, check, account-level read or `-creators` lookup stops at an internal error, when an AWS read failed (below), or when an Azure or GCP scan is incomplete due to unread or failed sources. A scan cut by Ctrl-C or SIGTERM exits 130 (143 after SIGTERM), gates or not.
 
 AWS failed reads: a gate that would pass exits **1** instead when a read was lost, because the waste it would have found is missing. stderr names the first three: `CI gate skipped: N read(s) failed (throttled/network/credentials): ec2:DescribeVolumes in us-east-1, ...; see "Couldn't check" ("skipped" in -json)`.
 
@@ -84,3 +84,5 @@ Tune `-fail-over` / `-fail-on-unowned` and schedule in the copy you commit. Acti
 ## A scan cut short
 
 A scan cut by `-timeout` or a stop signal has `"incomplete": "timeout"` (or `"interrupted"`) in the JSON, and its text, HTML and Slack summary start with an "Incomplete scan" line. With no gate, a scan cut by `-timeout` still exits 0 on all three clouds, so check that field (the [action](github-action.md) sets `incomplete=true`).
+
+If the AWS login expires during a scan (an SSO session or an assumed role's session ran out: `ExpiredToken`, `ExpiredTokenException`), costhound stops at the first read AWS refuses for it instead of reading on into a report of skips. The JSON then has `"incomplete": "credentials"`, the expired reads are one row under "Couldn't check", nothing is saved, and stderr says to log in again (for SSO: `aws sso login --profile <name>`) and rerun. Like a `-timeout` cut it exits 0 with no gate and 1 with one. An invalid key (`InvalidClientTokenId`, `UnrecognizedClientException`), a clock that is off (`RequestExpired`) or a denied read doesn't stop the scan.

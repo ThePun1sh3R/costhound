@@ -113,8 +113,9 @@ func exitAfter(ctx context.Context, code int) int {
 }
 
 // cutReason is the report's incomplete mark for a scan run under ctx:
-// report.CutInterrupted after Ctrl-C or SIGTERM, report.CutTimeout after the
-// -timeout deadline, "" while ctx is live (a full scan).
+// report.CutInterrupted after Ctrl-C or SIGTERM, report.CutCredentials after
+// the AWS login expired, report.CutTimeout after the -timeout deadline, ""
+// while ctx is live (a full scan).
 func cutReason(ctx context.Context) string {
 	switch {
 	case ctx.Err() == nil:
@@ -122,14 +123,20 @@ func cutReason(ctx context.Context) string {
 	case interrupted(ctx):
 		return report.CutInterrupted
 	}
+	if _, expired := loginExpired(ctx); expired {
+		return report.CutCredentials
+	}
 	return report.CutTimeout
 }
 
-// stoppedEarly says how a scan that didn't finish ended: "interrupted" or
-// "timed out".
+// stoppedEarly says how a scan that didn't finish ended: "interrupted",
+// "login expired" or "timed out".
 func stoppedEarly(ctx context.Context) string {
 	if interrupted(ctx) {
 		return "interrupted"
+	}
+	if _, expired := loginExpired(ctx); expired {
+		return "login expired"
 	}
 	return "timed out"
 }
