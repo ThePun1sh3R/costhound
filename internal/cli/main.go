@@ -515,6 +515,43 @@ func pickRegions(ctx context.Context, cfg aws.Config, flagValue string) ([]strin
 	return out, nil
 }
 
+// regionNotEnabled is the skip text of a region named in -regions that the
+// account has not enabled.
+const regionNotEnabled = "region not enabled for this account"
+
+// enabledRegions drops the regions named in -regions that this account has
+// not enabled, each with one skip saying so. Every call there would be
+// refused with a credentials error, which reads like a login that broke
+// mid-scan; with -org and one -regions list, some member accounts have
+// regions the others never turned on. A dropped region is not in the report's
+// regions, so nothing found there earlier is taken for fixed. If the list of
+// enabled regions can't be read (ec2:DescribeRegions denied, say), -regions
+// is taken as given.
+func enabledRegions(ctx context.Context, cfg aws.Config, regions []string) ([]string, []inventory.Skip) {
+	if cfg.Region == "" && len(regions) > 0 {
+		cfg = cfg.Copy()
+		cfg.Region = regions[0]
+	}
+	enabled, err := pickRegions(ctx, cfg, "")
+	if err != nil || len(enabled) == 0 {
+		return regions, nil
+	}
+	var keep, dropped []string
+	var skips []inventory.Skip
+	for _, r := range regions {
+		if slices.Contains(enabled, r) {
+			keep = append(keep, r)
+			continue
+		}
+		dropped = append(dropped, r)
+		skips = append(skips, inventory.Skip{Region: r, What: "ec2:DescribeRegions", Error: regionNotEnabled})
+	}
+	if len(dropped) > 0 {
+		fmt.Fprintf(os.Stderr, "costhound: not scanning %s: %s\n", strings.Join(dropped, ", "), regionNotEnabled)
+	}
+	return keep, skips
+}
+
 // bucketsByRegion holds S3 buckets (listed once per account) per region,
 // plus the skips from listing them.
 type bucketsByRegion struct {
@@ -858,6 +895,10 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 		return nil, fmt.Errorf("can't list regions (%s); pass -regions to choose them yourself", inventory.ShortError(err))
 	}
 	regions = uniqueRegions(regions)
+	var notEnabled []inventory.Skip
+	if st.regionsFlag != "" {
+		regions, notEnabled = enabledRegions(ctx, cfg, regions)
+	}
 	baselines, openRegions, blockedRegions, blockedSkips := probeAccountRegions(ctx, cfg, regions, st.concurrency)
 	scanRegions := inventoryRegions(openRegions, blockedRegions)
 	fmt.Fprintf(os.Stderr, "costhound: scanning account %s in %d region(s)...\n", account, len(scanRegions))
@@ -874,6 +915,7 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, scanRegions, st.o, st.concurrency, buckets, st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, offHoursECS, offHoursEC2, offHoursDBs, natTraffic, baselines)
 	progress.setPhase("account-wide reads")
 	skipped = append(blockedSkips, skipped...)
+	skipped = append(notEnabled, skipped...)
 	findings, skipped, unjudged = accountGlobals(ctx, cfg, regions, st, findings, skipped, unjudged)
 	licPlan := st.plan
 	if licPlan == "" {

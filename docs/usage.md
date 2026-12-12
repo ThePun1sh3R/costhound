@@ -39,7 +39,7 @@ costhound serve                              # Team: local dashboard on http://1
 | Flag | Default | Meaning |
 |---|---|---|
 | `-profile` | | AWS profile to use |
-| `-regions` | all enabled | comma-separated regions |
+| `-regions` | all enabled | comma-separated regions; one the account hasn't enabled is not scanned and listed under "Couldn't check" (with `-org`, per account) |
 | `-check` | off | verify AWS access only (read-only; no findings) |
 | `-json` | off | JSON output |
 | `-no-fix` | off | hide fix commands |

@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/smithy-go"
 )
 
 // fakeHTTP answers every request with one canned response and remembers what was sent.
@@ -146,5 +147,23 @@ func TestLookupEventsIsOptIn(t *testing.T) {
 	l.Allow("LookupEvents")
 	if l.refused("LookupEvents") != "" || l.refused("DescribeVolumes") != "" || l.refused("GetSecretValue") == "" {
 		t.Error("Allow lets LookupEvents through, and nothing else changes")
+	}
+}
+
+// The label of a failed call: the denied and throttled lists are the ones the
+// CI gates read. Every code the AWS SDK retries as throttling is "throttled".
+func TestOutcomeLabels(t *testing.T) {
+	for code, want := range map[string]string{
+		"AccessDenied": "denied", "AccessDeniedException": "denied", "UnauthorizedOperation": "denied", "AuthFailure": "denied", "OptInRequired": "denied",
+		"Throttling": "throttled", "ThrottlingException": "throttled", "RequestLimitExceeded": "throttled", "TooManyRequestsException": "throttled", "SlowDown": "throttled",
+		"LimitExceededException": "throttled", "PriorRequestNotComplete": "throttled", "SomeThrottlingFault": "throttled",
+		"ValidationException": "error", "ServiceUnavailable": "error", "ExpiredToken": "error",
+	} {
+		if got := outcome(&smithy.GenericAPIError{Code: code}); got != want {
+			t.Errorf("outcome(%s) = %q, want %q", code, got, want)
+		}
+	}
+	if IsThrottledCode("NumThrottledRequestsPerSec") || !IsThrottledCode("Throttling") || !IsDeniedCode("AccessDenied") || IsDeniedCode("Throttling") {
+		t.Error("IsThrottledCode matches whole codes; IsDeniedCode the denied list")
 	}
 }

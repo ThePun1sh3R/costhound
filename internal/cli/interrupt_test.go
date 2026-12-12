@@ -244,6 +244,8 @@ type awsScanStub struct {
 	mu      sync.Mutex
 	held    *heldReads    // nil: every read answers at once
 	regions *heldReads    // set: the region listing waits
+	enabled []string      // set: the regions the account has enabled
+	signed  []string      // the region each request was signed for
 	closed  chan struct{} // closed when the test ends
 }
 
@@ -305,7 +307,12 @@ func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	q := r.URL.Query()
 	s.mu.Lock()
-	regions := s.regions
+	regions, enabled := s.regions, s.enabled
+	if _, scope, ok := strings.Cut(r.Header.Get("Authorization"), "Credential="); ok {
+		if parts := strings.Split(scope, "/"); len(parts) > 2 {
+			s.signed = append(s.signed, parts[2])
+		}
+	}
 	s.mu.Unlock()
 	if regions != nil && strings.Contains(string(body), "Action=DescribeRegions") {
 		regions.once.Do(func() { close(regions.reached) })
@@ -316,6 +323,13 @@ func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case enabled != nil && strings.Contains(string(body), "Action=DescribeRegions"):
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = io.WriteString(w, `<DescribeRegionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><regionInfo>`)
+		for _, name := range enabled {
+			_, _ = io.WriteString(w, "<item><regionName>"+name+"</regionName></item>")
+		}
+		_, _ = io.WriteString(w, "</regionInfo></DescribeRegionsResponse>")
 	case strings.Contains(string(body)+r.URL.RawQuery, "Action=GetCallerIdentity"):
 		w.Header().Set("Content-Type", "text/xml")
 		_, _ = io.WriteString(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Account>`+awsStubAccount+`</Account><Arn>arn:aws:iam::`+awsStubAccount+`:user/fixture</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`)

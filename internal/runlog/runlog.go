@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/pricing"
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
@@ -246,7 +247,7 @@ func outcome(err error) string {
 		switch {
 		case IsDeniedCode(c):
 			return "denied"
-		case IsThrottledCode(c):
+		case IsThrottledCode(c), strings.Contains(c, "Throttl"):
 			return "throttled"
 		}
 	}
@@ -261,7 +262,9 @@ func IsDeniedCode(c string) bool {
 }
 
 // IsThrottledCode reports an AWS error code that means the call was
-// throttled. The CI gates read the same list.
+// throttled: the list the AWS SDK itself retries as throttling. The CI gates
+// read the same list.
 func IsThrottledCode(c string) bool {
-	return strings.Contains(c, "Throttl") || c == "RequestLimitExceeded" || c == "TooManyRequestsException" || c == "SlowDown"
+	_, ok := retry.DefaultThrottleErrorCodes[c]
+	return ok
 }
