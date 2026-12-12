@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -244,7 +245,8 @@ type awsScanStub struct {
 	mu      sync.Mutex
 	held    *heldReads    // nil: every read answers at once
 	regions *heldReads    // set: the region listing waits
-	enabled []string      // set: the regions the account has enabled
+	enabled []string      // set: the regions the account has enabled...
+	optIn   []string      // ...and the ones it could enable but hasn't
 	signed  []string      // the region each request was signed for
 	closed  chan struct{} // closed when the test ends
 }
@@ -307,7 +309,7 @@ func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	q := r.URL.Query()
 	s.mu.Lock()
-	regions, enabled := s.regions, s.enabled
+	regions, enabled, optIn := s.regions, s.enabled, s.optIn
 	if _, scope, ok := strings.Cut(r.Header.Get("Authorization"), "Credential="); ok {
 		if parts := strings.Split(scope, "/"); len(parts) > 2 {
 			s.signed = append(s.signed, parts[2])
@@ -327,7 +329,12 @@ func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/xml")
 		_, _ = io.WriteString(w, `<DescribeRegionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><regionInfo>`)
 		for _, name := range enabled {
-			_, _ = io.WriteString(w, "<item><regionName>"+name+"</regionName></item>")
+			_, _ = io.WriteString(w, "<item><regionName>"+name+"</regionName><optInStatus>opt-in-not-required</optInStatus></item>")
+		}
+		if strings.Contains(string(body), "AllRegions=true") {
+			for _, name := range optIn {
+				_, _ = io.WriteString(w, "<item><regionName>"+name+"</regionName><optInStatus>not-opted-in</optInStatus></item>")
+			}
 		}
 		_, _ = io.WriteString(w, "</regionInfo></DescribeRegionsResponse>")
 	case strings.Contains(string(body)+r.URL.RawQuery, "Action=GetCallerIdentity"):
@@ -606,5 +613,36 @@ func TestAWSScanSecondInterruptExitsAtOnce(t *testing.T) {
 	_, _, stderr := run.wait(t)
 	if !strings.Contains(stderr, "costhound: interrupted again: quitting without a report") {
 		t.Fatalf("stderr:\n%s", stderr)
+	}
+}
+
+// A name in -regions that AWS doesn't list is a typo: the run stops with
+// exit 2 before any region is read, whether or not the other names are good.
+// (Scanning the rest would read as a clean run of the region that was meant.)
+func TestAWSUnknownRegionStopsTheRun(t *testing.T) {
+	stub := startAWSScanStub(t)
+	stub.mu.Lock()
+	stub.enabled, stub.optIn = []string{"eu-west-1", "us-east-1"}, []string{"me-south-1"}
+	stub.mu.Unlock()
+	for flag, want := range map[string]string{
+		"eu-west-1,eu-west-l":         "costhound: unknown region \"eu-west-l\" in -regions; nothing was scanned\n",
+		"eu-west-l":                   "costhound: unknown region \"eu-west-l\" in -regions; nothing was scanned\n",
+		"eu-wset-1,me-south-1,mars-1": "costhound: unknown region \"eu-wset-1\", \"mars-1\" in -regions; nothing was scanned\n",
+	} {
+		stub.mu.Lock()
+		stub.signed = nil
+		stub.mu.Unlock()
+		code, stdout, stderr := startScan(t, "-regions", flag, "-json", "-ignore-file", "none", "-no-history").wait(t)
+		if code != 2 || stdout != "" || !strings.HasSuffix(stderr, want) {
+			t.Fatalf("-regions %s: exit %d, stdout %q; stderr:\n%s", flag, code, stdout, stderr)
+		}
+		// Only the login check and the region list were asked, both in the
+		// login's own region.
+		stub.mu.Lock()
+		signed := slices.Clone(stub.signed)
+		stub.mu.Unlock()
+		if len(signed) == 0 || len(signed) > 3 || slices.ContainsFunc(signed, func(r string) bool { return r != "us-east-1" }) {
+			t.Fatalf("-regions %s: calls were signed for %v; want only the login's us-east-1", flag, signed)
+		}
 	}
 }

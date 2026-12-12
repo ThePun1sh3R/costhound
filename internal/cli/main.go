@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -292,6 +293,16 @@ func runDefault(args []string) int {
 	}
 	account := aws.ToString(who.Account)
 
+	// A region name AWS doesn't know is a typo: scanning the other names
+	// (or none) would read as a clean run of the region that was meant.
+	if unknown := unknownRegions(ctx, cfg, *regionsFlag); len(unknown) > 0 {
+		for i, r := range unknown {
+			unknown[i] = strconv.Quote(r)
+		}
+		fmt.Fprintf(os.Stderr, "costhound: unknown region %s in -regions; nothing was scanned\n", strings.Join(unknown, ", "))
+		return 2
+	}
+
 	// A paid key only counts for the accounts (or Organization) it was sold for.
 	org := ""
 	if lic.Claims.Org != "" {
@@ -519,27 +530,69 @@ func pickRegions(ctx context.Context, cfg aws.Config, flagValue string) ([]strin
 // account has not enabled.
 const regionNotEnabled = "region not enabled for this account"
 
+// regionStatuses asks AWS for every region of the partition, enabled or not,
+// and each one's opt-in status for this account (opt-in-not-required,
+// opted-in or not-opted-in). It is the same ec2:DescribeRegions permission as
+// the default region listing.
+func regionStatuses(ctx context.Context, cfg aws.Config) (map[string]string, error) {
+	res, err := ec2.NewFromConfig(cfg).DescribeRegions(ctx, &ec2.DescribeRegionsInput{AllRegions: aws.Bool(true)})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, r := range res.Regions {
+		out[aws.ToString(r.RegionName)] = aws.ToString(r.OptInStatus)
+	}
+	return out, nil
+}
+
+// unknownRegions are the names in -regions that AWS doesn't list: a typo.
+// Asked once, with the caller's own login, before anything is scanned. If the
+// list can't be read (ec2:DescribeRegions denied, say) no name is called
+// unknown and -regions is taken as given.
+func unknownRegions(ctx context.Context, cfg aws.Config, flagValue string) []string {
+	if flagValue == "" {
+		return nil
+	}
+	named, _ := pickRegions(ctx, cfg, flagValue)
+	if len(named) == 0 {
+		return nil
+	}
+	known, err := regionStatuses(ctx, cfg)
+	if err != nil || len(known) == 0 {
+		return nil
+	}
+	var out []string
+	for _, r := range uniqueRegions(named) {
+		if _, ok := known[r]; !ok {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // enabledRegions drops the regions named in -regions that this account has
-// not enabled, each with one skip saying so. Every call there would be
-// refused with a credentials error, which reads like a login that broke
-// mid-scan; with -org and one -regions list, some member accounts have
-// regions the others never turned on. A dropped region is not in the report's
-// regions, so nothing found there earlier is taken for fixed. If the list of
-// enabled regions can't be read (ec2:DescribeRegions denied, say), -regions
-// is taken as given.
+// not enabled (opt-in status not-opted-in), each with one skip saying so.
+// Every call there would be refused with a credentials error, which reads
+// like a login that broke mid-scan; with -org and one -regions list, some
+// member accounts have regions the others never turned on. A dropped region
+// is not in the report's regions, so nothing found there earlier is taken for
+// fixed. Every other name is scanned (an unknown one was refused before the
+// scan). If the list can't be read (ec2:DescribeRegions denied, say),
+// -regions is taken as given.
 func enabledRegions(ctx context.Context, cfg aws.Config, regions []string) ([]string, []inventory.Skip) {
 	if cfg.Region == "" && len(regions) > 0 {
 		cfg = cfg.Copy()
 		cfg.Region = regions[0]
 	}
-	enabled, err := pickRegions(ctx, cfg, "")
-	if err != nil || len(enabled) == 0 {
+	status, err := regionStatuses(ctx, cfg)
+	if err != nil {
 		return regions, nil
 	}
 	var keep, dropped []string
 	var skips []inventory.Skip
 	for _, r := range regions {
-		if slices.Contains(enabled, r) {
+		if status[r] != "not-opted-in" {
 			keep = append(keep, r)
 			continue
 		}
