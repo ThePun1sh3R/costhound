@@ -7,6 +7,8 @@
 #
 # It never touches real AWS: every call goes to 127.0.0.1 with dummy
 # credentials and no AWS config files, and Cost Explorer is switched off.
+# The scan runs with no license key and an empty home, config and cache
+# folder, so the numbers don't depend on the machine.
 #
 # Needs: python3, bin/costhound (make build), the e2e's moto venv.
 #   SCALE_PORT    moto port (default 5701)
@@ -31,9 +33,18 @@ if [ ! -x "$VENV/bin/moto_server" ]; then
 fi
 mkdir -p "$OUT"
 rm -f "$OUT/metrics.count"
+rm -rf "$OUT/home"
+mkdir -p "$OUT/home"
 
-# Nothing below may read the machine's AWS setup.
-unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN
+# A server already on the port would be seeded and scanned in place of ours.
+if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+  echo "port $PORT is in use: stop what listens there or set SCALE_PORT" >&2; exit 1
+fi
+
+# Nothing below may read the machine's AWS setup, and no per-service endpoint
+# from the caller's shell may send a call anywhere but the one set here.
+unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN AWS_IGNORE_CONFIGURED_ENDPOINT_URLS
+for v in $(compgen -e | grep '^AWS_ENDPOINT_URL_' || true); do unset "$v"; done
 export AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing AWS_DEFAULT_REGION=us-east-1 AWS_REGION=us-east-1 \
   AWS_ENDPOINT_URL=http://127.0.0.1:$PORT AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_PAGER="" \
   AWS_EC2_METADATA_DISABLED=true
@@ -107,7 +118,8 @@ PYMOTO
 MOTO=$!
 trap 'kill $MOTO 2>/dev/null; wait $MOTO 2>/dev/null || true' EXIT
 for _ in $(seq 1 80); do curl -s -o /dev/null "http://127.0.0.1:$PORT/moto-api/" && break; sleep 0.25; done
-curl -s -o /dev/null "http://127.0.0.1:$PORT/moto-api/" || { echo "moto did not start: see $OUT/moto.log" >&2; exit 1; }
+curl -s -o /dev/null "http://127.0.0.1:$PORT/moto-api/" && kill -0 "$MOTO" 2>/dev/null \
+  || { echo "moto did not start: see $OUT/moto.log" >&2; exit 1; }
 
 echo "seeding moto (factor $FACTOR)..."
 "$VENV/bin/python" - "$PORT" "$FACTOR" "$REGIONS" <<'PYSEED'
@@ -221,7 +233,8 @@ PYSEED
 
 echo "scanning $REGIONS..."
 # The scan runs as a child of this python so its wall time and peak memory
-# (ru_maxrss, the number /usr/bin/time -v prints) come from the kernel.
+# (ru_maxrss, the number /usr/bin/time -v prints) come from the kernel. It gets
+# no license key, no chat webhook and an empty home, config and cache folder.
 "$VENV/bin/python" - "$BIN" "$REGIONS" "$OUT" <<'PYRUN'
 import json
 import os
@@ -233,7 +246,10 @@ binary, regions, out = sys.argv[1:4]
 cmd = [binary, "-json", "-regions", regions, "-no-cost-explorer", "-no-history", "-ignore-file", "none"]
 start = time.monotonic()
 with open(f"{out}/report.json", "wb") as report, open(f"{out}/scan.err", "wb") as err:
-    proc = subprocess.Popen(cmd, stdout=report, stderr=err)
+    env = {k: v for k, v in os.environ.items() if k not in ("COSTHOUND_LICENSE", "COSTHOUND_SLACK_WEBHOOK")}
+    home = os.path.abspath(f"{out}/home")
+    env.update(HOME=home, XDG_CONFIG_HOME=f"{home}/config", XDG_CACHE_HOME=f"{home}/cache")
+    proc = subprocess.Popen(cmd, stdout=report, stderr=err, env=env)
     _, status, usage = os.wait4(proc.pid, 0)
 wall = time.monotonic() - start
 rc = os.waitstatus_to_exitcode(status)
@@ -270,7 +286,9 @@ for finding in findings:
 
 print(f"scan rc {rc}")
 print(f"wall time            {wall:.1f} s (moto on this machine, not AWS)")
-print(f"peak memory (RSS)    {usage.ru_maxrss / 1024:.0f} MiB")
+# ru_maxrss is in bytes on macOS and in KiB on Linux.
+rss_mib = usage.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+print(f"peak memory (RSS)    {rss_mib:.0f} MiB")
 print(f"API calls            {sum(by_op.values())} in {len(by_op)} operations of {len(by_service)} services; by outcome {by_outcome}")
 print("calls by region      " + ", ".join(f"{region or 'global'} {n}" for region, n in sorted(by_region.items())))
 print(f"GetMetricData        {len(batches)} calls, {sum(batches)} metrics requested, biggest call {max(batches, default=0)}")
