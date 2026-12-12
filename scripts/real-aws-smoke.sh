@@ -1566,7 +1566,7 @@ start_rds() {
     own_rds 1 "$ORPH"
   fi
   chk
-  if out=$(mk rds_maz 2>&1); then
+  if out=$(trap '' INT TERM HUP; mk rds_maz 2>&1); then
     MAZ=cs-$SID-maz
     own_rds 1 "$MAZ"
   elif [ -n "$ORPH" ] && [[ $out == *InstanceQuotaExceeded* ]]; then
