@@ -125,7 +125,7 @@ Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role 
 | Status | Meaning | Example |
 |---|---|---|
 | OK | Ready | `OK   login: default gcloud folder` · `OK   credentials: ADC type authorized_user (your own user login)` · `OK   quota-project: my-quota` · `OK   compute on my-proj: enabled and readable` |
-| NOTE | Not blocking | `NOTE storage on my-proj: API not enabled (nothing to scan there)` · `NOTE catalog key: $COSTHOUND_GCP_CATALOG_KEY not set (snapshot prices will be used)` |
+| NOTE | Not blocking | `NOTE storage on my-proj: Cloud Storage API is not enabled (nothing to scan there)` · `NOTE catalog key: $COSTHOUND_GCP_CATALOG_KEY not set (snapshot prices will be used)` |
 | FIX | Must fix before a scan | `FIX  credentials: Application Default Credentials not found — gcloud auth application-default login` · `FIX  project my-proj: Cloud Resource Manager API is not enabled on my-proj — gcloud services enable cloudresourcemanager.googleapis.com --project my-proj` · `FIX  project my-proj: Google HTTP 403 — grant roles/viewer on project my-proj (or check the project ID)` · `FIX  recommender on my-proj: … — grant roles/recommender.viewer on project my-proj` · `FIX  quota-project: not set — set -quota-project or $GOOGLE_CLOUD_QUOTA_PROJECT` |
 
 A service-account ADC is FIX without a Team key. Sign in as yourself with `gcloud auth application-default login`.
