@@ -210,6 +210,32 @@ func TestWatchInterruptIgnoresADoubledSignal(t *testing.T) {
 	}
 }
 
+func TestWatchInterruptLetsAnEscalationThrough(t *testing.T) {
+	sigs := installFakeSignals(t)
+	t0 := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	sigs.setClock(t0)
+	var stderr lockedBuffer
+	ctx, stop := watchInterrupt(context.Background(), &stderr, "costhound")
+	defer stop()
+	sigs.send(t, os.Interrupt)
+	sigs.clockRead(t)
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first signal did not cancel the scan")
+	}
+	sigs.setClock(t0.Add(200 * time.Millisecond))
+	sigs.send(t, syscall.SIGTERM) // a supervisor escalating inside the doubled-signal window
+	select {
+	case code := <-sigs.exits:
+		if code != 143 {
+			t.Fatalf("exit %d after SIGINT then SIGTERM; want 143", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a SIGTERM right after the Ctrl-C was swallowed as a doubled signal")
+	}
+}
+
 // awsScanStub is a local AWS endpoint for a whole scan: the caller is
 // account 111122223333, which has three buckets in eu-west-1 with no
 // lifecycle rules. holdLifecycle makes lifecycle reads wait.

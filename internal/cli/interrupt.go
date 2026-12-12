@@ -41,8 +41,8 @@ const doubleSignalGap = time.Second
 // cancels. The scan's reads then stop and it takes the -timeout path: the
 // report prints what was read, stderr says it is incomplete, and the run is
 // not kept as complete (no history, nothing booked); exitAfter then gives the
-// signal's exit code. A second signal (a second or more after the first)
-// exits at once, 130 after Ctrl-C (143 after SIGTERM), without a report. Call
+// signal's exit code. A second signal (a second or more after the first,
+// or a different signal at any time) exits at once, 130 after Ctrl-C (143 after SIGTERM), without a report. Call
 // stop before the report is written; it doesn't cancel the context.
 func watchInterrupt(parent context.Context, stderr io.Writer, prefix string) (ctx context.Context, stop func()) {
 	ctx, cancel := context.WithCancelCause(parent)
@@ -63,7 +63,7 @@ func watchInterrupt(parent context.Context, stderr io.Writer, prefix string) (ct
 		for {
 			select {
 			case sig := <-sigs:
-				if signalClock().Sub(at) < doubleSignalGap {
+				if sig == first && signalClock().Sub(at) < doubleSignalGap { // a forwarded copy; SIGTERM after SIGINT is an escalation
 					continue
 				}
 				fmt.Fprintf(stderr, "%s: interrupted again: quitting without a report\n", prefix)
