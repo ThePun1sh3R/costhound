@@ -122,7 +122,7 @@ func TestLoadPCAReadsOnlyDecisionFields(t *testing.T) {
 	if !slices.Equal(policyARNs, []string{arn}) || !slices.Equal(describeARNs, []string{"cert-private"}) {
 		t.Fatalf("policy/describe targets: %v %v", policyARNs, describeARNs)
 	}
-	for _, k := range acmtypes.KeyAlgorithm("").Values() {
+	for _, k := range append(acmtypes.KeyAlgorithm("").Values(), "ML_DSA_44", "ML_DSA_65", "ML_DSA_87") {
 		if !slices.Contains(keyTypes, string(k)) {
 			t.Errorf("missing key type %s in %v", k, keyTypes)
 		}

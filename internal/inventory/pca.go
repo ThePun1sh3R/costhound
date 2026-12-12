@@ -3,6 +3,7 @@ package inventory
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -151,6 +152,21 @@ func loadPCATrustAnchors(ctx context.Context, pca *PCA, ra RolesAnywhereAPI, ski
 	pca.AnchorsRead = true
 }
 
+// acmKeyTypes is every key algorithm ListCertificates should return. Without
+// the filter ACM lists only RSA_1024 and RSA_2048 certificates. The SDK's enum
+// is behind the service: ACM also issues and filters on ML-DSA keys, which
+// this SDK version does not name, so they are added by hand or a private
+// ML-DSA certificate would never be seen naming its CA.
+func acmKeyTypes() []acmtypes.KeyAlgorithm {
+	types := acmtypes.KeyAlgorithm("").Values()
+	for _, k := range []acmtypes.KeyAlgorithm{"ML_DSA_44", "ML_DSA_65", "ML_DSA_87"} {
+		if !slices.Contains(types, k) {
+			types = append(types, k)
+		}
+	}
+	return types
+}
+
 // loadPCAACM reads which CAs ACM's live PRIVATE certificates name: one
 // DescribeCertificate per certificate (ACM's limits are low), so only when a
 // candidate exists, and it stops once every candidate in want is named. A
@@ -167,7 +183,7 @@ func loadPCAACM(ctx context.Context, pca *PCA, acmc ACMAPI, want map[string]bool
 			acmtypes.CertificateStatusInactive,
 			acmtypes.CertificateStatusPendingValidation,
 		},
-		Includes: &acmtypes.Filters{KeyTypes: acmtypes.KeyAlgorithm("").Values()},
+		Includes: &acmtypes.Filters{KeyTypes: acmKeyTypes()},
 	})
 	if err := drain(ctx, p.HasMorePages, p.NextPage, func(o *acm.ListCertificatesOutput) {
 		for _, s := range o.CertificateSummaryList {
