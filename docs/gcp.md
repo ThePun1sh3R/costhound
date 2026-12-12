@@ -120,7 +120,7 @@ costhound gcp -check -projects <project-id> -json
 
 With one project, that project is the quota project. Pass `-quota-project` or set `$GOOGLE_CLOUD_QUOTA_PROJECT` to override; with two or more projects one of those is required.
 
-Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run; a Google 400 (Google refused the request as invalid) is a FIX that no role fixes, so it never asks for a grant. A NOTE names any project your key does not cover. Composer, Vertex AI and Dataproc are probed in us-central1 first, then other UP regions (up to 8), passing over regions that don't offer the service.
+Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. Only a 403 asks for a role: a Google 400 (Google refused the request as invalid), 404 or redirect says no role fixes it, a 429 is a rate limit or quota, a 5xx is Google busy. A NOTE names any project your key does not cover. Composer, Vertex AI and Dataproc are probed in us-central1 first (offered there, so a 400 or 404 there is a FIX), then other UP regions (up to 8), passing over regions that don't offer the service. Each API probe gets 20 seconds.
 
 | Status | Meaning | Example |
 |---|---|---|
