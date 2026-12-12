@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -335,9 +336,36 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 	}); err != nil {
 		return err
 	}
-	for _, rp := range repos {
-		repo := Repo{Name: aws.ToString(rp.RepositoryName), URI: aws.ToString(rp.RepositoryUri)}
-		_, err := c.GetLifecyclePolicy(ctx, &ecr.GetLifecyclePolicyInput{RepositoryName: rp.RepositoryName})
+	// Each repository's two reads run itemReaders repositories at a time;
+	// the results are used below in list order.
+	type repoRead struct {
+		lifecycleErr, imagesErr error
+		untaggedBytes           int64
+		untaggedCount           int
+	}
+	got := make([]repoRead, len(repos))
+	started := readItems(ctx, len(repos), func(i int) bool {
+		rp, g := repos[i], &got[i]
+		_, g.lifecycleErr = c.GetLifecyclePolicy(ctx, &ecr.GetLifecyclePolicyInput{RepositoryName: rp.RepositoryName})
+		ip := ecr.NewDescribeImagesPaginator(c, &ecr.DescribeImagesInput{
+			RepositoryName: rp.RepositoryName,
+			Filter:         &ecrtypes.DescribeImagesFilter{TagStatus: ecrtypes.TagStatusUntagged},
+		})
+		g.imagesErr = drain(ctx, ip.HasMorePages, ip.NextPage, func(o *ecr.DescribeImagesOutput) {
+			for _, img := range o.ImageDetails {
+				g.untaggedBytes += aws.ToInt64(img.ImageSizeInBytes)
+				g.untaggedCount++
+			}
+		})
+		return true
+	})
+	for i := started; i < len(repos); i++ { // not reached: the scan ran out of time
+		got[i].lifecycleErr, got[i].imagesErr = ctx.Err(), ctx.Err()
+	}
+	for i, rp := range repos {
+		g := got[i]
+		repo := Repo{Name: aws.ToString(rp.RepositoryName), URI: aws.ToString(rp.RepositoryUri), UntaggedBytes: g.untaggedBytes, UntaggedCount: g.untaggedCount}
+		err := g.lifecycleErr
 		var notFound *ecrtypes.LifecyclePolicyNotFoundException
 		switch {
 		case err == nil:
@@ -358,6 +386,7 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 				repo.UntaggedCount++
 			}
 		}); err != nil {
+		if err := g.imagesErr; err != nil {
 			r.Skipped = append(r.Skipped, Skip{Region: r.Name, What: "ecr:DescribeImages", Error: ShortError(err)})
 		}
 		r.Repos = append(r.Repos, repo)
@@ -369,9 +398,10 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 // rules with a client for its region (forRegion). Buckets are returned with
 // their region so each lands in that region's report. allow nil means every
 // region; a non-nil map (even empty) limits reads to those regions only.
+// Buckets are read itemReaders at a time; buckets and skips keep the list's
+// order. forRegion is called by one reader at a time.
 func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API, allow map[string]bool) ([]Bucket, []Skip) {
 	var out []Bucket
-	var skips []Skip
 	p := s3.NewListBucketsPaginator(list, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1000)})
 	if err := drain(ctx, p.HasMorePages, p.NextPage, func(o *s3.ListBucketsOutput) {
 		for _, b := range o.Buckets {
@@ -380,67 +410,120 @@ func LoadBuckets(ctx context.Context, list S3API, forRegion func(string) S3API, 
 	}); err != nil {
 		return nil, []Skip{{Region: "global", What: "s3:ListAllMyBuckets", Error: ShortError(err)}}
 	}
+	var mu sync.Mutex
+	regionClient := func(region string) S3API {
+		mu.Lock()
+		defer mu.Unlock()
+		return forRegion(region)
+	}
+	keep := make([]bool, len(out))
+	bucketSkips := make([][]Skip, len(out))
+	started := readItems(ctx, len(out), func(i int) bool {
+		keep[i], bucketSkips[i] = loadBucket(ctx, &out[i], list, regionClient, allow)
+		return true
+	})
+	// The buckets not reached (the scan ran out of time) get the same skips
+	// and unknowns as a failed read, without a call.
+	notRead := unreadS3{ctx.Err()}
+	for i := started; i < len(out); i++ {
+		keep[i], bucketSkips[i] = loadBucket(ctx, &out[i], notRead, func(string) S3API { return notRead }, allow)
+	}
+	var skips []Skip
 	kept := out[:0:0]
 	for i := range out {
-		b := &out[i]
-		if b.Region == "" {
-			// Not every S3 endpoint returns BucketRegion in ListBuckets.
-			b.Region = "us-east-1"
-			loc, err := list.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String(b.Name)})
-			if err != nil {
-				b.RegionUnknown = true
-				skips = append(skips, Skip{Region: "global", What: "s3:GetBucketLocation", Error: ShortError(err)})
-			} else {
-				switch c := string(loc.LocationConstraint); c {
-				case "":
-				case "EU":
-					b.Region = "eu-west-1"
-				default:
-					b.Region = c
-				}
-			}
+		skips = append(skips, bucketSkips[i]...)
+		if keep[i] {
+			kept = append(kept, out[i])
 		}
-		if allow != nil && !allow[b.Region] {
-			continue
-		}
-		regional := runlog.InRegion(ctx, b.Region)
-		lc, err := forRegion(b.Region).GetBucketLifecycleConfiguration(regional, &s3.GetBucketLifecycleConfigurationInput{Bucket: aws.String(b.Name)})
-		var api smithy.APIError
-		switch {
-		case err == nil:
-			b.LifecycleRead = true
-			for _, rule := range lc.Rules {
-				if rule.Status != "Enabled" {
-					continue
-				}
-				b.HasLifecycle = true
-				if rule.AbortIncompleteMultipartUpload != nil {
-					b.AbortsMPU = true
-				}
-				if rule.NoncurrentVersionExpiration != nil {
-					b.ExpiresNoncurrent = true
-				}
-				if rule.Expiration != nil || rule.NoncurrentVersionExpiration != nil ||
-					len(rule.Transitions) != 0 || len(rule.NoncurrentVersionTransitions) != 0 {
-					b.HasTransitionOrExpiry = true
-				}
-				whole := lifecycleRuleWholeBucket(rule)
-				for _, tr := range rule.Transitions {
-					if tr.StorageClass == s3types.TransitionStorageClassIntelligentTiering && whole {
-						b.TransitionsToIT = true
-					}
-				}
-			}
-		case errors.As(err, &api) && api.ErrorCode() == "NoSuchLifecycleConfiguration":
-			b.LifecycleRead = true
-		default:
-			skips = append(skips, Skip{Region: b.Region, What: "s3:GetLifecycleConfiguration", Error: ShortError(err)})
-			b.HasLifecycle, b.AbortsMPU, b.ExpiresNoncurrent = true, true, true // unknown: don't flag it
-		}
-		loadVersioning(regional, b, forRegion(b.Region), &skips)
-		kept = append(kept, *b)
 	}
 	return kept, skips
+}
+
+// loadBucket finds a bucket's region when ListBuckets had none and, when that
+// region is scanned (keep), reads its lifecycle rules and versioning with the
+// region's client.
+func loadBucket(ctx context.Context, b *Bucket, list S3API, forRegion func(string) S3API, allow map[string]bool) (keep bool, skips []Skip) {
+	if b.Region == "" {
+		// Not every S3 endpoint returns BucketRegion in ListBuckets.
+		b.Region = "us-east-1"
+		loc, err := list.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String(b.Name)})
+		if err != nil {
+			b.RegionUnknown = true
+			skips = append(skips, Skip{Region: "global", What: "s3:GetBucketLocation", Error: ShortError(err)})
+		} else {
+			switch c := string(loc.LocationConstraint); c {
+			case "":
+			case "EU":
+				b.Region = "eu-west-1"
+			default:
+				b.Region = c
+			}
+		}
+	}
+	if allow != nil && !allow[b.Region] {
+		return false, skips
+	}
+	regional := runlog.InRegion(ctx, b.Region)
+	c := forRegion(b.Region)
+	lc, err := c.GetBucketLifecycleConfiguration(regional, &s3.GetBucketLifecycleConfigurationInput{Bucket: aws.String(b.Name)})
+	var api smithy.APIError
+	switch {
+	case err == nil:
+		b.LifecycleRead = true
+		for _, rule := range lc.Rules {
+			if rule.Status != "Enabled" {
+				continue
+			}
+			b.HasLifecycle = true
+			if rule.AbortIncompleteMultipartUpload != nil {
+				b.AbortsMPU = true
+			}
+			if rule.NoncurrentVersionExpiration != nil {
+				b.ExpiresNoncurrent = true
+			}
+			if rule.Expiration != nil || rule.NoncurrentVersionExpiration != nil ||
+				len(rule.Transitions) != 0 || len(rule.NoncurrentVersionTransitions) != 0 {
+				b.HasTransitionOrExpiry = true
+			}
+			whole := lifecycleRuleWholeBucket(rule)
+			for _, tr := range rule.Transitions {
+				if tr.StorageClass == s3types.TransitionStorageClassIntelligentTiering && whole {
+					b.TransitionsToIT = true
+				}
+			}
+		}
+	case errors.As(err, &api) && api.ErrorCode() == "NoSuchLifecycleConfiguration":
+		b.LifecycleRead = true
+	default:
+		skips = append(skips, Skip{Region: b.Region, What: "s3:GetLifecycleConfiguration", Error: ShortError(err)})
+		b.HasLifecycle, b.AbortsMPU, b.ExpiresNoncurrent = true, true, true // unknown: don't flag it
+	}
+	loadVersioning(regional, b, c, &skips)
+	return true, skips
+}
+
+// unreadS3 answers every call with err and sends nothing: a bucket the reads
+// never reached goes through loadBucket's own failure paths.
+type unreadS3 struct{ err error }
+
+func (u unreadS3) ListBuckets(context.Context, *s3.ListBucketsInput, ...func(*s3.Options)) (*s3.ListBucketsOutput, error) {
+	return nil, u.err
+}
+
+func (u unreadS3) GetBucketLocation(context.Context, *s3.GetBucketLocationInput, ...func(*s3.Options)) (*s3.GetBucketLocationOutput, error) {
+	return nil, u.err
+}
+
+func (u unreadS3) GetBucketLifecycleConfiguration(context.Context, *s3.GetBucketLifecycleConfigurationInput, ...func(*s3.Options)) (*s3.GetBucketLifecycleConfigurationOutput, error) {
+	return nil, u.err
+}
+
+func (u unreadS3) GetBucketVersioning(context.Context, *s3.GetBucketVersioningInput, ...func(*s3.Options)) (*s3.GetBucketVersioningOutput, error) {
+	return nil, u.err
+}
+
+func (u unreadS3) GetObjectLockConfiguration(context.Context, *s3.GetObjectLockConfigurationInput, ...func(*s3.Options)) (*s3.GetObjectLockConfigurationOutput, error) {
+	return nil, u.err
 }
 
 // lifecycleRuleWholeBucket is true when a lifecycle rule applies to every
@@ -527,8 +610,19 @@ func loadTables(ctx context.Context, r *Region, c DynamoDBAPI, as AutoScalingAPI
 			}
 		}
 	}
-	for _, n := range names {
-		d, err := c.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(n)})
+	// DescribeTable runs itemReaders tables at a time; the answers are used
+	// below in list order.
+	described := make([]*dynamodb.DescribeTableOutput, len(names))
+	errs := make([]error, len(names))
+	started := readItems(ctx, len(names), func(i int) bool {
+		described[i], errs[i] = c.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(names[i])})
+		return true
+	})
+	for i := started; i < len(names); i++ { // not reached: the scan ran out of time
+		errs[i] = ctx.Err()
+	}
+	for i, n := range names {
+		d, err := described[i], errs[i]
 		if err != nil || d.Table == nil {
 			r.Skipped = append(r.Skipped, Skip{Region: r.Name, What: "dynamodb:DescribeTable", Error: ShortError(err)})
 			continue

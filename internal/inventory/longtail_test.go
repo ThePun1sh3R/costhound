@@ -8,6 +8,7 @@ import (
 
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/autoscaling"
@@ -522,13 +523,16 @@ func TestLoadLBTags(t *testing.T) {
 }
 
 type fakeLBRules struct {
+	mu            sync.Mutex // load balancers are read side by side
 	listenerCalls []string
 	failRules     bool
 }
 
 func (f *fakeLBRules) DescribeListeners(_ context.Context, in *elbv2.DescribeListenersInput, _ ...func(*elbv2.Options)) (*elbv2.DescribeListenersOutput, error) {
 	arn := aws.ToString(in.LoadBalancerArn)
+	f.mu.Lock()
 	f.listenerCalls = append(f.listenerCalls, arn)
+	f.mu.Unlock()
 	fwd := []elbv2types.Action{{Type: elbv2types.ActionTypeEnumForward}}
 	switch arn {
 	case "arn:lb/redirect": // the default action redirects (HTTP to HTTPS)
@@ -558,7 +562,7 @@ func TestLoadLBListeners(t *testing.T) {
 		{ARN: "arn:lb/redirect", Type: "application"}, {ARN: "arn:lb/rule-fixed", Type: "application"}, {ARN: "arn:lb/idle", Type: "application", TargetGroups: 1}}
 	c := &fakeLBRules{}
 	loadLBListeners(context.Background(), lbs, c, func(what string, _ error) { t.Errorf("no skip expected: %s", what) })
-	if strings.Join(c.listenerCalls, ",") != "arn:lb/redirect,arn:lb/rule-fixed,arn:lb/idle" {
+	if sort.Strings(c.listenerCalls); strings.Join(c.listenerCalls, ",") != "arn:lb/idle,arn:lb/redirect,arn:lb/rule-fixed" {
 		t.Errorf("only ALBs with no targets are read: %v", c.listenerCalls)
 	}
 	if lbs[2].Responds != 1 || lbs[3].Responds != 1 || lbs[4].Responds != 0 || lbs[0].Responds != 0 || lbs[1].Responds != 0 {
@@ -608,6 +612,10 @@ func TestLoadDBInstances(t *testing.T) {
 
 type fakeS3 struct{ lockCalls []string }
 
+// fakeS3Mu guards fakeS3.lockCalls: buckets are read side by side. (A field
+// would be copied with the fixtures that embed fakeS3 by value.)
+var fakeS3Mu sync.Mutex
+
 func (f *fakeS3) ListBuckets(context.Context, *s3.ListBucketsInput, ...func(*s3.Options)) (*s3.ListBucketsOutput, error) {
 	var out []s3types.Bucket
 	for _, n := range []string{"b-plain", "b-expires", "b-keep", "b-locked", "b-mfa", "b-verr", "b-lockerr"} {
@@ -641,7 +649,9 @@ func (f *fakeS3) GetBucketVersioning(_ context.Context, in *s3.GetBucketVersioni
 }
 
 func (f *fakeS3) GetObjectLockConfiguration(_ context.Context, in *s3.GetObjectLockConfigurationInput, _ ...func(*s3.Options)) (*s3.GetObjectLockConfigurationOutput, error) {
+	fakeS3Mu.Lock()
 	f.lockCalls = append(f.lockCalls, aws.ToString(in.Bucket))
+	fakeS3Mu.Unlock()
 	switch aws.ToString(in.Bucket) {
 	case "b-locked":
 		return &s3.GetObjectLockConfigurationOutput{ObjectLockConfiguration: &s3types.ObjectLockConfiguration{ObjectLockEnabled: s3types.ObjectLockEnabledEnabled}}, nil
@@ -711,7 +721,7 @@ func TestLoadBucketVersioning(t *testing.T) {
 		got["b-verr"].Versioning != "?" || got["b-lockerr"].ObjectLock != "?" {
 		t.Errorf("buckets: %+v", got)
 	}
-	if strings.Join(c.lockCalls, " ") != "b-keep b-locked b-mfa b-lockerr" {
+	if sort.Strings(c.lockCalls); strings.Join(c.lockCalls, " ") != "b-keep b-locked b-lockerr b-mfa" {
 		t.Errorf("Object Lock is read only for versioned buckets that keep every version: %v", c.lockCalls)
 	}
 	var whats []string

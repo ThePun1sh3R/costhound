@@ -63,22 +63,44 @@ func LoadS3RetainedStorage(ctx context.Context, r *Region, c s3StorageAPI, price
 			}
 		}
 	}
+	// The listings run itemReaders buckets at a time; the results are used
+	// below in bucket order.
+	type bucketListings struct {
+		uploads, versions       s3StorageListing
+		uploadsAction           string
+		uploadsErr, versionsErr error
+	}
+	got := make([]bucketListings, len(r.Buckets))
+	started := readItems(ctx, len(r.Buckets), func(i int) bool {
+		b, g := &r.Buckets[i], &got[i]
+		if b.RegionUnknown {
+			return true
+		}
+		if !b.AbortsMPU {
+			g.uploads, g.uploadsAction, g.uploadsErr = readS3MultipartStorage(ctx, c, b.Name, now.Add(-7*24*time.Hour))
+		}
+		if b.KeepsNoncurrentVersions() {
+			// S3 rounds the expiration date up to midnight UTC.
+			cutoff := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -30)
+			g.versions, g.versionsErr = readS3NoncurrentStorage(ctx, c, b.Name, cutoff)
+		}
+		return true
+	})
+	for i := started; i < len(got); i++ { // not reached: the scan ran out of time
+		got[i].uploadsAction, got[i].uploadsErr, got[i].versionsErr = "s3:ListBucketMultipartUploads", ctx.Err(), ctx.Err()
+	}
 	for i := range r.Buckets {
-		b := &r.Buckets[i]
+		b, g := &r.Buckets[i], got[i]
 		if b.RegionUnknown {
 			b.IncompleteUploadStorage.Incomplete = true
 			b.NoncurrentVersionStorage.Incomplete = true
 			continue
 		}
 		if !b.AbortsMPU {
-			listing, action, err := readS3MultipartStorage(ctx, c, b.Name, now.Add(-7*24*time.Hour))
-			read(listing, &b.IncompleteUploadStorage, action, err)
+			read(g.uploads, &b.IncompleteUploadStorage, g.uploadsAction, g.uploadsErr)
 		}
 		if b.KeepsNoncurrentVersions() {
-			// S3 rounds the expiration date up to midnight UTC.
-			cutoff := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -30)
-			listing, err := readS3NoncurrentStorage(ctx, c, b.Name, cutoff)
-			read(listing, &b.NoncurrentVersionStorage, "s3:ListBucketVersions", err)
+			read(g.versions, &b.NoncurrentVersionStorage, "s3:ListBucketVersions", g.versionsErr)
 		}
 	}
 	rates, err := loadS3StorageRates(ctx, prices, r.Name, meters)

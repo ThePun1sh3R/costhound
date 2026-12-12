@@ -401,68 +401,77 @@ func loadBalancers(ctx context.Context, c ELBAPI) ([]LoadBalancer, string, error
 		return nil, "", nil
 	}
 
-	var tgErr error
+	var groups []elbtypes.TargetGroup
 	tgp := elb.NewDescribeTargetGroupsPaginator(c, &elb.DescribeTargetGroupsInput{})
-	err := drain(ctx, tgp.HasMorePages, tgp.NextPage, func(o *elb.DescribeTargetGroupsOutput) {
+	if err := drain(ctx, tgp.HasMorePages, tgp.NextPage, func(o *elb.DescribeTargetGroupsOutput) {
 		for _, tg := range o.TargetGroups {
-			if len(tg.LoadBalancerArns) == 0 || tgErr != nil {
-				continue
-			}
-			h, err := c.DescribeTargetHealth(ctx, &elb.DescribeTargetHealthInput{TargetGroupArn: tg.TargetGroupArn})
-			if err != nil {
-				tgErr = err
-				continue
-			}
-			tgARN := aws.ToString(tg.TargetGroupArn)
-			tgType := string(tg.TargetType)
-			var healthy []LBHealthyTarget
-			outside := false
-			for _, d := range h.TargetHealthDescriptions {
-				if d.Target == nil || d.TargetHealth == nil || string(d.TargetHealth.State) != "healthy" {
-					continue
-				}
-				id := aws.ToString(d.Target.Id)
-				if strings.HasPrefix(id, "i-") {
-					healthy = append(healthy, LBHealthyTarget{InstanceID: id})
-				} else if _, err := netip.ParseAddr(id); err == nil {
-					zone := aws.ToString(d.Target.AvailabilityZone)
-					if zone == "all" {
-						outside = true // outside the VPC: zone unknown for per-zone checks
-						continue
-					}
-					healthy = append(healthy, LBHealthyTarget{Zone: zone})
-				}
-			}
-			for _, arn := range tg.LoadBalancerArns {
-				if i, ok := idx[arn]; ok {
-					for _, d := range h.TargetHealthDescriptions {
-						if d.Target == nil {
-							continue
-						}
-						id := aws.ToString(d.Target.Id)
-						if strings.HasPrefix(id, "i-") {
-							lbs[i].TargetInstances = append(lbs[i].TargetInstances, id)
-						} else if ip, err := netip.ParseAddr(id); err == nil {
-							vpc := aws.ToString(tg.VpcId)
-							if aws.ToString(d.Target.AvailabilityZone) == "all" {
-								vpc = "" // outside the target group's VPC: a peered VPC or on premises
-							}
-							lbs[i].TargetIPs = append(lbs[i].TargetIPs, TargetIP{IP: ip.Unmap().String(), VPC: vpc})
-						}
-					}
-					lbs[i].TargetGroupARNs = append(lbs[i].TargetGroupARNs, tgARN)
-					lbs[i].TargetGroupInfo = append(lbs[i].TargetGroupInfo, LBTargetGroup{ARN: tgARN, TargetType: tgType, Healthy: healthy, OutsideVPC: outside})
-					lbs[i].TargetGroups++
-					lbs[i].Targets += len(h.TargetHealthDescriptions)
-				}
+			if len(tg.LoadBalancerArns) != 0 {
+				groups = append(groups, tg)
 			}
 		}
-	})
-	if err != nil {
+	}); err != nil {
 		return nil, "elasticloadbalancing:DescribeTargetGroups", err
 	}
-	if tgErr != nil {
-		return nil, "elasticloadbalancing:DescribeTargetHealth", tgErr
+	// DescribeTargetHealth runs itemReaders groups at a time and stops
+	// starting new ones at the first failure; the first failure in list order
+	// is the one returned, as when the groups were read one by one.
+	health := make([]*elb.DescribeTargetHealthOutput, len(groups))
+	errs := make([]error, len(groups))
+	started := readItems(ctx, len(groups), func(i int) bool {
+		health[i], errs[i] = c.DescribeTargetHealth(ctx, &elb.DescribeTargetHealthInput{TargetGroupArn: groups[i].TargetGroupArn})
+		return errs[i] == nil
+	})
+	for i := started; i < len(groups); i++ { // not reached: an earlier failure, or the scan ran out of time
+		errs[i] = ctx.Err()
+	}
+	for g, tg := range groups {
+		if errs[g] != nil {
+			return nil, "elasticloadbalancing:DescribeTargetHealth", errs[g]
+		}
+		h := health[g]
+		tgARN := aws.ToString(tg.TargetGroupArn)
+		tgType := string(tg.TargetType)
+		var healthy []LBHealthyTarget
+		outside := false
+		for _, d := range h.TargetHealthDescriptions {
+			if d.Target == nil || d.TargetHealth == nil || string(d.TargetHealth.State) != "healthy" {
+				continue
+			}
+			id := aws.ToString(d.Target.Id)
+			if strings.HasPrefix(id, "i-") {
+				healthy = append(healthy, LBHealthyTarget{InstanceID: id})
+			} else if _, err := netip.ParseAddr(id); err == nil {
+				zone := aws.ToString(d.Target.AvailabilityZone)
+				if zone == "all" {
+					outside = true // outside the VPC: zone unknown for per-zone checks
+					continue
+				}
+				healthy = append(healthy, LBHealthyTarget{Zone: zone})
+			}
+		}
+		for _, arn := range tg.LoadBalancerArns {
+			if i, ok := idx[arn]; ok {
+				for _, d := range h.TargetHealthDescriptions {
+					if d.Target == nil {
+						continue
+					}
+					id := aws.ToString(d.Target.Id)
+					if strings.HasPrefix(id, "i-") {
+						lbs[i].TargetInstances = append(lbs[i].TargetInstances, id)
+					} else if ip, err := netip.ParseAddr(id); err == nil {
+						vpc := aws.ToString(tg.VpcId)
+						if aws.ToString(d.Target.AvailabilityZone) == "all" {
+							vpc = "" // outside the target group's VPC: a peered VPC or on premises
+						}
+						lbs[i].TargetIPs = append(lbs[i].TargetIPs, TargetIP{IP: ip.Unmap().String(), VPC: vpc})
+					}
+				}
+				lbs[i].TargetGroupARNs = append(lbs[i].TargetGroupARNs, tgARN)
+				lbs[i].TargetGroupInfo = append(lbs[i].TargetGroupInfo, LBTargetGroup{ARN: tgARN, TargetType: tgType, Healthy: healthy, OutsideVPC: outside})
+				lbs[i].TargetGroups++
+				lbs[i].Targets += len(h.TargetHealthDescriptions)
+			}
+		}
 	}
 	return lbs, "", nil
 }
@@ -480,49 +489,71 @@ func loadLBListeners(ctx context.Context, lbs []LoadBalancer, c ELBListenersAPI,
 		}
 		return false
 	}
-	failed := false
-	for i := range lbs {
-		lb := &lbs[i]
-		if lb.Type != "application" || lb.Targets > 0 {
-			continue
+	var idle []int
+	for i, lb := range lbs {
+		if lb.Type == "application" && lb.Targets == 0 {
+			idle = append(idle, i)
 		}
-		if failed {
-			lb.ListenersUnknown = true
-			continue
-		}
+	}
+	// Each load balancer's reads run itemReaders load balancers at a time,
+	// and no new one starts after a failure; the results are used below in
+	// list order, so the first failure in that order is the one skip line.
+	type listenerRead struct {
+		n                 int // listeners that answer, up to a failed rules read
+		listErr, rulesErr error
+	}
+	got := make([]listenerRead, len(idle))
+	started := readItems(ctx, len(idle), func(k int) bool {
+		g := &got[k]
 		var listeners []string
-		n := 0
-		lp := elb.NewDescribeListenersPaginator(c, &elb.DescribeListenersInput{LoadBalancerArn: aws.String(lb.ARN)})
-		if err := drain(ctx, lp.HasMorePages, lp.NextPage, func(o *elb.DescribeListenersOutput) {
+		lp := elb.NewDescribeListenersPaginator(c, &elb.DescribeListenersInput{LoadBalancerArn: aws.String(lbs[idle[k]].ARN)})
+		if g.listErr = drain(ctx, lp.HasMorePages, lp.NextPage, func(o *elb.DescribeListenersOutput) {
 			for _, l := range o.Listeners {
 				if answers(l.DefaultActions) {
-					n++
+					g.n++
 				} else {
 					listeners = append(listeners, aws.ToString(l.ListenerArn))
 				}
 			}
-		}); err != nil {
-			lb.ListenersUnknown, failed = true, true
-			skip("elasticloadbalancing:DescribeListeners", err)
-			continue
+		}); g.listErr != nil {
+			return false
 		}
 		for _, arn := range listeners {
 			found := false
 			rp := elb.NewDescribeRulesPaginator(c, &elb.DescribeRulesInput{ListenerArn: aws.String(arn)})
-			if err := drain(ctx, rp.HasMorePages, rp.NextPage, func(o *elb.DescribeRulesOutput) {
+			if g.rulesErr = drain(ctx, rp.HasMorePages, rp.NextPage, func(o *elb.DescribeRulesOutput) {
 				for _, r := range o.Rules {
 					found = found || answers(r.Actions)
 				}
-			}); err != nil {
-				lb.ListenersUnknown, failed = true, true
-				skip("elasticloadbalancing:DescribeRules", err)
-				break
+			}); g.rulesErr != nil {
+				return false
 			}
 			if found {
-				n++
+				g.n++
 			}
 		}
-		lb.Responds = n
+		return true
+	})
+	for k := started; k < len(idle); k++ { // not reached: an earlier failure, or the scan ran out of time
+		got[k].listErr = ctx.Err()
+	}
+	failed := false
+	for k, i := range idle {
+		lb, g := &lbs[i], got[k]
+		if failed {
+			lb.ListenersUnknown = true
+			continue
+		}
+		if g.listErr != nil {
+			lb.ListenersUnknown, failed = true, true
+			skip("elasticloadbalancing:DescribeListeners", g.listErr)
+			continue
+		}
+		if g.rulesErr != nil {
+			lb.ListenersUnknown, failed = true, true
+			skip("elasticloadbalancing:DescribeRules", g.rulesErr)
+		}
+		lb.Responds = g.n
 	}
 }
 
