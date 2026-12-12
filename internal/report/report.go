@@ -40,6 +40,7 @@ type Report struct {
 	OrgHub            bool              `json:"org_hub,omitempty"`            // this run read the Organization's Cost Optimization Hub
 	ActiveCommitments map[string]string `json:"active_commitments,omitempty"` // commitment-underused ledger: finding key -> state
 	ScannedAt         time.Time         `json:"scanned_at"`
+	Incomplete        string            `json:"incomplete,omitempty"` // a cut scan: CutTimeout or CutInterrupted (set with SetIncomplete); not in a full scan's JSON
 	Regions           []string          `json:"regions"`
 	TotalMonthlyUSD   float64           `json:"total_monthly_usd"`
 	Findings          []checks.Finding  `json:"findings"`
@@ -190,8 +191,36 @@ type Report struct {
 	// FreeIncomplete is set when the -timeout deadline or a Ctrl-C (SIGINT,
 	// SIGTERM) cut the scan, before any -pro-preview Pro scan. Drives the
 	// "report below is incomplete" line and makes the CI gates refuse; not
-	// saved.
+	// saved. It is Incomplete != "": SetIncomplete sets both.
 	FreeIncomplete bool `json:"-"`
+}
+
+// Why a scan stopped before every read finished: the Incomplete field of
+// the AWS, Azure and GCP reports.
+const (
+	CutTimeout     = "timeout"     // the -timeout deadline
+	CutInterrupted = "interrupted" // Ctrl-C (SIGINT) or SIGTERM
+)
+
+// SetIncomplete marks the report as cut short for reason (CutTimeout or
+// CutInterrupted), or as a full scan for "". The one place Incomplete and
+// FreeIncomplete are set, so they never disagree.
+func (r *Report) SetIncomplete(reason string) {
+	r.Incomplete, r.FreeIncomplete = reason, reason != ""
+}
+
+// IncompleteBanner is the first line of a cut report's text, HTML page and
+// chat summary, on every cloud; "" for a full scan.
+func IncompleteBanner(reason string) string {
+	switch reason {
+	case "":
+		return ""
+	case CutTimeout:
+		return "Incomplete scan: stopped by -timeout; the totals cover only what was read."
+	case CutInterrupted:
+		return "Incomplete scan: interrupted (Ctrl-C or SIGTERM); the totals cover only what was read."
+	}
+	return "Incomplete scan: the totals cover only what was read."
 }
 
 // EC2SQLServerInstance holds its observed type, default vCPU count (zero
@@ -300,6 +329,9 @@ func (r *Report) JSON(w io.Writer) error {
 func (r *Report) Text(w io.Writer, showFix bool) {
 	p := func(format string, a ...any) { fmt.Fprintf(w, format, a...) }
 
+	if banner := IncompleteBanner(r.Incomplete); banner != "" {
+		p("%s\n", banner)
+	}
 	p("costhound %s (%s) · AWS waste report\n", r.Version, r.Plan)
 	if len(r.Accounts) > 0 {
 		p("Organization %s · %d account(s) · %d region(s) · %s\n\n", r.Account, len(r.Accounts), len(r.Regions), r.ScannedAt.Format("2006-01-02 15:04 UTC"))

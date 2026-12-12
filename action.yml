@@ -38,6 +38,9 @@ outputs:
   findings:
     description: "Number of findings."
     value: ${{ steps.scan.outputs.findings }}
+  incomplete:
+    description: "true when -timeout or a stop signal cut the scan short: the totals cover only what was read. Empty after a full scan."
+    value: ${{ steps.scan.outputs.incomplete }}
 
 runs:
   using: composite

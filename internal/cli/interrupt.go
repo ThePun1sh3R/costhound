@@ -10,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ThePun1sh3R/costhound/internal/report"
 )
 
 // interruptError is the cause of a scan context that Ctrl-C (SIGINT) or
@@ -108,6 +110,19 @@ func exitAfter(ctx context.Context, code int) int {
 		return exitCode(e.sig)
 	}
 	return code
+}
+
+// cutReason is the report's incomplete mark for a scan run under ctx:
+// report.CutInterrupted after Ctrl-C or SIGTERM, report.CutTimeout after the
+// -timeout deadline, "" while ctx is live (a full scan).
+func cutReason(ctx context.Context) string {
+	switch {
+	case ctx.Err() == nil:
+		return ""
+	case interrupted(ctx):
+		return report.CutInterrupted
+	}
+	return report.CutTimeout
 }
 
 // stoppedEarly says how a scan that didn't finish ended: "interrupted" or

@@ -491,6 +491,9 @@ func TestAWSScanInterruptPrintsPartialReport(t *testing.T) {
 	if n := lifecycleSkips(t, stdout); n != 3 {
 		t.Fatalf("lifecycle skips = %d, want 3 (every bucket)\n%s", n, stdout)
 	}
+	if got := reportIncomplete(t, stdout); got != "interrupted" {
+		t.Fatalf(`JSON "incomplete" = %q, want "interrupted"`, got)
+	}
 	if sigs.listening() {
 		t.Fatal("Ctrl-C must end the process again once the scan is done")
 	}
@@ -505,6 +508,9 @@ func TestAWSScanInterruptPrintsPartialReport(t *testing.T) {
 	}
 	if n := lifecycleSkips(t, tStdout); n != 3 {
 		t.Fatalf("timeout lifecycle skips = %d, want 3", n)
+	}
+	if got := reportIncomplete(t, tStdout); got != "timeout" {
+		t.Fatalf(`timeout JSON "incomplete" = %q, want "timeout"`, got)
 	}
 	if code != 130 || tCode != 0 {
 		t.Fatalf("interrupt exit %d, timeout exit %d: want 130 and 0", code, tCode)

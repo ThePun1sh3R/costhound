@@ -4,7 +4,8 @@
 # the outputs, write the job summary, and exit with costhound's exit code so
 # the CI gates (exit 3) fail the job.
 # Inputs (env): COSTHOUND_BIN, INPUT_CLOUD, INPUT_ARGS, INPUT_LICENSE,
-# INPUT_REPORT, INPUT_SUMMARY.
+# INPUT_REPORT, INPUT_SUMMARY. A scan cut by -timeout or a stop signal (the
+# report's "incomplete") also sets incomplete=true and says so in the summary.
 set -euo pipefail
 # bash 3.2 safe (macOS): empty arrays expand with ${a[@]+"${a[@]}"}.
 
@@ -43,17 +44,27 @@ rc=$?
 set -e
 echo "costhound exited with code $rc; JSON report: $report"
 
-total=0 count=0 valid=
+total=0 count=0 valid= cut=
 if command -v jq >/dev/null 2>&1 && jq -e 'type == "object" and has("findings")' "$report" >/dev/null 2>&1; then
   valid=1
   total=$(jq -r '.total_monthly_usd // 0' "$report")
   count=$(jq -r '(.findings // []) | length' "$report")
+  # A scan cut by -timeout or a stop signal: say so (the totals are partial).
+  case "$(jq -r '.incomplete // "" | tostring' "$report")" in
+    "") ;;
+    timeout) cut="stopped by -timeout" ;;
+    interrupted) cut="interrupted by SIGINT or SIGTERM" ;;
+    *) cut="stopped early" ;;
+  esac
 fi
 {
   echo "exit-code=$rc"
   echo "report=$report"
   printf 'total-monthly-usd=%.2f\n' "$total"
   echo "findings=$count"
+  if [ -n "$cut" ]; then
+    echo "incomplete=true"
+  fi
 } >> "$GITHUB_OUTPUT"
 
 mode=${INPUT_SUMMARY:-totals}
@@ -74,7 +85,11 @@ md() { sed 's/|/\\|/g'; }   # keep table cells in their column
   else
     plan=$(jq -r '.plan // ""' "$report")
     unpriced=$(jq -r '[.findings[] | select(.priced | not)] | length' "$report")
-    printf '### costhound (%s): $%.2f / month of estimated waste\n\n' "${INPUT_CLOUD:-aws}" "$total"
+    if [ -n "$cut" ]; then
+      printf '### costhound (%s): incomplete scan (%s): $%.2f / month of estimated waste in what was read\n\n' "${INPUT_CLOUD:-aws}" "$cut" "$total"
+    else
+      printf '### costhound (%s): $%.2f / month of estimated waste\n\n' "${INPUT_CLOUD:-aws}" "$total"
+    fi
     echo "$count findings ($unpriced without a price)${plan:+, plan: $plan}, exit code $rc."
     if [ "$count" -gt 0 ]; then
       echo

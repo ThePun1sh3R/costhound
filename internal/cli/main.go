@@ -361,7 +361,7 @@ func runDefault(args []string) int {
 	// -pro-preview decides free incompleteness inside scanAccount before the
 	// Pro scan; other paths use the shared deadline after the scan returns.
 	if rep != nil && !st.proPreview && ctx.Err() != nil {
-		rep.FreeIncomplete = true
+		rep.SetIncomplete(cutReason(ctx))
 	}
 	if rep != nil && rep.FreeIncomplete {
 		after := timeout.String()
@@ -920,8 +920,8 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 		st.minUSD, st.o.SnapshotAgeDays, st.o.StoppedDays, st.o.SecretDays, st.o.MinLogGiB, st.o.UsageDays, st.o.MinIngestGiBMonth)
 	st.ignore.Apply(rep, st.o.Now)
 	// Decide free-report completeness before -pro-preview shares this timeout.
-	freeTimedOut := ctx.Err() != nil
-	rep.FreeIncomplete = freeTimedOut
+	rep.SetIncomplete(cutReason(ctx))
+	freeTimedOut := rep.FreeIncomplete
 	if paid && !st.noHistory {
 		keepHistory(rep, st.historyDir, !freeTimedOut)
 	}
