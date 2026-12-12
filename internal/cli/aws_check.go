@@ -28,7 +28,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 
 	"github.com/ThePun1sh3R/costhound/internal/inventory"
@@ -62,9 +61,12 @@ type AWSCheckReport struct {
 type AWSCheckOpts struct {
 	Profile string
 	Regions string // raw -regions flag
-	OrgScan bool
-	License license.Status
-	OrgID   string // AWS Organization ID when the key is org-scoped
+	// FlagRegion: the login check's region is the first -regions name (no
+	// region in the profile), so it may fall back to us-east-1 as a scan's does.
+	FlagRegion bool
+	OrgScan    bool
+	License    license.Status
+	OrgID      string // AWS Organization ID when the key is org-scoped
 }
 
 type awsProbe struct {
@@ -83,7 +85,9 @@ var awsCheck = func(ctx context.Context, cfg aws.Config, plan string, opts AWSCh
 func runAWSCheck(ctx context.Context, cfg aws.Config, plan string, opts AWSCheckOpts) (*AWSCheckReport, error) {
 	rep := &AWSCheckReport{Cloud: "aws", Plan: plan, Items: []AWSCheckItem{}}
 
-	who, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	// The scan's own login check: asked in us-east-1 when the first -regions
+	// name can't answer (a region the account hasn't enabled, say).
+	who, err := checkAWSIdentity(ctx, &cfg, opts.FlagRegion)
 	if err != nil {
 		rep.Items = append(rep.Items, AWSCheckItem{
 			Status: awsCheckFIX, Name: "credentials",
@@ -102,32 +106,53 @@ func runAWSCheck(ctx context.Context, cfg aws.Config, plan string, opts AWSCheck
 
 	regions, regDetail, regErr := awsCheckRegions(ctx, cfg, opts.Regions)
 	rep.Items = append(rep.Items, classifyRegionItem(regDetail, regErr))
+	// noneUsable: -regions was given and the lookup left no name a scan of
+	// this account would read.
+	noneUsable := false
 	if strings.TrimSpace(opts.Regions) != "" && len(regions) > 0 {
 		var named []AWSCheckItem
 		regions, named = awsCheckNamedRegions(ctx, cfg, regions)
 		rep.Items = append(rep.Items, named...)
+		noneUsable = len(regions) == 0
+		if noneUsable && !opts.OrgScan && !awsCheckHasFIX(named) {
+			// Every name is a region this account hasn't enabled: the scan
+			// would skip them all and read as a clean run.
+			rep.Items = append(rep.Items, AWSCheckItem{
+				Status: awsCheckFIX, Name: "regions",
+				Detail: "no region in -regions is enabled for this account; a scan would read none of them",
+				Fix:    "enable one (aws account enable-region) or name an enabled region",
+			})
+		}
 	}
-	if len(regions) == 0 {
+	// With -org a member account may have the regions this one hasn't
+	// enabled: the global and Organization probes still run, in the login's
+	// own region.
+	if len(regions) == 0 && !(noneUsable && opts.OrgScan) {
 		rep.Ready = !awsCheckHasFIX(rep.Items)
 		lic := opts.License.ForAccount(account, opts.OrgID)
 		appendAWSLicenseNote(rep, lic.Plan, lic.Problem)
 		return rep, nil
 	}
-	region := regions[0]
 
 	type probeRun struct {
 		p   awsProbe
 		err error
 	}
 	var runs []probeRun
-	for _, p := range awsCheckProbes() {
-		runs = append(runs, probeRun{p: p, err: p.run(ctx, cfg, region)})
+	region := cfg.Region
+	if len(regions) > 0 {
+		region = regions[0]
+		for _, p := range awsCheckProbes() {
+			runs = append(runs, probeRun{p: p, err: p.run(ctx, cfg, region)})
+		}
 	}
 	for _, p := range awsCheckGlobalProbes() {
 		runs = append(runs, probeRun{p: p, err: p.run(ctx, cfg, region)})
 	}
-	spot := awsSpotProbe()
-	runs = append(runs, probeRun{p: spot, err: spot.run(ctx, cfg, region)})
+	if len(regions) > 0 {
+		spot := awsSpotProbe()
+		runs = append(runs, probeRun{p: spot, err: spot.run(ctx, cfg, region)})
+	}
 
 	othersOK := true
 	for _, r := range runs {
@@ -480,14 +505,15 @@ func (r *AWSCheckReport) ExitCode() int {
 	return 0
 }
 
-func runAWSCheckCLI(ctx context.Context, cfg aws.Config, lic license.Status, orgID string, asJSON bool, profile, regions string, orgScan bool, stdout, stderr io.Writer) int {
+func runAWSCheckCLI(ctx context.Context, cfg aws.Config, lic license.Status, orgID string, asJSON bool, profile, regions string, flagRegion, orgScan bool, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stderr, "costhound: checking setup (no findings)")
 	opts := AWSCheckOpts{
-		Profile: profile,
-		Regions: regions,
-		OrgScan: orgScan,
-		License: lic,
-		OrgID:   orgID,
+		Profile:    profile,
+		Regions:    regions,
+		FlagRegion: flagRegion,
+		OrgScan:    orgScan,
+		License:    lic,
+		OrgID:      orgID,
 	}
 	rep, err := awsCheck(ctx, cfg, lic.Plan, opts)
 	if err != nil {

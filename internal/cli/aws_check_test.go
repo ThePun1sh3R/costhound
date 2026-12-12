@@ -266,21 +266,30 @@ func TestClassifyAWSProbeSCPDenyIsNote(t *testing.T) {
 // list is a FIX (exit 1), one the account hasn't enabled a NOTE, and the
 // probes go to the first name a scan would read, not to a typo. When the
 // list can't be read the names are taken as given, with no extra line.
+// Naming only regions the account hasn't enabled is a FIX too (a scan would
+// read nothing); with -org it stays a NOTE and the global and Organization
+// probes still run. The login check falls back to us-east-1 like a scan's
+// when the first -regions name can't answer it.
 func TestAWSCheckNamedRegions(t *testing.T) {
-	const typo = `unknown region "eu-west-l" in -regions (not a region this login's AWS partition lists: a typo?)`
-	const off = `region "me-south-1" in -regions is not enabled for this account; it will be skipped`
+	const typo = "FIX  regions: unknown region \"eu-west-l\" in -regions (not a region this login's AWS partition lists: a typo?)\n     fix: correct the name in -regions"
+	const off = "NOTE regions: region \"me-south-1\" in -regions is not enabled for this account; it will be skipped\n"
+	const none = "FIX  regions: no region in -regions is enabled for this account; a scan would read none of them\n     fix: enable one (aws account enable-region) or name an enabled region\n"
 	list := regionList(map[string]string{"us-east-1": "opt-in-not-required", "eu-west-1": "opt-in-not-required", "me-south-1": "not-opted-in"})
 	for _, tc := range []struct {
-		name, flag string
-		denied     bool
-		fix, note  bool
-		probed     string // the region the regional probes are signed for
+		name, flag       string
+		denied, org      bool
+		login            string // the login check's region when it came from -regions
+		typo, note, none bool
+		probed           string // the region the regional probes are signed for
 	}{
-		{name: "typo first, a good name, one not enabled", flag: "eu-west-l,eu-west-1,me-south-1", fix: true, note: true, probed: "eu-west-1"},
+		{name: "typo first, a good name, one not enabled", flag: "eu-west-l,eu-west-1,me-south-1", typo: true, note: true, probed: "eu-west-1"},
 		{name: "not enabled first", flag: "me-south-1, eu-west-1", note: true, probed: "eu-west-1"},
 		{name: "all good", flag: "eu-west-1,us-east-1", probed: "eu-west-1"},
-		{name: "only a typo: nothing to probe", flag: "eu-west-l", fix: true},
+		{name: "only a typo: nothing to probe", flag: "eu-west-l", typo: true},
 		{name: "the list is denied: as given", flag: "eu-west-l,eu-west-1", denied: true, probed: "eu-west-l"},
+		{name: "none enabled", flag: "me-south-1", note: true, none: true},
+		{name: "none enabled, -org", flag: "me-south-1", org: true, note: true},
+		{name: "login check in a region not enabled", flag: "me-south-1,eu-west-1", login: "me-south-1", note: true, probed: "eu-west-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, _ := checkTestConfig(t, nil)
@@ -292,14 +301,29 @@ func TestAWSCheckNamedRegions(t *testing.T) {
 				body, _ := io.ReadAll(r.Body)
 				r.Body = io.NopCloser(bytes.NewReader(body))
 				_, scope, _ := strings.Cut(r.Header.Get("Authorization"), "Credential=")
+				region := ""
 				if parts := strings.Split(scope, "/"); len(parts) > 2 {
-					mu.Lock()
-					signed[parts[2]] = true
-					mu.Unlock()
+					region = parts[2]
 				}
+				if strings.Contains(string(body), "Action=GetCallerIdentity") {
+					if region == "me-south-1" { // STS in a region the account hasn't enabled
+						w.Header().Set("Content-Type", "text/xml")
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>RegionDisabledException</Code><Message>STS is not activated in this region</Message></Error></ErrorResponse>`)
+						return
+					}
+					base(w, r)
+					return
+				}
+				mu.Lock()
+				signed[region] = true
+				mu.Unlock()
 				if strings.Contains(string(body), "Action=DescribeRegions") {
 					if !strings.Contains(string(body), "AllRegions=true") {
 						t.Errorf("DescribeRegions was sent without AllRegions: %q", body)
+					}
+					if region != "us-east-1" {
+						t.Errorf("the region list was asked in %q", region)
 					}
 					mu.Lock()
 					allRegions++
@@ -317,26 +341,40 @@ func TestAWSCheckNamedRegions(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			cfg.BaseEndpoint = aws.String(srv.URL)
+			if tc.login != "" {
+				cfg.Region = tc.login
+			}
 
 			var out, errOut bytes.Buffer
-			code := runAWSCheckCLI(context.Background(), cfg, license.Status{Plan: license.PlanFree}, "", false, "", tc.flag, false, &out, &errOut)
+			code := runAWSCheckCLI(context.Background(), cfg, license.Status{Plan: license.PlanFree}, "", false, "", tc.flag, tc.login != "", tc.org, &out, &errOut)
 			text := out.String()
-			if want := map[bool]int{false: 0, true: 1}[tc.fix]; code != want {
+			if want := map[bool]int{false: 0, true: 1}[tc.typo || tc.none]; code != want {
 				t.Fatalf("exit %d, want %d:\n%s", code, want, text)
 			}
-			if tc.fix != strings.Contains(text, "FIX  regions: "+typo+"\n     fix: correct the name in -regions") ||
-				tc.note != strings.Contains(text, "NOTE regions: "+off+"\n") {
-				t.Fatalf("fix %v, note %v:\n%s", tc.fix, tc.note, text)
+			if tc.typo != strings.Contains(text, typo) || tc.note != strings.Contains(text, off) || tc.none != strings.Contains(text, none) {
+				t.Fatalf("typo %v, note %v, none %v:\n%s", tc.typo, tc.note, tc.none, text)
 			}
-			if !tc.fix && !tc.note && strings.Count(text, " regions: ") != 1 {
+			if !strings.Contains(text, "OK   account: 111122223333 ") {
+				t.Fatalf("no account line:\n%s", text)
+			}
+			if !tc.typo && !tc.note && strings.Count(text, " regions: ") != 1 {
 				t.Fatalf("an extra regions line:\n%s", text)
+			}
+			// With -org and no usable region the global and Organization
+			// probes still run; without -org nothing is probed.
+			if global := tc.probed != "" || tc.org; global != strings.Contains(text, " pricing: ") ||
+				tc.org != strings.Contains(text, "OK   organizations: ") || (tc.probed != "") != strings.Contains(text, " ec2: ") {
+				t.Fatalf("probe lines (probed %q, -org %v):\n%s", tc.probed, tc.org, text)
+			}
+			if !tc.typo && !tc.none && !strings.Contains(text, "Access is ready: run costhound") {
+				t.Fatalf("not ready:\n%s", text)
 			}
 			mu.Lock()
 			defer mu.Unlock()
 			if allRegions != 1 {
 				t.Fatalf("the region list was asked %d times, want 1", allRegions)
 			}
-			delete(signed, "us-east-1") // the login check, the region list and the global probes
+			delete(signed, "us-east-1") // the region list and the global probes
 			if (tc.probed == "") != (len(signed) == 0) || (tc.probed != "" && !signed[tc.probed]) || len(signed) > 1 {
 				t.Fatalf("probes were signed for %v, want %q", signed, tc.probed)
 			}

@@ -18,7 +18,7 @@ costhound -check -profile <your-profile>
 costhound -profile <your-profile>
 ```
 
-`-check` reads one thing per service and prints OK, NOTE or FIX for each, with no findings and no license needed; a FIX line names the policy file to add.
+`-check` reads one thing per service and prints OK, NOTE or FIX for each, with no findings and no license needed; a FIX line for a denied read names the policy file to add (a FIX for the login or for a `-regions` name says what to correct instead).
 
 - An IAM user instead of a role: `aws iam attach-user-policy --user-name <user> --policy-arn …`. With IAM Identity Center (SSO): add `iam-policy.json` as the inline policy of a permission set, then `aws sso login --profile <your-profile>`.
 - Every check (the official release, with or without a key): also attach [`iam-policy-pro-services.json`](../iam-policy-pro-services.json). AWS caps one policy at 6,144 characters, so some reads live in this second one.

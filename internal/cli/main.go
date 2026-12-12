@@ -282,7 +282,7 @@ func runDefault(args []string) int {
 				org = aws.ToString(o.Organization.Id)
 			}
 		}
-		return runAWSCheckCLI(ctx, cfg, lic, org, *asJSON, *profile, *regionsFlag, *orgMode, os.Stdout, os.Stderr)
+		return runAWSCheckCLI(ctx, cfg, lic, org, *asJSON, *profile, *regionsFlag, flagRegion, *orgMode, os.Stdout, os.Stderr)
 	}
 	started := time.Now()
 
@@ -360,6 +360,7 @@ func runDefault(args []string) int {
 		}
 		rep, err = scanOrganization(ctx, cfg, account, lic, *orgRole, *orgAccounts, st)
 	} else {
+		st.runSaved = new(bool)
 		rep, err = scanAccount(ctx, cfg, account, st)
 	}
 	if err != nil {
@@ -402,11 +403,11 @@ func runDefault(args []string) int {
 	case rep.Incomplete == "":
 	case checkOpts.Creators && !cutInScan:
 		// The cut came after the scan's own reads: only -creators lost some.
-		saved := "; the run was saved"
-		if *noHistory {
-			saved = ""
+		saved := ""
+		if st.runSaved != nil && *st.runSaved {
+			saved = "; the run was saved"
 		}
-		fmt.Fprintf(os.Stderr, "costhound: %s during the -creators lookups: findings and totals are complete, creators are not%s\n", stoppedEarly(ctx), saved)
+		fmt.Fprintf(os.Stderr, "costhound: %s during the -creators lookups: findings and totals are complete, creators are not, so the report is marked incomplete%s\n", stoppedEarly(ctx), saved)
 	default:
 		after := timeout.String()
 		if interrupted(ctx) {
@@ -945,6 +946,7 @@ type settings struct {
 	concurrency int
 	minUSD      float64
 	noHistory   bool
+	runSaved    *bool // set by a single-account scan: its run was saved to the history
 	historyDir  string
 	ignore      *ignore.File
 	org         string // the account's AWS Organization, when the license names one
@@ -1045,7 +1047,9 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	rep.SetIncomplete(cutReason(ctx))
 	freeTimedOut := rep.Incomplete != ""
 	if paid && !st.noHistory {
-		keepHistory(rep, st.historyDir, !freeTimedOut)
+		if saved := keepHistory(rep, st.historyDir, !freeTimedOut); st.runSaved != nil {
+			*st.runSaved = saved
+		}
 	}
 	// Free report is complete. -pro-preview then runs a second Pro scan and
 	// attaches only an aggregate; it must not change the free findings above.

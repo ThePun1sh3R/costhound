@@ -67,7 +67,7 @@ func writeHTML(rep *report.Report, path string) error {
 	return nil
 }
 
-func keepHistory(rep *report.Report, dir string, complete bool) {}
+func keepHistory(rep *report.Report, dir string, complete bool) bool { return false }
 
 func stampCreated(*inventory.Region, []checks.Finding) {}
 

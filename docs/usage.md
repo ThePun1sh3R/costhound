@@ -40,7 +40,7 @@ costhound serve                              # Team: local dashboard on http://1
 |---|---|---|
 | `-profile` | | AWS profile to use |
 | `-regions` | all enabled | comma-separated regions. A name AWS doesn't know stops the run before anything is scanned (exit 2). A region the account hasn't enabled is skipped and listed under "Couldn't check" (with `-org`, per account) |
-| `-check` | off | verify AWS access only (read-only; no findings); with `-regions`, a name AWS doesn't list for this login is a FIX and a region the account hasn't enabled is a note |
+| `-check` | off | verify AWS access only (read-only; no findings); with `-regions`, a name AWS doesn't list for this login is a FIX, a region the account hasn't enabled is a note, and naming only such regions is a FIX too (with `-org`, a note) |
 | `-json` | off | JSON output |
 | `-no-fix` | off | hide fix commands |
 | `-min-usd` | 0.50 | hide priced findings under this many dollars a month. Orphan alarms, unused secrets, empty hosted zones, EC2 detailed monitoring and orphan backups count by their region's total, so 200 alarms at $0.10 show. The report says how many it hid and what they cost together, by check, and a hidden finding is never counted as fixed |
