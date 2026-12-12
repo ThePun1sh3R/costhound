@@ -1,0 +1,204 @@
+# AWS checks on a real account
+
+Which AWS checks the real-AWS smoke test (`scripts/real-aws-smoke.sh`) plants and proves on a live account, and why the rest can't be proven there. It was built on a Free-plan test account in eu-north-1; prices are AWS Price List prices for eu-north-1, read on 2026-12-12. Every check is also covered by the moto e2e scripts (`make e2e`), named in the last column.
+
+| Status | Checks |
+|---|---|
+| planted-now | 59 |
+| planted-aged | 36 |
+| too-expensive | 5 |
+| blocked-by-free-plan | 38 |
+| cannot-plant-purchase | 4 |
+| covered-only-by-moto-e2e | 3 |
+| other | 5 |
+| total | 150 |
+
+What the statuses mean:
+
+- **planted-now**: the smoke test creates it, scans, and must find it; a *soft* one is reported NOT SEEN instead of failing when CloudWatch is late. The row starts with the stage (`--stage`) and the scan (u0 or u1); both are explained under Stages.
+- **planted-aged**: can be planted, but only proves itself after N days; the row says what must stay up.
+- **too-expensive**: plantable, but over about $0.50 an hour (price in the row).
+- **blocked-by-free-plan**: the Free plan doesn't include the service or denies the action.
+- **cannot-plant-purchase**: needs a purchase or a commitment.
+- **covered-only-by-moto-e2e**: driven by AWS's own billing or analysis, which a test can't produce.
+- **other**: the reason is in the row.
+
+## Stages
+
+Run it from the repo root after `make build`, on an account you own (default region eu-north-1, `SMOKE_REGION` changes it):
+
+`scripts/real-aws-smoke.sh <profile> <account-id> --stage network,data --yes`
+
+Without `--yes` (or `SMOKE_CONFIRM=yes`) it checks the account ID, prints the plan and the cost estimate below, and creates nothing. Prices are list prices while the resources are up; a Free-plan account pays them from its credits.
+
+| Stage | Must find | Soft (u0) | $/hour | One-off | Minutes alone |
+|---|---|---|---|---|---|
+| core | u1: stopped-instance, unattached-ebs, old-snapshots, idle-ip, log-retention, idle-load-balancer, nat-no-s3-endpoint (old-instance-type and gp2-to-gp3 on a t2.micro when the account allows one). u0: nat-no-routes. Then the fix bundle (when the signing key is on the machine) deletes the disk, the IP and the load balancer through costhound's own apply.sh scripts | cost-hub (u1, account state) | 0.09 | 0 | 20 |
+| network | u1: paid-s3-endpoint, idle-classic-lb, flow-logs-duplicate, waf-unused-web-acl, r53-unused-health-check, empty-hosted-zone | endpoint-extra-zones, idle-endpoint, idle-nat, quiet-classic-lb | 0.17 | 0 | 35 |
+| compute | u1: ec2-graviton, gp2-to-gp3, public-ipv4-in-use, ec2-detailed-monitoring, piops-to-gp3, spot-candidate-nonprod, lambda-timeouts, lambda-errors, lambda-x86, fargate-x86, unused-ami | idle-ec2, idle-attached-ebs | 0.07 | 0.30 (Lambda, inside its free tier) | 35 |
+| data | u1: custom-metrics, unused-secret, ecr-cleanup, s3-abort-mpu, s3-versions-no-expiry, dynamodb-no-autoscaling, backup-orphans, efs-no-mount-targets, disabled-kms-key, cloudtrail-duplicate, log-ingest, lightsail-waste, api-cache-unused, elasticache-extended-support, elasticache-redis-to-valkey | idle-dynamodb, dynamodb-table-class, idle-efs, idle-elasticache | 0.12 | 0.05 (custom metrics) | 40 |
+| rds | u1: rds-graviton, rds-extended-support, rds-orphan-snapshot, rds-multiaz-nonprod | idle-rds, idle-rds-replica | 0.10 | 0 | 60 |
+| eks | u1: empty-eks-cluster | - | 0.10 | 0 | 35 |
+| search | u1: opensearch-extended-support | idle-opensearch | 0.09 | 0 | 55 |
+
+`--stage all`: 59 checks (46 must be found, 13 soft), about 78 minutes and about $1.30 at list price, at most about $2.10 if every wait and retry runs to its limit. The slow stages (rds, eks, search) are created first and waited for last, so they overlap.
+
+- **u0 / u1**: the scan that judges the check. u0 runs with `-usage-days 0`, so the idle checks judge minutes-old resources; u1 runs with `-usage-days 1`, so fresh resources are too young for the idle checks and the checks those would take over are judged instead. Both scans pass `-no-cost-explorer` (no $0.01 Cost Explorer requests) and `-no-history`.
+- **Soft**: the check needs CloudWatch's first datapoints for a resource minutes old. The u0 scan is retried (6 tries, 150 s apart, when a stage with soft checks runs); one still not seen is reported as NOT SEEN with the reason, not as a failure.
+- **SKIPPED**: when the account's plan, a quota or the region refuses a create, the run names the checks and AWS's answer and goes on. Any other error is SKIPPED (ERROR) and fails the run. Nothing half-made is kept: each resource is tracked for cleanup the moment it exists.
+- **Cleanup**: on success, failure or Ctrl-C everything the run created is deleted, with retries, and AWS is asked again (probes plus a sweep of the run's tag) to prove nothing billable is left. Anything left is printed with the exact command that deletes it. Two free leftovers are said by name: the custom metrics (CloudWatch has no delete; they expire) and the KMS key, which waits 7 days pending deletion (not billed).
+
+## Every check
+
+| Check | Plan | Status | How it is planted, or why not | moto e2e |
+|---|---|---|---|---|
+| `unattached-ebs` | free | planted-now | core, u1: 1 GiB gp2 volume, never attached | e2e-bundle.sh, e2e-moto.sh, e2e-pro30a.sh |
+| `stopped-instance` | free | planted-now | core, u1: t3.micro launched, then stopped | e2e-bundle.sh, e2e-moto.sh, e2e-pro29x.sh |
+| `idle-ip` | free | planted-now | core, u1: Elastic IP attached to nothing | e2e-bundle.sh, e2e-moto.sh, e2e-pro29n.sh |
+| `old-snapshots` | free | planted-now | core, u1: snapshot of a 1 GiB volume that is then deleted (`-snapshot-age 0`) | e2e-bundle.sh, e2e-moto.sh, e2e-pro30a.sh |
+| `gp2-to-gp3` | free | planted-now | compute, u1: gp2 root disk of the running t3.micro. core also tries a t2.micro, whose gp2 root it expects too; the Free plan refuses that launch, so it is reported SKIPPED | e2e-bundle.sh, e2e-moto.sh, e2e-pro29n.sh, e2e-pro29p.sh, e2e-pro29q.sh, e2e-pro29t.sh, e2e-pro29y.sh, e2e-pro30a.sh, e2e-pro30b.sh, e2e-pro30c.sh |
+| `log-retention` | free | planted-now | core, u1: log group with no retention | e2e-bundle.sh, e2e-moto.sh, e2e-pro29u.sh |
+| `idle-load-balancer` | free | planted-now | core, u1: ALB with a listener and an empty target group | e2e-bundle.sh, e2e-moto.sh |
+| `nat-no-s3-endpoint` | free | planted-now | core, u1: NAT gateway in the default VPC, which has no S3 gateway endpoint | e2e-bundle.sh, e2e-moto.sh |
+| `old-instance-type` | free | blocked-by-free-plan | the Free plan launches only Free Tier types (t3/t4g micro and small, c7i-flex.large, m7i-flex.large). core still tries a t2.micro and reports it SKIPPED with AWS's answer; eu-north-1 offers no t2/m4/c4/r4 anyway | e2e-bundle.sh, e2e-moto.sh, e2e-pro29t.sh, e2e-pro29x.sh, e2e-pro30a.sh, e2e-pro30c.sh |
+| `ec2-graviton` | free | planted-now | compute, u1: running t3.micro (x86); in u0 idle-ec2 may take it, so it is judged in u1 | e2e-moto.sh, e2e-pro29p.sh, e2e-pro29x.sh, e2e-pro29y.sh, e2e-pro30a.sh, e2e-pro30c.sh |
+| `idle-accelerator` | free | blocked-by-free-plan | Global Accelerator is not in the Free plan; it also needs a day of age | e2e-moto.sh, e2e-pro30a.sh |
+| `piops-to-gp3` | free | planted-now | compute, u1: 4 GiB io1 data disk with 100 IOPS, attached to the running t3.micro | e2e-bundle.sh, e2e-moto.sh, e2e-pro29q.sh |
+| `io1-to-io2` | free | too-expensive | needs an io1 Multi-Attach volume of about 32,000 IOPS: $0.0684 per IOPS-month and $0.1311 per GB-month in eu-north-1 come to about $3.10 an hour | e2e-bundle.sh, e2e-moto.sh |
+| `unused-secret` | free | planted-now | data, u1: Secrets Manager secret never read (`-secret-days 0`) | e2e-bundle.sh, e2e-moto.sh |
+| `ecr-cleanup` | free | planted-now | data, u1: empty ECR repository with no lifecycle policy | e2e-bundle.sh, e2e-moto.sh |
+| `lambda-x86` | free | planted-now | compute, u1: two Python functions on x86_64 (the same ones as lambda-errors and lambda-timeouts) | e2e-moto.sh |
+| `s3-abort-mpu` | free | planted-now | data, u1: bucket with no lifecycle rule for incomplete multipart uploads | e2e-bundle.sh, e2e-moto.sh |
+| `paid-s3-endpoint` | free | planted-now | network, u1: S3 interface endpoint in one subnet of the network stage's own VPC, which has no S3 gateway endpoint | e2e-bundle.sh, e2e-moto.sh |
+| `old-cache-nodes` | free | other | eu-north-1 offers no previous-generation node type (cache.t2, m3, m4, r3, r4 have no price there); costhound's moto e2e covers it | e2e-moto.sh |
+| `dynamodb-no-autoscaling` | free | planted-now | data, u1: provisioned table at 1 read and 11 write units (over the check's $5 a month floor), no auto scaling, read and written so idle-dynamodb doesn't take it | e2e-bundle.sh, e2e-moto.sh |
+| `fast-snapshot-restore` | free | too-expensive | $0.784 per AZ-hour in eu-north-1, billed for at least an hour | e2e-pro30a.sh |
+| `backup-orphans` | free | planted-now | data, u1: AWS Backup job of a 1 GiB volume, then the volume is deleted, so the recovery point's source is gone | e2e-moto.sh, e2e-pro29p.sh |
+| `efs-no-mount-targets` | free | planted-now | data, u1: EFS file system with no mount target (provisioned at 1 MiB/s, $6 a month, so it costs more than the $0.50 floor) | e2e-pro29g.sh |
+| `unused-ami` | free | planted-now | compute, u1: AMI registered from a snapshot of a blank 1 GiB volume, never launched | e2e-moto.sh |
+| `idle-dedicated-host` | free | blocked-by-free-plan | the Free plan denies ec2:AllocateHosts (a host also costs dollars an hour) | e2e-bundle.sh, e2e-moto.sh |
+| `disabled-kms-key` | free | planted-now | data, u1: KMS key, then disabled; cleanup schedules deletion (7 days minimum; a key pending deletion is not billed) | e2e-moto.sh |
+| `unused-private-ca` | free | blocked-by-free-plan | AWS Private CA is not in the Free plan; it also needs 30 days and costs $400 a month | e2e-moto.sh |
+| `rds-orphan-snapshot` | free | planted-now | rds, u1: manual snapshot of a db.t4g.micro that is deleted before the scans | e2e-moto.sh |
+| `empty-eks-cluster` | free | planted-now | eks, u1: EKS cluster on the default version with the STANDARD upgrade policy ($0.10 an hour, never the extended-support price), no nodes, in its own VPC with nothing running | e2e-moto.sh, e2e-pro29u.sh, e2e-pro30e.sh |
+| `nat-no-routes` | free | planted-now | core, u0: the core NAT gateway, which no route table points at (idle-nat may report it instead; either passes) | e2e-bundle.sh, e2e-moto.sh |
+| `idle-classic-lb` | free | planted-now | network, u1: internal Classic Load Balancer with no instances | e2e-moto.sh |
+| `rds-old-class` | free | other | eu-north-1 offers no previous-generation DB class (db.t2, m3, m4, r4 are not orderable there); costhound's moto e2e covers it | e2e-moto.sh, e2e-pro30b.sh |
+| `s3-versions-no-expiry` | free | planted-now | data, u1: versioned bucket with no rule that expires old versions | e2e-moto.sh |
+| `r53-unused-health-check` | free | planted-now | network, u1: Route 53 CALCULATED health check with no children, used by no record (calculated checks bill like AWS-endpoint checks: the first 50 are free) | e2e-moto.sh |
+| `empty-hosted-zone` | free | planted-now | network, u1: public hosted zone costhound-smoke-<id>.com with only its NS and SOA records (a zone deleted within 12 hours is not billed) | e2e-moto.sh |
+| `orphan-alarm` | free | planted-aged | 30 days: an alarm in INSUFFICIENT_DATA on a metric nothing publishes ($0.10 a month) | e2e-moto.sh, e2e-pro29p.sh |
+| `idle-dms-instance` | free | blocked-by-free-plan | DMS is not in the Free plan; it also needs 7 days | e2e-moto.sh |
+| `unused-workspace` | free | blocked-by-free-plan | WorkSpaces is not in the Free plan (and not offered in eu-north-1); it also needs 30 days | e2e-pro29r.sh |
+| `unused-capacity-reservation` | free | blocked-by-free-plan | the Free plan denies ec2:CreateCapacityReservation; it also needs a day | e2e-moto.sh, e2e-pro30a.sh |
+| `ec2-detailed-monitoring` | free | planted-now | compute, u1: the running t3.micro, with detailed monitoring turned on | e2e-moto.sh |
+| `rds-graviton` | free | planted-now | rds, u1: PostgreSQL 14 (the region's default 14 minor) on db.t3.micro (x86) | e2e-moto.sh, e2e-pro30b.sh |
+| `api-cache-unused` | free | planted-now | data, u1: REST API stage with a 0.5 GB cache ($0.02 an hour) and caching turned off for every method (`*/*`) | e2e-moto.sh, e2e-pro29s.sh |
+| `cloudtrail-duplicate` | free | planted-now | data, u1: two single-Region trails logging the same management events to one bucket (the second is flagged) | e2e-moto.sh |
+| `idle-nat` | pro | planted-now | network, u0: private NAT gateway in the network VPC that a route table points at. Soft: needs its first BytesOutToDestination datapoint | e2e-bundle.sh, e2e-moto.sh, e2e-pro29.sh |
+| `nat-cross-az` | pro | planted-aged | 2 days: two NAT gateways in two AZs, a route table sending one AZ's subnet to the other AZ's NAT, an instance there, and about 8 GB a day through that NAT (about $5) | e2e-moto.sh |
+| `nlb-cross-zone` | pro | planted-aged | 2 days: NLB in two AZs with cross-zone on, a healthy target in each AZ, and 12-16 GB a day through it | e2e-moto.sh, e2e-pro29b.sh |
+| `tgw-vpc-peering` | pro | blocked-by-free-plan | the Free plan denies Transit Gateway | e2e-moto.sh, e2e-pro29b.sh |
+| `endpoint-extra-zones` | pro | planted-now | network, u0: STS interface endpoint with private DNS in three AZs, in a VPC whose only in-use network interfaces are in one AZ, where an instance calls STS every 5 seconds: the two extra zones are about $15 a month. Soft: needs the endpoint's first BytesProcessed datapoint | e2e-moto.sh, e2e-pro29b.sh |
+| `nat-share-nonprod` | pro | planted-aged | 2 days: two NAT gateways tagged env=dev in two AZs, each routed from its own AZ and moving over 1 GiB a day | e2e-moto.sh, e2e-pro29.sh |
+| `data-transfer-spend` | pro | covered-only-by-moto-e2e | needs $25 of billed data transfer of one kind in 30 days (about 280 GB out to the internet); not worth buying for a smoke test | e2e-pro29u.sh |
+| `cost-anomalies` | pro | other | account state, not a plant, and read through Cost Explorer's anomaly API ($0.01 a request), which the smoke test turns off with -no-cost-explorer. It fires as no-anomaly-monitors on an account with no monitor; real anomalies need billing history | e2e-moto.sh |
+| `quiet-load-balancer` | pro | planted-aged | 1 day: ALB with a listener and one registered target, no requests | e2e-bundle.sh |
+| `eks-extended-support` | pro | too-expensive | a cluster on a version in extended support costs $0.60 an hour in eu-north-1 ($0.10 + $0.50 extended support) | e2e-pro29u.sh, e2e-pro29y.sh |
+| `rds-extended-support` | pro | planted-now | rds, u1: PostgreSQL 14, default minor (standard support ends 2027-02-28): fires as the 180-day forecast, with no surcharge yet | e2e-moto.sh, e2e-pro29i.sh |
+| `elasticache-extended-support` | pro | planted-now | data, u1: Redis 6.2 on cache.t4g.micro (standard support ends 2027-02-01): fires as the 180-day forecast, with no surcharge yet | e2e-pro29h.sh |
+| `idle-dynamodb` | pro | planted-now | data, u0: a separate provisioned table, 1 read and 1 write unit, never read or written. Soft: needs its first ConsumedCapacity datapoint | e2e-bundle.sh, e2e-pro29q.sh, e2e-pro30e.sh |
+| `dynamodb-stale-ondemand` | pro | planted-aged | 91 days: on-demand table with no reads or writes | e2e-pro29e.sh, e2e-pro29q.sh |
+| `dynamodb-ondemand-steady` | pro | planted-aged | 91 days: on-demand table with steady traffic worth $5 a month more than provisioned | e2e-pro29e.sh |
+| `idle-dynamodb-index` | pro | planted-aged | 90 days: a GSI written in the first week, never read, costing $1 a month or more | e2e-pro29l.sh |
+| `dynamodb-table-class` | pro | planted-now | data, u0: provisioned table created as Standard-IA at 45 write units, read and written: Standard capacity is 20% cheaper, about $5.80 a month (floors $5 and 15%). Soft: needs its first ConsumedCapacity datapoints, and AWS must not count the creation as a class change (the check waits 30 days after one; then it is planted-aged, 30 days) | e2e-pro29e.sh, e2e-pro29l.sh |
+| `dynamodb-autoscaling-floor` | pro | planted-aged | 15 days: provisioned table with auto scaling whose minimum sits $10 a month above what it uses | e2e-pro29e.sh, e2e-pro29q.sh |
+| `quiet-accelerator` | pro | blocked-by-free-plan | Global Accelerator is not in the Free plan | e2e-pro29w.sh, e2e-pro30a.sh |
+| `lambda-errors` | pro | planted-now | compute, u1: 3008 MB function that sleeps 30 s and then fails, called 200 times asynchronously with retries off: over 100 errors, about 17,600 GB-seconds in a day, about $9 a month projected (floor $5); about $0.29 once, inside the Lambda free tier | e2e-pro29j.sh |
+| `lambda-timeouts` | pro | planted-now | compute, u1: 128 MB function with a 1 s timeout that sleeps 3 s, called 110 times (100 calls or more, p90 duration at the timeout) | e2e-pro29j.sh |
+| `idle-provisioned-concurrency` | pro | planted-aged | 1 day: provisioned concurrency of 1 on a 128 MB alias that nobody calls (about $0.05 a day) | e2e-moto.sh, e2e-pro29j.sh |
+| `aurora-serverless-pause` | pro | planted-aged | 14 days: Aurora Serverless v2 with a 0.5 ACU minimum, idle | e2e-moto.sh, e2e-pro30b.sh, e2e-pro30e.sh |
+| `idle-ecs-service` | pro | planted-aged | 16 days: Fargate service behind an ALB target group with no requests | e2e-bundle.sh, e2e-moto.sh, e2e-pro30e.sh |
+| `ecs-cluster-overprovisioned` | pro | planted-aged | 15 days: three EC2 container instances of one type with little reserved | e2e-pro29l.sh |
+| `fargate-oversized` | pro | planted-aged | 1 day after the service's deployment: 512 CPU / 1024 MB task that idles | e2e-pro29l.sh |
+| `fargate-x86` | pro | planted-now | compute, u1: Fargate service, 256 CPU / 512 MB, x86, one task with a public IP in the default VPC, no load balancer | e2e-pro29l.sh |
+| `elasticache-oversized` | pro | planted-aged | 31 days: a non-burstable node (cache.t* is left out by design) with real traffic | e2e-pro29h.sh |
+| `elasticache-redis-to-valkey` | pro | planted-now | data, u1: the Redis 6.2 node (in u0 idle-elasticache may take it) | e2e-pro29h.sh |
+| `rds-oversized` | pro | planted-aged | 2 days (across a UTC midnight): a non-burstable class such as db.m5.xlarge with one client connection a day | e2e-pro29d.sh, e2e-pro30b.sh |
+| `rds-piops-to-gp3` | pro | planted-aged | 2 days (across a UTC midnight): an io1 database at the io1 minimum of 100 GiB and 1000 IOPS | e2e-pro29d.sh, e2e-pro30b.sh |
+| `custom-metrics` | pro | planted-now | data, u1: 120 custom metrics put once in one namespace (the check needs 100 or more); billed for the hour they were put, about $0.05; CloudWatch has no delete, they expire | e2e-moto.sh, e2e-pro29q.sh, e2e-pro29v.sh |
+| `s3-cold-standard-bucket` | pro | planted-aged | 32 days: 1 TiB in S3 Standard with a request-metrics filter and no GETs | e2e-moto.sh, e2e-pro29.sh, e2e-pro29c.sh |
+| `s3-standard-no-tiering` | pro | planted-aged | 1-2 days: 1 TiB in S3 Standard (the first daily size datapoint) | e2e-moto.sh |
+| `idle-efs` | pro | planted-now | data, u0: EFS with one mount target and no client, provisioned at 1 MiB/s. Soft: needs a complete ClientConnections series | e2e-pro29g.sh |
+| `efs-provisioned-throughput` | pro | planted-aged | 2 days: provisioned at 2 MiB/s or more with a mounted client doing daily reads, writes and metadata calls | e2e-pro29g.sh |
+| `idle-kinesis` | pro | blocked-by-free-plan | Kinesis Data Streams is not in the Free plan | e2e-bundle.sh |
+| `opensearch-extended-support` | pro | planted-now | search, u1: OpenSearch 2.3 domain on one t3.small.search with a 10 GiB gp2 volume ($0.041 an hour plus the same again for extended support) | e2e-moto.sh |
+| `idle-opensearch` | pro | planted-now | search, u0: the same domain, never queried. Soft: needs its first request and node datapoints | e2e-pro29o.sh |
+| `idle-transfer-server` | pro | blocked-by-free-plan | Transfer Family is not in the Free plan | e2e-moto.sh, e2e-pro29n.sh |
+| `idle-resolver-endpoint` | pro | planted-aged | 31 days: a Resolver endpoint with two IPs and no queries (about $0.25 an hour) | e2e-moto.sh, e2e-pro29k.sh |
+| `idle-dx-connection` | pro | blocked-by-free-plan | Direct Connect is not in the Free plan, and it needs a physical port held 14 days | e2e-pro29s.sh |
+| `lightsail-waste` | pro | planted-now | data, u1: Lightsail static IP attached to nothing and an 8 GB disk attached to nothing | e2e-pro29w.sh |
+| `idle-appstream-fleet` | pro | blocked-by-free-plan | AppStream 2.0 is not in the Free plan (and not offered in eu-north-1) | e2e-pro29v.sh |
+| `idle-osi-pipeline` | pro | planted-aged | 2 days: OpenSearch Ingestion pipeline with one OCU and no data (about $0.24 an hour) | e2e-pro29s.sh |
+| `idle-mq` | pro | planted-aged | 15 days: mq.t3.micro broker with no connections | e2e-pro29m.sh |
+| `idle-apprunner-service` | pro | blocked-by-free-plan | App Runner is not in the Free plan (and not offered in eu-north-1) | e2e-pro29v.sh |
+| `idle-docdb-elastic` | pro | blocked-by-free-plan | DocumentDB Elastic is not in the Free plan (and not offered in eu-north-1) | e2e-pro29v.sh |
+| `unused-shield-advanced` | pro | cannot-plant-purchase | Shield Advanced is a one-year subscription at $3,000 a month | e2e-pro29t.sh |
+| `cloudfront-dedicated-ip-ssl` | pro | too-expensive | dedicated-IP custom SSL is $600 a month (about $0.82 an hour) and needs a domain and its certificate | e2e-pro29t.sh |
+| `idle-fsx` | pro | blocked-by-free-plan | FSx is not in the Free plan; it also needs 31 days | e2e-moto.sh, e2e-pro29p.sh |
+| `idle-opensearch-serverless` | pro | planted-aged | 1 day: an empty collection group with minimum OCUs above zero | e2e-moto.sh |
+| `idle-sagemaker-endpoint` | pro | other | needs a model with a serving container that answers /ping before the endpoint reaches InService; the smoke test does not build one | e2e-bundle.sh |
+| `idle-bedrock-provisioned-throughput` | pro | cannot-plant-purchase | Provisioned Throughput is bought in model units (tens of dollars an hour, terms of months) and needs 15 days | e2e-moto.sh |
+| `stale-synthetics-canary` | pro | planted-aged | 31 days: a canary that fails every run | e2e-moto.sh |
+| `idle-sagemaker-notebook` | pro | planted-aged | 30 days: ml.t3.medium notebook in service and never modified | e2e-moto.sh |
+| `idle-kendra-index` | pro | blocked-by-free-plan | Kendra is not in the Free plan (and not offered in eu-north-1) | e2e-moto.sh |
+| `comprehend-idle-endpoint` | pro | blocked-by-free-plan | Comprehend is not in the Free plan (and not offered in eu-north-1) | e2e-pro29r.sh |
+| `idle-glue-session` | pro | too-expensive | a session has at least 2 workers: 2 DPU at $0.277-0.44 per DPU-hour in eu-north-1 is $0.55-0.88 an hour, and it must be 30 minutes old | e2e-pro29r.sh |
+| `opensearch-oversized` | pro | planted-aged | 2 days: an xlarge data node with low CPU and heap and one request a day (about $0.30 an hour) | e2e-pro29o.sh |
+| `idle-emr-serverless-app` | pro | blocked-by-free-plan | EMR Serverless is not in the Free plan | e2e-moto.sh, e2e-pro30e.sh |
+| `idle-neptune-graph` | pro | blocked-by-free-plan | Neptune Analytics is not in the Free plan | e2e-moto.sh |
+| `keyspaces-provisioned-unused` | pro | blocked-by-free-plan | Keyspaces is not in the Free plan | e2e-moto.sh |
+| `redshift-oversized` | pro | blocked-by-free-plan | Redshift is not in the Free plan | e2e-moto.sh, e2e-pro29o.sh, e2e-pro30c.sh |
+| `idle-redshift` | pro | blocked-by-free-plan | Redshift is not in the Free plan | e2e-bundle.sh, e2e-pro29m.sh, e2e-pro29o.sh, e2e-pro30c.sh |
+| `idle-tgw-attachment` | pro | blocked-by-free-plan | the Free plan denies Transit Gateway | e2e-pro29k.sh |
+| `idle-elasticache` | pro | planted-now | data, u0: the Redis 6.2 cache.t4g.micro node, nothing connected ($0.02 an hour). Soft: needs its first CPU and command datapoints | e2e-pro29h.sh |
+| `idle-msk` | pro | blocked-by-free-plan | MSK is not in the Free plan | e2e-pro29m.sh |
+| `idle-client-vpn` | pro | blocked-by-free-plan | the Free plan denies Client VPN | e2e-pro29w.sh |
+| `vpn-tunnels-down` | pro | blocked-by-free-plan | the Free plan denies Site-to-Site VPN | e2e-moto.sh, e2e-pro29k.sh |
+| `idle-rds` | pro | planted-now | rds, u0: the Multi-AZ db.t4g.micro, nothing connected (the PostgreSQL 14 database has a replica, so idle-rds leaves it out). Soft: needs its first DatabaseConnections datapoints | e2e-pro29d.sh, e2e-pro29i.sh, e2e-pro29n.sh, e2e-pro30b.sh |
+| `idle-rds-replica` | pro | planted-now | rds, u0: read replica of the PostgreSQL 14 database, nothing connected. Soft: needs its first DatabaseConnections datapoints | e2e-pro29i.sh |
+| `idle-db-cluster` | pro | planted-aged | 1 day: Aurora cluster with one db.t4g.medium writer and no connections | e2e-pro29i.sh, e2e-pro30b.sh |
+| `aurora-storage-config` | pro | planted-aged | 2 days: Aurora cluster with a connection and enough I/O or instance cost for a $20 a month change | e2e-pro29d.sh, e2e-pro30b.sh |
+| `quiet-classic-lb` | pro | planted-now | network, u0: internal Classic Load Balancer with one healthy instance and no requests. Soft: needs its first HealthyHostCount datapoint | e2e-pro29k.sh |
+| `idle-network-firewall` | pro | blocked-by-free-plan | Network Firewall is not in the Free plan; it also needs 14 days ($0.40 an hour) | e2e-moto.sh |
+| `ec2-sqlserver-overprovisioned` | pro | blocked-by-free-plan | needs a 12xlarge or bigger Windows + SQL Server instance; the Free plan launches only Free Tier types | e2e-moto.sh, e2e-pro29t.sh |
+| `idle-ec2` | pro | planted-now | compute, u0: the running t3.micro. Soft: its boot can push CPU past the 10% peak idle-ec2 allows for the day | e2e-pro29f.sh, e2e-pro29n.sh, e2e-pro29t.sh, e2e-pro29x.sh, e2e-pro29y.sh, e2e-pro29z.sh, e2e-pro30c.sh |
+| `idle-emr` | pro | blocked-by-free-plan | EMR is not in the Free plan | e2e-pro29o.sh, e2e-pro29t.sh, e2e-pro30e.sh |
+| `emr-no-auto-termination` | pro | blocked-by-free-plan | EMR is not in the Free plan | e2e-moto.sh, e2e-pro29o.sh, e2e-pro29t.sh |
+| `emr-prev-gen-instances` | pro | blocked-by-free-plan | EMR is not in the Free plan, and previous-generation types are not Free Tier types | e2e-pro29t.sh |
+| `spot-candidate-nonprod` | pro | planted-now | compute, u1: Auto Scaling group of one t3.micro tagged env=dev | e2e-pro29.sh, e2e-pro29y.sh, e2e-pro30c.sh |
+| `quiet-api-cache` | pro | planted-aged | 1 day after the stage's last update: a 0.5 GB stage cache with caching on and no hits or misses | e2e-pro29s.sh |
+| `idle-attached-ebs` | pro | planted-now | compute, u0: raw 1 GiB gp3 and 4 GiB io1 data disks on the running t3.micro. Soft: needs the volumes' first datapoints | e2e-pro29f.sh, e2e-pro29q.sh, e2e-pro29t.sh |
+| `ebs-provisioned-performance` | pro | planted-aged | 15 days: gp3 or io1/io2 data disk with IOPS above what it uses | e2e-pro29f.sh, e2e-pro29q.sh |
+| `eks-overrequested` | pro | planted-aged | 1 day: EKS cluster with Free Tier nodes and Container Insights, pods requesting far more than they use | e2e-moto.sh, e2e-pro29y.sh |
+| `eks-nodegroup-underused` | pro | planted-aged | 1 day: managed node group of 2+ m7i-flex.large (Free Tier) with Container Insights and $20 a month to save | e2e-pro29.sh, e2e-pro29y.sh |
+| `idle-memorydb` | pro | blocked-by-free-plan | MemoryDB is not in the Free plan | e2e-pro29o.sh |
+| `idle-rds-proxy` | pro | planted-aged | 2 days: RDS Proxy in front of a db.t4g.micro with no client connections | e2e-pro29n.sh |
+| `idle-dax` | pro | blocked-by-free-plan | DAX is not in the Free plan | e2e-pro29m.sh |
+| `idle-cloudhsm` | pro | blocked-by-free-plan | CloudHSM is not in the Free plan (about $1.50 an hour) | e2e-pro29s.sh |
+| `idle-mwaa` | pro | blocked-by-free-plan | MWAA is not in the Free plan | e2e-pro29v.sh |
+| `redshift-orphan-snapshot` | pro | blocked-by-free-plan | Redshift is not in the Free plan; it also needs 30 days | e2e-pro29m.sh, e2e-pro30c.sh |
+| `waf-unused-web-acl` | pro | planted-now | network, u1: regional web ACL with no rules, attached to nothing ($5 a month prorated) | e2e-moto.sh, e2e-pro29n.sh |
+| `rds-multiaz-nonprod` | pro | planted-now | rds, u1: Multi-AZ db.t4g.micro tagged env=dev | e2e-pro29d.sh, e2e-pro30b.sh |
+| `burstable-surplus-credits` | pro | planted-aged | 8 days: t3.small in unlimited mode burning CPU above baseline every day | e2e-moto.sh, e2e-pro29f.sh |
+| `workspace-billing-mode` | pro | blocked-by-free-plan | WorkSpaces is not in the Free plan; it also needs 14 days of use and -usage-days 14 | e2e-pro29r.sh |
+| `log-ingest` | pro | planted-now | data, u1: log group with a few events (the check needs -usage-days 1 or more) | e2e-pro29u.sh |
+| `flow-logs-duplicate` | pro | planted-now | network, u1: a VPC flow log and a subnet flow log in that VPC, to two log groups | e2e-pro29b.sh |
+| `public-ipv4-in-use` | pro | planted-now | compute, u1: the running t3.micro's auto-assigned public IPv4 | e2e-moto.sh, e2e-pro29n.sh |
+| `idle-endpoint` | pro | planted-now | network, u0: KMS interface endpoint in one subnet that nothing calls. Soft: CloudWatch must answer for the endpoint's BytesProcessed (a new endpoint may have no series yet) | e2e-bundle.sh |
+| `cost-hub` | pro | other | account state, not a plant: an account not enrolled in Cost Optimization Hub gets 'Cost Optimization Hub is off'; the run reports it when seen (soft). Recommendations need enrollment and AWS's own analysis | e2e-pro29x.sh, e2e-pro29z.sh |
+| `compute-optimizer` | pro | covered-only-by-moto-e2e | needs enrollment and about 14 days of AWS analysis before AWS recommends anything | e2e-moto.sh, e2e-pro29x.sh, e2e-pro29z.sh |
+| `commitment-underused` | pro | cannot-plant-purchase | needs a bought Reserved Instance or Savings Plan (the Free plan also denies buying them) | e2e-moto.sh, e2e-pro29x.sh, e2e-pro29z.sh |
+| `commitments` | team | covered-only-by-moto-e2e | purchase recommendations come from Cost Optimization Hub after weeks of usage history | e2e-moto.sh, e2e-pro29x.sh, e2e-pro29z.sh |
+| `commitments-expiring` | team | cannot-plant-purchase | needs a Reserved Instance or Savings Plan ending within 30 days | e2e-moto.sh |
+| `off-hours` | team | planted-aged | 14-28 days: a non-prod resource idle the same hours every week and busy the rest | e2e-moto.sh, e2e-pro29.sh, e2e-pro29d.sh, e2e-pro29o.sh, e2e-pro29x.sh, e2e-pro29z.sh, e2e-pro30b.sh, e2e-pro30c.sh, e2e-pro30d.sh |

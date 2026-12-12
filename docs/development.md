@@ -6,10 +6,10 @@ make e2e      # runs the real binary against moto (a local AWS emulator), seeded
 make release  # official binaries for linux/darwin/windows, a .gz of each + SHA256SUMS in dist/
 ```
 
-Real-AWS smoke test, on an account you own. It creates tiny tagged waste for about 15 minutes (a few cents), scans it, checks every planted resource was found, then deletes it all, even if a step fails. It refuses to start if the profile's account isn't the account ID you pass:
+Real-AWS smoke test, on an account you own. It plants small tagged waste, scans it, checks every planted resource was found, then deletes it all (also when a step fails or on Ctrl-C) and asks AWS to prove nothing billable is left. It refuses to start if the profile's account isn't the account ID you pass, and without `--yes` it only prints the plan and its cost. Stages: `core` (the default, about 20 minutes and a few cents), `network`, `compute`, `data`, `rds`, `eks`, `search`, or `all` (59 checks, about 80 minutes, about $1.30). Default region eu-north-1 (`SMOKE_REGION`). Which check each stage proves, and why the rest can't be proven on a real account: [aws-real-coverage.md](aws-real-coverage.md).
 
 ```
-make build && scripts/real-aws-smoke.sh <profile> <account-id>
+make build && scripts/real-aws-smoke.sh <profile> <account-id> --stage all --yes
 ```
 
 Real-GCP smoke test, on a project you own. It creates small labelled waste (a few cents to under 50 cents, by stage), scans it, checks every planted resource was found, then deletes it all, even if a step fails. It uses only the gcloud login in `~/.config/gcloud-costhound` and refuses to start with any other, and it only prints the plan and the cost until `COSTHOUND_SMOKE_CONFIRM` names the project:
