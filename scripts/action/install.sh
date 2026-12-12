@@ -66,10 +66,12 @@ verify_sum() {
   if [ -z "$want" ]; then
     echo "::error::SHA256SUMS of $tag has no line for $1"; exit 1
   fi
+  # The file is hashed from stdin: given a name with a backslash (RUNNER_TEMP
+  # on a Windows runner), both tools put a "\" before the checksum.
   if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$dir/$1" | awk '{print $1}')
+    got=$(sha256sum < "$dir/$1" | awk '{print $1}')
   else
-    got=$(shasum -a 256 "$dir/$1" | awk '{print $1}')
+    got=$(shasum -a 256 < "$dir/$1" | awk '{print $1}')
   fi
   if [ "$got" != "$want" ]; then
     echo "::error::checksum mismatch for $1 (want $want, got $got)"; exit 1

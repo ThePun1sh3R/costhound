@@ -464,6 +464,7 @@ func TestActionInstallScript(t *testing.T) {
 	cases := []struct {
 		name     string
 		windows  bool
+		tempName string            // RUNNER_TEMP's folder name, when the case needs a special one
 		files    map[string][]byte // the release's files, SHA256SUMS included
 		tools    installTools
 		wantOK   bool
@@ -602,6 +603,59 @@ func TestActionInstallScript(t *testing.T) {
 			wantGets: []string{"SHA256SUMS", exe + ".gz"},
 			wantOut:  "::error::checksum mismatch for " + exe + ".gz (",
 		},
+		// RUNNER_TEMP on a Windows runner is a backslash path (D:\a\_temp), and
+		// sha256sum and shasum mark a file name with a backslash by a "\"
+		// before the checksum: the script hashes from stdin instead.
+		{
+			name: "Windows runner, backslash in RUNNER_TEMP: exe.gz asset", windows: true, tempName: `D:\a\_temp`,
+			files: map[string][]byte{
+				exe: raw, exe + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, exe) + sumLine(gz, exe+".gz")),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", exe + ".gz"},
+		},
+		{
+			name: "Windows runner, backslash in RUNNER_TEMP: plain exe", windows: true, tempName: `D:\a\_temp`,
+			files: map[string][]byte{
+				exe:          raw,
+				"SHA256SUMS": []byte(sumLine(raw, exe)),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", exe},
+		},
+		{
+			name: "Windows runner, backslash in RUNNER_TEMP, shasum only: exe.gz asset", windows: true, tempName: `D:\a\_temp`,
+			files: map[string][]byte{
+				exe: raw, exe + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, exe) + sumLine(gz, exe+".gz")),
+			},
+			tools:  installTools{noSha256sum: true},
+			wantOK: true, wantGets: []string{"SHA256SUMS", exe + ".gz"},
+		},
+		{
+			name: "backslash in RUNNER_TEMP: gz asset", tempName: `odd\temp`,
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", asset + ".gz"},
+		},
+		{
+			name: "backslash in RUNNER_TEMP: plain binary", tempName: `odd\temp`,
+			files: map[string][]byte{
+				asset:        raw,
+				"SHA256SUMS": []byte(sumLine(raw, asset)),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", asset},
+		},
+		{
+			name: "backslash in RUNNER_TEMP: bad checksum of the gz asset refuses", tempName: `odd\temp`,
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + wrong + "  " + asset + ".gz\n"),
+			},
+			wantGets: []string{"SHA256SUMS", asset + ".gz"},
+			wantOut:  "::error::checksum mismatch for " + asset + ".gz (",
+		},
 	}
 
 	for _, c := range cases {
@@ -614,6 +668,12 @@ func TestActionInstallScript(t *testing.T) {
 			}
 			log := filepath.Join(t.TempDir(), "gets.log")
 			tmp := t.TempDir()
+			if c.tempName != "" {
+				tmp = filepath.Join(tmp, c.tempName)
+				if err := os.Mkdir(tmp, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
 			output := filepath.Join(t.TempDir(), "github-output")
 			runnerOS, name := "Linux", "costhound"
 			if c.windows {
