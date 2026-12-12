@@ -180,7 +180,7 @@ func TestAWSScanStopsWhenTheLoginExpires(t *testing.T) {
 	t.Setenv("AWS_CONFIG_FILE", config)
 	e.arm(10, "ExpiredToken", "ExpiredTokenException", false)
 	code, text, stderr, _ := scan("-profile", "ci-scan")
-	rows := regexp.MustCompile(`(?m)^  [0-9]+ AWS reads? +credentials expired during the scan +`).FindAllString(text, -1)
+	rows := regexp.MustCompile(`(?m)^  [0-9]+ AWS reads? +credentials refused as expired +`).FindAllString(text, -1)
 	if code != 0 || !strings.HasPrefix(text, report.IncompleteBanner(report.CutCredentials)+"\n") || len(rows) != 1 ||
 		strings.Contains(text, "network error") || !strings.Contains(stderr, "(for SSO: aws sso login --profile ci-scan) and rerun\n") {
 		t.Fatalf("exit %d; text:\n%s\nstderr:\n%s", code, text, stderr)
@@ -215,7 +215,7 @@ func TestAWSScanReadsOnPastDeniedAndInvalidKeys(t *testing.T) {
 		e.arm(10, tc.xml, tc.json, tc.once)
 		code, stdout, stderr, sent, answered := scan()
 		if code != 0 || !answered || reportIncomplete(t, stdout) != "" || expiredLine.MatchString(stderr) || sent*4 < full*3 ||
-			strings.Contains(stdout, "credentials expired") {
+			strings.Contains(stdout, "refused as expired") {
 			t.Fatalf("%s (once %v): exit %d, %d of %d calls; stderr:\n%s\nstdout:\n%s", tc.xml, tc.once, code, sent, full, stderr, stdout)
 		}
 	}

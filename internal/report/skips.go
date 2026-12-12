@@ -391,8 +391,9 @@ func apiErrorCode(text string) (string, bool) {
 const throttledReason = "throttled"
 
 // expiredReason is the one row that every read refused because the AWS
-// login expired becomes.
-const expiredReason = "credentials expired during the scan"
+// login expired becomes. It also fits a lone refusal at a login's renewal,
+// which doesn't stop the scan.
+const expiredReason = "credentials refused as expired"
 
 // displayReason turns a raw skip error into the short phrase shown in the
 // human report. JSON keeps the original text.

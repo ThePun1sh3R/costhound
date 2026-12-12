@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // Only a login that ran out counts as expired: an expired session token, or
@@ -271,5 +272,54 @@ func TestExpiredLoginFiresOnTheNextRead(t *testing.T) {
 	}
 	if j.sent != 4 {
 		t.Fatalf("%d reads sent", j.sent)
+	}
+}
+
+// A login that expired can get other answers between its expired ones: a
+// throttle, a server fault, a key a region doesn't know, a network error.
+// None of those shows AWS took the login, so they don't clear the noted
+// refusal: strictly alternating with them, the hook fires on the second
+// expired read (call 3). A worked read or a denial does show it, and clears
+// the note each time.
+func TestDeadLoginAmongOtherAnswers(t *testing.T) {
+	status503 := &smithyhttp.ResponseError{Response: &smithyhttp.Response{Response: &http.Response{StatusCode: 503}},
+		Err: &smithy.GenericAPIError{Code: "SlowDownPlease"}}
+	for name, tc := range map[string]struct {
+		other error
+		first int // the call the hook first fires on; 0: never
+	}{
+		"invalid key":     {&smithy.GenericAPIError{Code: "InvalidClientTokenId"}, 3},
+		"unknown client":  {&smithy.GenericAPIError{Code: "UnrecognizedClientException"}, 3},
+		"auth failure":    {&smithy.GenericAPIError{Code: "AuthFailure"}, 3},
+		"bad signature":   {&smithy.GenericAPIError{Code: "SignatureDoesNotMatch"}, 3},
+		"clock off":       {&smithy.GenericAPIError{Code: "RequestExpired"}, 3},
+		"throttle":        {&smithy.GenericAPIError{Code: "ThrottlingException"}, 3},
+		"server fault":    {&smithy.GenericAPIError{Code: "ServiceUnavailable"}, 3},
+		"fault set":       {&smithy.GenericAPIError{Code: "Odd", Fault: smithy.FaultServer}, 3},
+		"5xx status":      {status503, 3},
+		"network error":   {errors.New("dial tcp: i/o timeout"), 3},
+		"denied (judged)": {&smithy.GenericAPIError{Code: "AccessDenied"}, 0},
+		"worked":          {nil, 0},
+	} {
+		l := New()
+		fired, first := 0, 0
+		l.OnExpiredCredentials(func() { fired++ })
+		for call := 1; call <= 200; call++ {
+			err := error(&smithy.GenericAPIError{Code: "ExpiredToken"})
+			if call%2 == 0 {
+				err = tc.other
+			}
+			start := time.Now()
+			time.Sleep(time.Microsecond)
+			if f := l.checkLogin(start, err); f != nil {
+				f()
+				if first == 0 {
+					first = call
+				}
+			}
+		}
+		if first != tc.first || (tc.first == 0) != (fired == 0) {
+			t.Errorf("%s: hook first fired on call %d (want %d), %d times in all", name, first, tc.first, fired)
+		}
 	}
 }

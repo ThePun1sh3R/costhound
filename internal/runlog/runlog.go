@@ -122,16 +122,15 @@ func (l *Log) handle(ctx context.Context, in middleware.InitializeInput, next mi
 // checkLogin returns the expired-login hook when the failure of a call
 // that started at start confirms that the login expired: the call failed
 // as expired (IsExpiredCredentials) and started after an earlier call
-// failed that way, with no call in between that AWS answered otherwise.
+// failed that way, with no call in between that shows AWS took the login
+// (loginTaken).
 // One such failure is not enough: a login that renews itself (an assumed
 // role, SSO, aws login, credential_process) can have a read signed just
 // before its expiry reach AWS just after it, and the next read then works
 // with the renewed login. A login that really expired fails the next read
 // too, renewal included, so the scan still stops within a few calls.
 func (l *Log) checkLogin(start time.Time, err error) func() {
-	expired := IsExpiredCredentials(err)
-	var api smithy.APIError
-	answered := err == nil || (!expired && errors.As(err, &api)) // AWS took the login
+	expired, taken := IsExpiredCredentials(err), loginTaken(err)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	switch {
@@ -139,10 +138,59 @@ func (l *Log) checkLogin(start time.Time, err error) func() {
 		l.expiredSince = time.Now()
 	case expired && start.After(l.expiredSince):
 		return l.expired
-	case answered && !l.expiredSince.IsZero() && start.After(l.expiredSince):
+	case taken && !l.expiredSince.IsZero() && start.After(l.expiredSince):
 		l.expiredSince = time.Time{} // the login was renewed
 	}
 	return nil
+}
+
+// notAuthenticatedCodes are AWS answers given without taking the login: a
+// key, token or signature it didn't accept (InvalidClientTokenId and
+// UnrecognizedClientException are also what a region the account hasn't
+// enabled answers), or a clock that is off.
+var notAuthenticatedCodes = map[string]bool{
+	"InvalidClientTokenId":        true,
+	"UnrecognizedClientException": true,
+	"AuthFailure":                 true,
+	"InvalidAccessKeyId":          true,
+	"InvalidToken":                true,
+	"RequestExpired":              true,
+	"SignatureDoesNotMatch":       true,
+}
+
+// serverFaultCodes are the codes of a 5xx answer: AWS itself failed, maybe
+// before it looked at the login.
+var serverFaultCodes = map[string]bool{
+	"ServiceUnavailable":          true,
+	"ServiceUnavailableException": true,
+	"Unavailable":                 true,
+	"InternalFailure":             true,
+	"InternalError":               true,
+	"InternalServerError":         true,
+	"InternalServerException":     true,
+	"InternalServiceError":        true,
+	"ServiceException":            true,
+}
+
+// loginTaken reports whether a call's outcome shows AWS took the run's
+// login: it worked, or AWS judged it on its merits (a denial, a missing
+// resource). Not a throttle, a server fault, an expired login or a key,
+// signature or clock AWS refused: AWS can answer those to a login that has
+// expired. A failure without an AWS answer (the network) shows nothing.
+func loginTaken(err error) bool {
+	if err == nil {
+		return true
+	}
+	var api smithy.APIError
+	if !errors.As(err, &api) || IsExpiredCredentials(err) {
+		return false
+	}
+	code := api.ErrorCode()
+	if IsThrottledCode(code) || notAuthenticatedCodes[code] || serverFaultCodes[code] || api.ErrorFault() == smithy.FaultServer {
+		return false
+	}
+	var resp interface{ HTTPStatusCode() int }
+	return !errors.As(err, &resp) || resp.HTTPStatusCode() < 500
 }
 
 // OnExpiredCredentials calls f each time a call's failure confirms that the
