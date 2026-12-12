@@ -88,6 +88,8 @@ gcloud projects add-iam-policy-binding <project-id> --member="user:<email>" --ro
 gcloud auth application-default login
 ```
 
+costhound looks for the login in this order: `$GOOGLE_APPLICATION_CREDENTIALS`, then `$CLOUDSDK_CONFIG/application_default_credentials.json` if you set `$CLOUDSDK_CONFIG` (a second gcloud folder), then the default gcloud folder. With `$CLOUDSDK_CONFIG` set and no file there, it stops; it never falls back to the default folder's login. Each scan and `-check` says which login it uses, and the account when the file names it.
+
 With one `-projects` value, that project is the quota project. Otherwise pass `-quota-project <project-id>` or set `$GOOGLE_CLOUD_QUOTA_PROJECT`. costhound sends it as `x-goog-user-project` on every call so Google knows which project to count the call against.
 
 Team, service account via ADC (for example `$GOOGLE_APPLICATION_CREDENTIALS`, or an attached account on the host):
@@ -246,6 +248,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 | FIX | What to do |
 |---|---|
 | `Application Default Credentials not found` / `gcloud auth application-default login` | Run that login; a service-account ADC needs a Team key |
+| `Application Default Credentials not found at … (CLOUDSDK_CONFIG is set)` | Run `gcloud auth application-default login` with the same `$CLOUDSDK_CONFIG`, or unset it to use the default gcloud folder |
 | `grant roles/viewer on project …` | Bind Viewer on the project |
 | `grant roles/recommender.viewer on project …` | Bind Recommender Viewer on the project |
 | `quota-project: not set` / `-quota-project is required` | Pass `-quota-project` (a project you can bill API quota to, usually the one you scan) or set `$GOOGLE_CLOUD_QUOTA_PROJECT` |
