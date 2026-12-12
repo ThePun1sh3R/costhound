@@ -3,6 +3,7 @@ package inventory
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // itemReaders is how many per-item reads (one bucket's settings, one table's
@@ -16,6 +17,21 @@ const itemReaders = 8
 // balancers, so they go slower and leave the client's retry budget room
 // when ELB throttles.
 const lbReaders = 4
+
+// ItemCount counts the per-item reads of the loops run under the context
+// CountItems gives it: how many items they queued and how many reads are
+// done. The scan's heartbeat line reads it while they run.
+type ItemCount struct{ items, done atomic.Int64 }
+
+// Counts returns how many reads are done and how many items were queued.
+func (c *ItemCount) Counts() (done, items int64) { return c.done.Load(), c.items.Load() }
+
+type itemCountKey struct{}
+
+// CountItems returns ctx carrying c: readItems loops under it count into c.
+func CountItems(ctx context.Context, c *ItemCount) context.Context {
+	return context.WithValue(ctx, itemCountKey{}, c)
+}
 
 // readItems calls read(i) for i = 0 .. n-1, at most limit at a time,
 // starting them in that order, and waits for every read it started. It starts
@@ -39,6 +55,10 @@ func readItems(ctx context.Context, n, limit int, read func(i int) bool) int {
 		value  any  // its panic value
 	)
 	slots := make(chan struct{}, max(limit, 1))
+	count, _ := ctx.Value(itemCountKey{}).(*ItemCount)
+	if count != nil {
+		count.items.Add(int64(n))
+	}
 	started := 0
 	for ; started < n; started++ {
 		select {
@@ -65,7 +85,11 @@ func readItems(ctx context.Context, n, limit int, read func(i int) bool) int {
 					}
 				}
 			}()
-			if !read(i) {
+			ok := read(i)
+			if count != nil {
+				count.done.Add(1)
+			}
+			if !ok {
 				mu.Lock()
 				halted = true
 				mu.Unlock()

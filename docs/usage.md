@@ -4,6 +4,8 @@
 
 See [install](install.md) and [permissions](permissions.md) for first-time setup. Every enabled region is scanned in parallel. The report lists any regions your account can't use once.
 
+Progress goes to stderr, never into the report: a line per region when it is done, and, every 20 seconds in which no region finished (for example during the S3 bucket reads before the regions and the account-wide reads after them), a "still reading" line with how far the scan got and how many read calls it made. Azure and GCP scans print the same line with the time only.
+
 ```
 costhound                          # every enabled region, default AWS credentials
 costhound -check                   # verify access only (read-only, no findings, no license needed)

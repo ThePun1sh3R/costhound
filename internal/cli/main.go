@@ -338,8 +338,10 @@ func runDefault(args []string) int {
 		owners: owner.NewKeys(rules.OwnerKeys()).WithAliases(rules.OwnerAliases()), proPreview: *proPreview, plan: lic.Plan}
 
 	// From here until the report is written, Ctrl-C ends the scan like the
-	// -timeout deadline does: the report prints what was read.
-	ctx, stopWatch := watchInterrupt(ctx, os.Stderr, "costhound")
+	// -timeout deadline does (the report prints what was read), and a quiet
+	// stretch of reads gets a "still reading" line on stderr.
+	progress := &scanProgress{}
+	ctx, stopWatch := watchScan(withProgress(ctx, progress), os.Stderr, "costhound", progress, func() int { return sentCalls(run) })
 	defer stopWatch()
 
 	var rep *report.Report
@@ -379,11 +381,12 @@ func runDefault(args []string) int {
 		if *orgMode {
 			fmt.Fprintln(os.Stderr, "costhound: -creators doesn't cover -org scans yet; skipped")
 		} else {
+			progress.setPhase("resource creators (CloudTrail)")
 			findCreators(ctx, cfg, rep, st.owners)
 		}
 	}
-	// The reads are done: Ctrl-C ends the process again while the report is
-	// written.
+	// The reads are done: no more heartbeat, and Ctrl-C ends the process
+	// again while the report is written.
 	stopWatch()
 	// The run record last: -creators' CloudTrail calls are calls too.
 	rep.Run = &report.RunInfo{ID: run.ID, UserAgent: run.UserAgent(), Caller: aws.ToString(who.Arn),
@@ -581,6 +584,7 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 				skipped = append(skipped, panicSkip(region, inventory.RegionScanError, value))
 				customOK = false
 				done++
+				progressOf(ctx).regionDone()
 			}
 		}()
 		ctx := runlog.InRegion(ctx, region)
@@ -713,6 +717,7 @@ func scan(ctx context.Context, cfg aws.Config, account string, regions []string,
 		findings = append(findings, f...)
 		skipped = append(skipped, inv.Skipped...)
 		done++
+		progressOf(ctx).regionDone()
 		fmt.Fprintf(os.Stderr, "  %-16s done (%d/%d)\n", region, done, len(regions))
 	}
 	for i := 0; i < workers; i++ {
@@ -835,6 +840,8 @@ type settings struct {
 // Optimization Hub, report, history.
 func scanAccount(ctx context.Context, cfg aws.Config, account string, st settings) (*report.Report, error) {
 	ctx = runlog.WithAccount(ctx, account)
+	progress := progressOf(ctx)
+	progress.startAccount()
 	regions, err := pickRegions(ctx, cfg, st.regionsFlag)
 	if err != nil {
 		return nil, fmt.Errorf("can't list regions (%s); pass -regions to choose them yourself", inventory.ShortError(err))
@@ -851,7 +858,10 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	offHoursEC2 := map[string]map[string]report.OffHoursEC2State{}
 	offHoursDBs := map[string]map[string]report.OffHoursDBState{}
 	natTraffic := map[string]inventory.NATTraffic{} // region → NAT gateway bytes CloudWatch measured (data-transfer-spend)
-	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, scanRegions, st.o, st.concurrency, loadBuckets(ctx, cfg, scanRegions), st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, offHoursECS, offHoursEC2, offHoursDBs, natTraffic, baselines)
+	buckets := loadBuckets(progress.readBuckets(ctx, len(scanRegions)), cfg, scanRegions)
+	progress.setPhase("")
+	findings, cliffs, scanOptions, skipped, priceSources, stopped, unjudged, eksClusters, asgMembers, searchNodes, warehouses, sqlServer, ebsPerformance, dbClasses, ecsCounts, auroraTypes, cacheEng, spotGroups, ddbBilling, eksGroups, emrClusters, s3Tiering, flowLogIDs := scan(ctx, cfg, account, scanRegions, st.o, st.concurrency, buckets, st.owners, natShareAssets, rdsDeployments, eksNodes, offHoursASGs, offHoursECS, offHoursEC2, offHoursDBs, natTraffic, baselines)
+	progress.setPhase("account-wide reads")
 	skipped = append(blockedSkips, skipped...)
 	findings, skipped, unjudged = accountGlobals(ctx, cfg, regions, st, findings, skipped, unjudged)
 	licPlan := st.plan

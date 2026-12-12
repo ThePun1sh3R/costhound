@@ -825,3 +825,45 @@ func TestReadItemsNothingToRead(t *testing.T) {
 		t.Errorf("started %d after the cancel", n)
 	}
 }
+
+// The heartbeat's counter: items queued as the loop starts, a read counted
+// once it returns, and a loop with no counter in its context counts nowhere.
+func TestReadItemsCountsIntoTheContextsCounter(t *testing.T) {
+	var c ItemCount
+	ctx, cancel := context.WithCancel(CountItems(t.Context(), &c))
+	defer cancel()
+	release := make(chan struct{})
+	var inFlight sync.WaitGroup
+	inFlight.Add(2)
+	finished := make(chan int)
+	go func() {
+		finished <- readItems(ctx, 5, 2, func(i int) bool {
+			if i < 2 {
+				inFlight.Done()
+				<-release
+			}
+			return true
+		})
+	}()
+	inFlight.Wait()
+	if done, items := c.Counts(); done != 0 || items != 5 {
+		t.Fatalf("while the first two run: %d/%d, want 0/5", done, items)
+	}
+	close(release)
+	if n := <-finished; n != 5 {
+		t.Fatalf("started %d", n)
+	}
+	if done, items := c.Counts(); done != 5 || items != 5 {
+		t.Fatalf("after the loop: %d/%d, want 5/5", done, items)
+	}
+
+	// A second loop under the same counter adds to it; one without a
+	// counter leaves it alone; a cancelled loop counts only the reads it ran.
+	readItems(CountItems(t.Context(), &c), 3, 2, func(int) bool { return true })
+	readItems(t.Context(), 4, 2, func(int) bool { return true })
+	cancel()
+	readItems(ctx, 2, 2, func(int) bool { t.Error("no read after the cancel"); return true })
+	if done, items := c.Counts(); done != 8 || items != 10 {
+		t.Fatalf("after three more loops: %d/%d, want 8/10", done, items)
+	}
+}

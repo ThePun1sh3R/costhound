@@ -11,7 +11,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -140,25 +139,33 @@ func TestWatchInterruptStopWithoutSignal(t *testing.T) {
 }
 
 // awsScanStub is a local AWS endpoint for a whole scan: the caller is
-// account 111122223333, which has three buckets in eu-west-1, and while hold
-// is set each bucket's lifecycle read waits until the client gives up.
+// account 111122223333, which has three buckets in eu-west-1 with no
+// lifecycle rules. holdLifecycle makes lifecycle reads wait.
 type awsScanStub struct {
-	hold    atomic.Bool
-	mu      sync.Mutex
-	reached chan struct{} // closed by the first held read
-	release chan struct{}
+	mu     sync.Mutex
+	held   *heldReads    // nil: every read answers at once
+	closed chan struct{} // closed when the test ends
 }
+
+// heldReads are the lifecycle reads of one bucket (every bucket when
+// bucket is "") that wait until the client gives up or free is called.
+type heldReads struct {
+	bucket   string
+	reached  chan struct{} // closed by the first held read
+	released chan struct{}
+	once     sync.Once
+}
+
+func (h *heldReads) free() { close(h.released) }
 
 const awsStubAccount = "111122223333"
 
 func startAWSScanStub(t *testing.T) *awsScanStub {
 	t.Helper()
-	s := &awsScanStub{release: make(chan struct{})}
-	s.hold.Store(true)
-	s.reset()
+	s := &awsScanStub{closed: make(chan struct{})}
 	srv := httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(s.release) }) // before srv.Close: free held reads
+	t.Cleanup(func() { close(s.closed) }) // before srv.Close: free held reads
 	dir := t.TempDir()
 	for k, v := range map[string]string{
 		"AWS_ACCESS_KEY_ID": "AKIDEXAMPLE", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "",
@@ -175,12 +182,14 @@ func startAWSScanStub(t *testing.T) *awsScanStub {
 	return s
 }
 
-// reset arms a fresh "reached" signal for the next scan.
-func (s *awsScanStub) reset() <-chan struct{} {
+// holdLifecycle makes the next scan's lifecycle reads of bucket ("": of
+// every bucket) wait.
+func (s *awsScanStub) holdLifecycle(bucket string) *heldReads {
+	h := &heldReads{bucket: bucket, reached: make(chan struct{}), released: make(chan struct{})}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.reached = make(chan struct{})
-	return s.reached
+	s.held = h
+	return h
 }
 
 func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
@@ -199,22 +208,47 @@ func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		b.WriteString(`</Buckets></ListAllMyBucketsResult>`)
 		_, _ = io.WriteString(w, b.String())
-	case q.Has("lifecycle") && s.hold.Load():
+	case q.Has("lifecycle"):
+		bucket := strings.Trim(r.URL.Path, "/")
 		s.mu.Lock()
-		select {
-		case <-s.reached:
-		default:
-			close(s.reached)
-		}
+		h := s.held
 		s.mu.Unlock()
-		select {
-		case <-r.Context().Done():
-		case <-s.release:
+		if h != nil && (h.bucket == "" || h.bucket == bucket) {
+			h.once.Do(func() { close(h.reached) })
+			select {
+			case <-r.Context().Done():
+				return
+			case <-s.closed:
+				return
+			case <-h.released:
+			}
 		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `<Error><Code>NoSuchLifecycleConfiguration</Code><Message>none</Message><BucketName>`+bucket+`</BucketName></Error>`)
 	default:
 		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 		_ = json.NewEncoder(w).Encode(map[string]any{})
 	}
+}
+
+// lockedBuffer is a stderr that the scan, the Ctrl-C watcher and the
+// heartbeat may write to while the test reads it.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 // scanRun is runDefault running in the background with os.Stdout and
@@ -224,8 +258,8 @@ type scanRun struct {
 	code     int
 	finish   sync.Once
 	restore  func()
-	stdout   bytes.Buffer
-	stderr   bytes.Buffer
+	stdout   lockedBuffer
+	stderr   lockedBuffer
 }
 
 func startScan(t *testing.T, args ...string) *scanRun {
@@ -323,8 +357,9 @@ func TestAWSScanInterruptPrintsPartialReport(t *testing.T) {
 	stub := startAWSScanStub(t)
 	sigs := installFakeSignals(t)
 
+	held := stub.holdLifecycle("")
 	run := startScan(t, append(awsStubScanArgs, "-timeout", "1m")...)
-	run.await(t, stub.reached, "held bucket read")
+	run.await(t, held.reached, "held bucket read")
 	sigs.send(t, os.Interrupt)
 	code, stdout, stderr := run.wait(t)
 	if !strings.Contains(stderr, "costhound: interrupted: stopping the reads") ||
@@ -341,9 +376,9 @@ func TestAWSScanInterruptPrintsPartialReport(t *testing.T) {
 	}
 
 	// The same scan cut by -timeout: same exit code, "timed out" instead.
-	reached := stub.reset()
+	held = stub.holdLifecycle("")
 	timedOut := startScan(t, append(awsStubScanArgs, "-timeout", "3s")...)
-	timedOut.await(t, reached, "held bucket read")
+	timedOut.await(t, held.reached, "held bucket read")
 	tCode, tStdout, tStderr := timedOut.wait(t)
 	if !strings.Contains(tStderr, "costhound: timed out after 3s; the report below is incomplete") || strings.Contains(tStderr, "interrupted") {
 		t.Fatalf("timeout stderr:\n%s", tStderr)
