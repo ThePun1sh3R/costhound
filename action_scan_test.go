@@ -19,20 +19,9 @@ func TestActionScanScriptMarksACutScan(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-in binary is a shell script")
 	}
-	bash, err := exec.LookPath("bash")
-	if err != nil {
-		t.Skip("bash isn't installed")
-	}
+	bash, script, bin := actionScanSetup(t)
 	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("jq isn't installed")
-	}
-	script, err := filepath.Abs(filepath.Join("scripts", "action", "scan.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(t.TempDir(), "costhound")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncat \"$FAKE_REPORT\"\nexit \"$FAKE_RC\"\n"), 0o755); err != nil {
-		t.Fatal(err)
+		t.Skip("skipped: jq isn't installed here, and scan.sh reads the report (and its incomplete mark) with jq; TestActionScanScriptWithoutJQ covers a runner without it")
 	}
 
 	const findings = `"plan":"team","total_monthly_usd":103.65,"findings":[` +
@@ -94,41 +83,89 @@ func TestActionScanScriptMarksACutScan(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			dir := t.TempDir()
-			fixture := filepath.Join(dir, "fixture.json")
-			if err := os.WriteFile(fixture, []byte(c.report), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			report := filepath.Join(dir, "out", "costhound-report.json")
-			output, summary := filepath.Join(dir, "github-output"), filepath.Join(dir, "step-summary")
-			cmd := exec.Command(bash, script)
-			cmd.Env = []string{
-				"PATH=" + os.Getenv("PATH"),
-				"COSTHOUND_BIN=" + bin, "FAKE_REPORT=" + fixture, "FAKE_RC=" + c.rc,
-				"INPUT_CLOUD=" + c.cloud, "INPUT_SUMMARY=" + c.summary, "INPUT_REPORT=" + report,
-				"GITHUB_OUTPUT=" + output, "GITHUB_STEP_SUMMARY=" + summary,
-			}
-			out, err := cmd.CombinedOutput()
-			var exit *exec.ExitError
-			if code := "0"; err != nil {
-				if !errors.As(err, &exit) {
-					t.Fatalf("scan.sh didn't run: %v", err)
-				}
-				code = strings.TrimSpace(strings.TrimPrefix(exit.String(), "exit status "))
-				if code != c.rc {
-					t.Fatalf("scan.sh exited %s, want costhound's %s\n%s", code, c.rc, out)
-				}
-			} else if c.rc != "0" {
-				t.Fatalf("scan.sh exited 0, want costhound's %s\n%s", c.rc, out)
-			}
-			gotOutputs, _ := os.ReadFile(output)
-			if want := strings.ReplaceAll(c.wantOutputs, "{report}", report); string(gotOutputs) != want {
-				t.Errorf("step outputs =\n%s\nwant\n%s", gotOutputs, want)
-			}
-			gotSummary, _ := os.ReadFile(summary)
-			if string(gotSummary) != c.wantSummary {
-				t.Errorf("job summary =\n%s\nwant\n%s", gotSummary, c.wantSummary)
-			}
+			runActionScan(t, bash, script, bin, os.Getenv("PATH"), c.cloud, c.summary, c.report, c.rc, c.wantOutputs, c.wantSummary)
 		})
+	}
+}
+
+// On a runner without jq (docs/github-action.md says so) the outputs stay
+// 0, 0 and no incomplete line, even for a cut scan, and the summary asks
+// for jq. The PATH holds only the tools scan.sh and the stand-in use.
+func TestActionScanScriptWithoutJQ(t *testing.T) {
+	bash, script, bin := actionScanSetup(t)
+	tools := t.TempDir()
+	for _, name := range []string{"cat", "dirname", "mkdir"} {
+		p, err := exec.LookPath(name)
+		if err != nil {
+			t.Skipf("skipped: %s isn't installed here", name)
+		}
+		if err := os.Symlink(p, filepath.Join(tools, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runActionScan(t, bash, script, bin, tools, "aws", "totals",
+		`{"incomplete":"timeout","plan":"team","total_monthly_usd":3.65,"findings":[{"check":"idle-ip","monthly_usd":3.65,"priced":true}]}`, "0",
+		"exit-code=0\nreport={report}\ntotal-monthly-usd=0.00\nfindings=0\n",
+		"### costhound (aws): no report\n\nExit code 0. Install jq on this runner for a summary.\n")
+}
+
+// actionScanSetup finds bash and the script and writes the stand-in
+// costhound, which prints $FAKE_REPORT and exits $FAKE_RC.
+func actionScanSetup(t *testing.T) (bash, script, bin string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("skipped: the stand-in costhound is a shell script")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("skipped: bash isn't installed here, and scan.sh is a bash script")
+	}
+	if script, err = filepath.Abs(filepath.Join("scripts", "action", "scan.sh")); err != nil {
+		t.Fatal(err)
+	}
+	bin = filepath.Join(t.TempDir(), "costhound")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncat \"$FAKE_REPORT\"\nexit \"$FAKE_RC\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bash, script, bin
+}
+
+// runActionScan runs scan.sh once on a stand-in report and compares the
+// step outputs ({report} is the report path) and the job summary.
+func runActionScan(t *testing.T, bash, script, bin, path, cloud, summaryMode, fake, rc, wantOutputs, wantSummary string) {
+	t.Helper()
+	dir := t.TempDir()
+	fixture := filepath.Join(dir, "fixture.json")
+	if err := os.WriteFile(fixture, []byte(fake), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(dir, "out", "costhound-report.json")
+	output, summary := filepath.Join(dir, "github-output"), filepath.Join(dir, "step-summary")
+	cmd := exec.Command(bash, script)
+	cmd.Env = []string{
+		"PATH=" + path,
+		"COSTHOUND_BIN=" + bin, "FAKE_REPORT=" + fixture, "FAKE_RC=" + rc,
+		"INPUT_CLOUD=" + cloud, "INPUT_SUMMARY=" + summaryMode, "INPUT_REPORT=" + report,
+		"GITHUB_OUTPUT=" + output, "GITHUB_STEP_SUMMARY=" + summary,
+	}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if err != nil {
+		if !errors.As(err, &exit) {
+			t.Fatalf("scan.sh didn't run: %v", err)
+		}
+		if code := strings.TrimSpace(strings.TrimPrefix(exit.String(), "exit status ")); code != rc {
+			t.Fatalf("scan.sh exited %s, want costhound's %s\n%s", code, rc, out)
+		}
+	} else if rc != "0" {
+		t.Fatalf("scan.sh exited 0, want costhound's %s\n%s", rc, out)
+	}
+	gotOutputs, _ := os.ReadFile(output)
+	if want := strings.ReplaceAll(wantOutputs, "{report}", report); string(gotOutputs) != want {
+		t.Errorf("step outputs =\n%s\nwant\n%s", gotOutputs, want)
+	}
+	gotSummary, _ := os.ReadFile(summary)
+	if string(gotSummary) != wantSummary {
+		t.Errorf("job summary =\n%s\nwant\n%s", gotSummary, wantSummary)
 	}
 }

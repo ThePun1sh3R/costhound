@@ -122,6 +122,7 @@ func verify(args []string, stdout io.Writer) int {
 	var head struct {
 		Tool            string            `json:"tool"`
 		Cloud           string            `json:"cloud"`
+		Incomplete      string            `json:"incomplete"`
 		SubscriptionIDs []string          `json:"subscription_ids"`
 		ProjectIDs      []string          `json:"project_ids"`
 		Findings        []json.RawMessage `json:"findings"`
@@ -158,6 +159,9 @@ func verify(args []string, stdout io.Writer) int {
 				}
 				p(".\n")
 			}
+		}
+		if head.Incomplete != "" {
+			p("  It is marked incomplete (%q): -timeout or a stop signal cut the scan, so it covers only what was read.\n", head.Incomplete)
 		}
 		if head.Redaction != nil {
 			p("  It is a redacted copy; the full report's SHA-256 is %s (the file -redact-full saved).\n", head.Redaction.Commitment)

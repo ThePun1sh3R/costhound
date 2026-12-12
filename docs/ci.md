@@ -23,7 +23,6 @@ With any gate set, costhound exits **1** when an AWS, Azure or GCP scan hit `-ti
 ## Outputs and history
 
 - `-json > report.json` → write JSON to a file and upload it with the HTML (never print JSON on stdout: job logs would carry account, resource names and owners).
-- A scan cut by `-timeout` or a stop signal has `"incomplete": "timeout"` (or `"interrupted"`) in the JSON, and its text, HTML and Slack summary start with an "Incomplete scan" line. With no gate an AWS timeout still exits 0, so check that field (the [action](github-action.md) sets `incomplete=true`).
 - `-html report.html` → interactive HTML (Pro/Team); upload it as an artifact.
 - `-history-dir DIR` → compare and save runs (default: config dir `costhound/runs`). Persist `DIR` between workflow runs with `actions/cache` (workflows below use a daily cron and include `${{ github.run_attempt }}` in the cache key so a re-run does not restore that attempt's own empty history) or an artifact, or `-fail-on-new` has nothing to compare.
 
@@ -71,3 +70,7 @@ Pin with `COSTHOUND_VERSION=vX.Y.Z` if you want a fixed release. Default install
 | Cloud OIDC inputs | yes | role ARN / Azure app IDs / GCP WIF — see each workflow |
 
 Tune `-fail-over` / `-fail-on-unowned` and schedule in the copy you commit. Action pins use current major tags (`@v4`, `@v2`); **check this in your setup** if your org pins digests instead.
+
+## A scan cut short
+
+A scan cut by `-timeout` or a stop signal has `"incomplete": "timeout"` (or `"interrupted"`) in the JSON, and its text, HTML and Slack summary start with an "Incomplete scan" line. With no gate, a scan cut by `-timeout` still exits 0 on all three clouds, so check that field (the [action](github-action.md) sets `incomplete=true`).

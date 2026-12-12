@@ -79,6 +79,8 @@ Check the trust conditions in your own setup before you use them.
 | `findings` | Number of findings |
 | `incomplete` | `true` when `-timeout` or a stop signal cut the scan short (the job summary heading says so too); empty after a full scan |
 
-The step exits with costhound's exit code, so a Team gate (`-fail-over`, `-fail-on-new`, `-fail-on-unowned`) fails the job. See [CI gates](ci.md). Without a gate, an AWS scan cut by `-timeout` still exits 0: check `steps.<id>.outputs.incomplete == 'true'` to fail or retry on it. Azure and Google Cloud log in with `azure/login` or `google-github-actions/auth` first, as in [`docs/ci/`](ci/).
+The action reads `total-monthly-usd`, `findings` and `incomplete` from the report with `jq`. GitHub-hosted runners have it; on a self-hosted runner without `jq` they stay `0`, `0` and empty.
+
+The step exits with costhound's exit code, so a Team gate (`-fail-over`, `-fail-on-new`, `-fail-on-unowned`) fails the job. See [CI gates](ci.md). Without a gate, a scan cut by `-timeout` still exits 0 (AWS, Azure and Google Cloud): check `steps.<id>.outputs.incomplete == 'true'` to fail or retry on it. Azure and Google Cloud log in with `azure/login` or `google-github-actions/auth` first, as in [`docs/ci/`](ci/).
 
 The JSON report names accounts and resources, so the action writes it to a file and never to the log. Upload it as an artifact only if everyone who can read the workflow's artifacts may see it.

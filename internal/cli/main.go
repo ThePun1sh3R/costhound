@@ -358,18 +358,10 @@ func runDefault(args []string) int {
 		fmt.Fprintf(os.Stderr, "costhound: %v\n", err)
 		return exitAfter(ctx, 1)
 	}
-	// -pro-preview decides free incompleteness inside scanAccount before the
-	// Pro scan; other paths use the shared deadline after the scan returns.
-	if rep != nil && !st.proPreview && ctx.Err() != nil {
-		rep.SetIncomplete(cutReason(ctx))
-	}
-	if rep != nil && rep.FreeIncomplete {
-		after := timeout.String()
-		if interrupted(ctx) {
-			after = time.Since(started).Round(time.Second).String()
-		}
-		fmt.Fprintf(os.Stderr, "costhound: %s after %s; the report below is incomplete\n", stoppedEarly(ctx), after)
-	}
+	// -pro-preview fixed the free report's mark inside scanAccount, before
+	// its Pro scan shared this deadline: a cut there makes only the preview
+	// partial.
+	previewCut := st.proPreview && ctx.Err() != nil
 	if len(tfStates) > 0 {
 		if err := mapTerraform(rep, tfStates); err != nil {
 			fmt.Fprintf(os.Stderr, "costhound: %v\n", err)
@@ -388,6 +380,20 @@ func runDefault(args []string) int {
 	// The reads are done: no more heartbeat, and Ctrl-C ends the process
 	// again while the report is written.
 	stopWatch()
+	// The run's cut, read once after its last read: the mark, this line and
+	// the gates use it. A Ctrl-C (or the deadline) during -creators marks the
+	// report too: their owners are half read. The run history was decided in
+	// scanAccount on the findings, before -creators, and never holds them.
+	if !previewCut {
+		rep.SetIncomplete(cutReason(ctx))
+	}
+	if rep.FreeIncomplete {
+		after := timeout.String()
+		if interrupted(ctx) {
+			after = time.Since(started).Round(time.Second).String()
+		}
+		fmt.Fprintf(os.Stderr, "costhound: %s after %s; the report below is incomplete\n", stoppedEarly(ctx), after)
+	}
 	// The run record last: -creators' CloudTrail calls are calls too.
 	rep.Run = &report.RunInfo{ID: run.ID, UserAgent: run.UserAgent(), Caller: aws.ToString(who.Arn),
 		Started: started, Finished: time.Now(), Calls: run.Calls(),
