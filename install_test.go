@@ -20,7 +20,8 @@ import (
 
 const installTag = "v9.9.9"
 
-// fakeCurl understands the one form install.sh uses: curl -fsSL URL -o DEST.
+// fakeCurl understands the forms the installers use: curl -fsSL URL -o DEST
+// and curl -fsSL --retry 3 -o DEST URL (the URL is the last plain argument).
 const fakeCurl = `#!/bin/sh
 url=
 out=
@@ -107,7 +108,7 @@ func installToolDir(t *testing.T, o installTools) string {
 		}
 		return true
 	}
-	for _, name := range []string{"uname", "tr", "mktemp", "awk", "head", "rm", "mkdir", "cp", "chmod", "cat", "sed", "grep"} {
+	for _, name := range []string{"uname", "tr", "mktemp", "awk", "head", "rm", "mkdir", "cp", "mv", "chmod", "cat", "sed", "grep"} {
 		link(name, false)
 	}
 	switch {
@@ -430,6 +431,252 @@ func TestInstallScript(t *testing.T) {
 			}
 			if left, _ := os.ReadDir(tmp); len(left) != 0 {
 				t.Errorf("the installer left %d entries in its temp folder", len(left))
+			}
+		})
+	}
+}
+
+// The GitHub Action's installer (scripts/action/install.sh) against the same
+// stand-in release: it prefers the .gz the way install.sh does, on every
+// runner OS (a Windows release has a .exe.gz too), and never falls back to
+// the plain binary after a checksum mismatch.
+func TestActionInstallScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in binary is a shell script")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash isn't installed")
+	}
+	script, err := filepath.Abs(filepath.Join("scripts", "action", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const asset = "costhound_" + installTag + "_linux_amd64"
+	const exe = "costhound_" + installTag + "_windows_amd64.exe"
+	raw := []byte(fakeBinary)
+	gz := gzipBytes(t, raw)
+	other := gzipBytes(t, []byte("#!/bin/sh\necho tampered\n"))
+	otherPlatform := sumLine([]byte("x"), "costhound_"+installTag+"_plan9_mips") + sumLine([]byte("y"), "costhound_"+installTag+"_plan9_mips.gz")
+	const wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+
+	cases := []struct {
+		name     string
+		windows  bool
+		files    map[string][]byte // the release's files, SHA256SUMS included
+		tools    installTools
+		wantOK   bool
+		wantGets []string // file names asked for, in order
+		wantOut  string   // part of the output: the error when the step must fail
+	}{
+		{
+			name: "gz asset is preferred, checked and unpacked",
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(otherPlatform + sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", asset + ".gz"},
+		},
+		{
+			name: "older release without a gz asset installs the plain binary",
+			files: map[string][]byte{
+				asset:        raw,
+				"SHA256SUMS": []byte(otherPlatform + sumLine(raw, asset)),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", asset},
+		},
+		{
+			name: "gz listed but not downloadable falls back to the plain binary",
+			files: map[string][]byte{
+				asset:        raw,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", asset + ".gz", asset},
+		},
+		{
+			name: "no gunzip installs the plain binary",
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:  installTools{noGunzip: true},
+			wantOK: true, wantGets: []string{"SHA256SUMS", asset},
+		},
+		{
+			name: "gz that gunzip can't unpack falls back to the plain binary",
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:  installTools{brokenGunzip: true},
+			wantOK: true, wantGets: []string{"SHA256SUMS", asset + ".gz", asset},
+			wantOut: "::warning::could not unpack " + asset + ".gz",
+		},
+		{
+			name: "gz that gunzip can't unpack and a bad plain binary refuses",
+			files: map[string][]byte{
+				asset: []byte("tampered"), asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:    installTools{brokenGunzip: true},
+			wantGets: []string{"SHA256SUMS", asset + ".gz", asset},
+			wantOut:  "::error::checksum mismatch for " + asset + " (",
+		},
+		{
+			name: "shasum only: gz asset",
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz")),
+			},
+			tools:  installTools{noSha256sum: true},
+			wantOK: true, wantGets: []string{"SHA256SUMS", asset + ".gz"},
+		},
+		{
+			name: "bad checksum of the gz asset refuses, with no fallback",
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + wrong + "  " + asset + ".gz\n"),
+			},
+			wantGets: []string{"SHA256SUMS", asset + ".gz"},
+			wantOut:  "::error::checksum mismatch for " + asset + ".gz (",
+		},
+		{
+			name: "gz that unpacks to a different binary refuses",
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": other,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(other, asset+".gz")),
+			},
+			wantGets: []string{"SHA256SUMS", asset + ".gz"},
+			wantOut:  "::error::checksum mismatch for " + asset + " (",
+		},
+		{
+			name: "gz without a line for the binary itself refuses",
+			files: map[string][]byte{
+				asset: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(gz, asset+".gz")),
+			},
+			wantGets: []string{"SHA256SUMS", asset + ".gz"},
+			wantOut:  "has no line for " + asset + "\n",
+		},
+		{
+			name: "bad checksum of the plain binary refuses",
+			files: map[string][]byte{
+				asset:        []byte("tampered"),
+				"SHA256SUMS": []byte(sumLine(raw, asset)),
+			},
+			wantGets: []string{"SHA256SUMS", asset},
+			wantOut:  "::error::checksum mismatch for " + asset + " (",
+		},
+		{
+			name: "release without a line for this platform refuses",
+			files: map[string][]byte{
+				asset:        raw,
+				"SHA256SUMS": []byte(otherPlatform),
+			},
+			wantGets: []string{"SHA256SUMS", asset},
+			wantOut:  "has no line for " + asset + "\n",
+		},
+		{
+			name: "Windows runner: exe.gz asset", windows: true,
+			files: map[string][]byte{
+				exe: raw, exe + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz") + sumLine(raw, exe) + sumLine(gz, exe+".gz")),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", exe + ".gz"},
+		},
+		{
+			name: "Windows runner: release without an exe.gz installs the plain exe", windows: true,
+			files: map[string][]byte{
+				exe: raw, asset + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, asset) + sumLine(gz, asset+".gz") + sumLine(raw, exe)),
+			},
+			wantOK: true, wantGets: []string{"SHA256SUMS", exe},
+		},
+		{
+			name: "Windows runner: bad checksum of the exe.gz refuses, with no fallback", windows: true,
+			files: map[string][]byte{
+				exe: raw, exe + ".gz": gz,
+				"SHA256SUMS": []byte(sumLine(raw, exe) + wrong + "  " + exe + ".gz\n"),
+			},
+			wantGets: []string{"SHA256SUMS", exe + ".gz"},
+			wantOut:  "::error::checksum mismatch for " + exe + ".gz (",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fixture := t.TempDir()
+			for name, b := range c.files {
+				if err := os.WriteFile(filepath.Join(fixture, name), b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			log := filepath.Join(t.TempDir(), "gets.log")
+			tmp := t.TempDir()
+			output := filepath.Join(t.TempDir(), "github-output")
+			runnerOS, name := "Linux", "costhound"
+			if c.windows {
+				runnerOS, name = "Windows", "costhound.exe"
+			}
+			cmd := exec.Command(bash, script)
+			cmd.Env = []string{
+				"PATH=" + installToolDir(t, c.tools),
+				"INPUT_VERSION=" + installTag,
+				"RUNNER_OS=" + runnerOS,
+				"RUNNER_ARCH=X64",
+				"RUNNER_TEMP=" + tmp,
+				"GITHUB_OUTPUT=" + output,
+				"FIXTURE_DIR=" + fixture,
+				"FIXTURE_LOG=" + log,
+			}
+			out, runErr := cmd.CombinedOutput()
+
+			var gets []string
+			logged, _ := os.ReadFile(log)
+			for _, u := range strings.Fields(string(logged)) {
+				prefix := "https://github.com/ThePun1sh3R/costhound/releases/download/" + installTag + "/"
+				if !strings.HasPrefix(u, prefix) {
+					t.Errorf("asked for %s, want a URL under %s", u, prefix)
+				}
+				gets = append(gets, strings.TrimPrefix(u, prefix))
+			}
+			if strings.Join(gets, " ") != strings.Join(c.wantGets, " ") {
+				t.Errorf("downloads = %v, want %v", gets, c.wantGets)
+			}
+			if !strings.Contains(string(out), c.wantOut) {
+				t.Errorf("output lacks %q:\n%s", c.wantOut, out)
+			}
+
+			bin := filepath.Join(tmp, "costhound-"+installTag, name)
+			installed, readErr := os.ReadFile(bin)
+			result, _ := os.ReadFile(output)
+			if !c.wantOK {
+				if runErr == nil {
+					t.Fatalf("the step succeeded, want a refusal\n%s", out)
+				}
+				if readErr == nil || len(result) != 0 {
+					t.Errorf("a binary was handed on despite the refusal (output file: %q)", result)
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatalf("the step failed: %v\n%s", runErr, out)
+			}
+			if readErr != nil || !bytes.Equal(installed, raw) {
+				t.Errorf("installed binary differs from the release's (read error: %v)", readErr)
+			}
+			if fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {
+				t.Errorf("installed binary isn't executable (%v)", err)
+			}
+			if string(result) != "bin="+bin+"\n" {
+				t.Errorf("step output = %q, want bin=%s", result, bin)
+			}
+			if !strings.Contains(string(out), "costhound "+installTag) {
+				t.Errorf("output lacks the installed binary's version line:\n%s", out)
+			}
+			if left, _ := os.ReadDir(filepath.Dir(bin)); len(left) != 2 { // the binary and SHA256SUMS
+				t.Errorf("the step left %d entries in its folder, want the binary and SHA256SUMS", len(left))
 			}
 		})
 	}

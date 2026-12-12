@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # GitHub Action step 1: download the costhound release binary for this
-# runner and check it against the release's SHA256SUMS before use.
+# runner (its .gz when the release has one) and check it against the
+# release's SHA256SUMS before use.
 # Inputs (env): INPUT_VERSION, ACTION_REF. Output: bin=<path to costhound>.
 set -euo pipefail
 
@@ -39,8 +40,8 @@ fi
 
 dir="${RUNNER_TEMP:-/tmp}/costhound-$tag"
 mkdir -p "$dir"
-curl -fsSL --retry 3 -o "$dir/$asset" "$REPO_URL/releases/download/$tag/$asset"
-curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$REPO_URL/releases/download/$tag/SHA256SUMS"
+base="$REPO_URL/releases/download/$tag"
+curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$base/SHA256SUMS"
 
 want=$(awk -v a="$asset" '$2 == a || $2 == "*" a { print $1 }' "$dir/SHA256SUMS")
 if [ -z "$want" ]; then
@@ -52,10 +53,52 @@ if command -v sha256sum >/dev/null 2>&1; then
   got=$(sha256sum < "$dir/$asset" | awk '{print $1}')
 else
   got=$(shasum -a 256 < "$dir/$asset" | awk '{print $1}')
+# Print the SHA256SUMS checksum of one file name ($1), or nothing.
+sum_of() {
+  awk -v a="$1" '$2 == a || $2 == "*" a { print $1; exit }' "$dir/SHA256SUMS"
+}
+
+# Check a downloaded file ($1, in $dir) against its own SHA256SUMS line.
+# A missing line or a mismatch stops the step.
+verify_sum() {
+  local want got
+  want=$(sum_of "$1")
+  if [ -z "$want" ]; then
+    echo "::error::SHA256SUMS of $tag has no line for $1"; exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$dir/$1" | awk '{print $1}')
+  else
+    got=$(shasum -a 256 "$dir/$1" | awk '{print $1}')
+  fi
+  if [ "$got" != "$want" ]; then
+    echo "::error::checksum mismatch for $1 (want $want, got $got)"; exit 1
+  fi
+}
+
+# Newer releases also ship $asset.gz, a much smaller download. Take it when
+# this release lists it and gunzip is here; a release without it (an older
+# pinned version), a failed .gz download, or a .gz that matched its checksum
+# but that gunzip can't unpack, falls back to the plain binary (the plain
+# download replaces whatever a failed unpack left behind). A .gz that doesn't
+# match its checksum stops the step.
+got_gz=
+if command -v gunzip >/dev/null 2>&1 && [ -n "$(sum_of "$asset.gz")" ]; then
+  if curl -fsSL --retry 3 -o "$dir/$asset.gz" "$base/$asset.gz" 2>/dev/null; then
+    verify_sum "$asset.gz"
+    if gunzip -c "$dir/$asset.gz" > "$dir/$asset"; then
+      got_gz=1
+    else
+      echo "::warning::could not unpack $asset.gz; downloading the plain binary instead"
+    fi
+  fi
+  rm -f "$dir/$asset.gz"
 fi
-if [ "$got" != "$want" ]; then
-  echo "::error::checksum mismatch for $asset (want $want, got $got)"; exit 1
+if [ -z "$got_gz" ]; then
+  curl -fsSL --retry 3 -o "$dir/$asset" "$base/$asset"
 fi
+# The binary itself is checked either way: downloaded plain or unpacked.
+verify_sum "$asset"
 
 bin="$dir/costhound$ext"
 mv "$dir/$asset" "$bin"

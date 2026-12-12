@@ -1,6 +1,6 @@
 # GitHub Action
 
-Run a read-only costhound scan in GitHub Actions. The action downloads the release binary for the runner, checks it against the release's `SHA256SUMS`, runs one scan and writes the JSON report to a file. The job summary shows the waste per check. The action never runs `costhound apply`.
+Run a read-only costhound scan in GitHub Actions. The action downloads the release binary for the runner (its `.gz` when the release has one), checks it against the release's `SHA256SUMS`, runs one scan and writes the JSON report to a file. The job summary shows the waste per check. The action never runs `costhound apply`.
 
 ## AWS with OIDC (no stored AWS keys)
 
