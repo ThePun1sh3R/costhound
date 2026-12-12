@@ -161,7 +161,7 @@ With one project, that project is the quota project. Pass `-quota-project` or se
 | `-concurrency` | 4 | projects scanned at the same time |
 | `-no-history` | off | don't save this run or compare it with the last one |
 | `-history-dir` | | where runs are saved (default: `<config dir>/costhound/runs`) |
-| `-timeout` | 10m | give up after this long |
+| `-timeout` | 10m | give up after this long; Ctrl-C during the scan stops it the same way (the report shows what was read, marked incomplete; a second Ctrl-C quits at once) |
 | `-license` | `$COSTHOUND_LICENSE`, then `<config dir>/costhound/license` | license key or key file |
 
 </details>

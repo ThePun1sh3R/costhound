@@ -1,0 +1,404 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+
+	"github.com/ThePun1sh3R/costhound/internal/inventory"
+)
+
+// fakeSignals stands in for the OS: send hands a signal to the watcher that
+// listens, and exits records the code a second signal would have exited with.
+type fakeSignals struct {
+	mu    sync.Mutex
+	c     chan<- os.Signal
+	exits chan int
+}
+
+func installFakeSignals(t *testing.T) *fakeSignals {
+	t.Helper()
+	f := &fakeSignals{exits: make(chan int, 4)}
+	oldNotify, oldExit := notifySignals, exitNow
+	notifySignals = func(c chan<- os.Signal) func() {
+		f.mu.Lock()
+		f.c = c
+		f.mu.Unlock()
+		return func() {
+			f.mu.Lock()
+			if f.c == c {
+				f.c = nil
+			}
+			f.mu.Unlock()
+		}
+	}
+	exitNow = func(code int) { f.exits <- code }
+	t.Cleanup(func() { notifySignals, exitNow = oldNotify, oldExit })
+	return f
+}
+
+func (f *fakeSignals) listening() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.c != nil
+}
+
+func (f *fakeSignals) send(t *testing.T, sig os.Signal) {
+	t.Helper()
+	f.mu.Lock()
+	c := f.c
+	f.mu.Unlock()
+	if c == nil {
+		t.Fatal("no scan is listening for signals")
+	}
+	select {
+	case c <- sig:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watcher did not take the signal")
+	}
+}
+
+func TestWatchInterruptFirstSignalCancelsSecondExits(t *testing.T) {
+	for _, tc := range []struct {
+		sig  os.Signal
+		code int
+	}{{os.Interrupt, 130}, {syscall.SIGTERM, 143}} {
+		sigs := installFakeSignals(t)
+		var stderr bytes.Buffer
+		ctx, stop := watchInterrupt(context.Background(), &stderr, "costhound")
+		sigs.send(t, tc.sig)
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%v: the first signal did not cancel the scan", tc.sig)
+		}
+		if !interrupted(ctx) || stoppedEarly(ctx) != "interrupted" || !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("%v: cause=%v err=%v", tc.sig, context.Cause(ctx), ctx.Err())
+		}
+		select {
+		case code := <-sigs.exits:
+			t.Fatalf("%v: the first signal exited %d", tc.sig, code)
+		default:
+		}
+		sigs.send(t, tc.sig)
+		select {
+		case code := <-sigs.exits:
+			if code != tc.code {
+				t.Fatalf("%v: second signal exit %d, want %d", tc.sig, code, tc.code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%v: the second signal did not exit", tc.sig)
+		}
+		stop()
+		stop()
+		if sigs.listening() {
+			t.Fatalf("%v: stop must hand the signals back to the OS", tc.sig)
+		}
+		out := stderr.String()
+		if !strings.Contains(out, "costhound: interrupted: stopping the reads") ||
+			!strings.Contains(out, "costhound: interrupted again: quitting without a report") {
+			t.Fatalf("%v: stderr:\n%s", tc.sig, out)
+		}
+	}
+}
+
+func TestWatchInterruptStopWithoutSignal(t *testing.T) {
+	sigs := installFakeSignals(t)
+	var stderr bytes.Buffer
+	ctx, stop := watchInterrupt(context.Background(), &stderr, "costhound")
+	if !sigs.listening() {
+		t.Fatal("the scan must listen for Ctrl-C")
+	}
+	stop()
+	if ctx.Err() != nil || stderr.Len() != 0 || sigs.listening() {
+		t.Fatalf("stop without a signal: err=%v stderr=%q listening=%v", ctx.Err(), stderr.String(), sigs.listening())
+	}
+
+	// The deadline is still "timed out", not an interrupt.
+	past, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	ctx, stop = watchInterrupt(past, &stderr, "costhound")
+	defer stop()
+	<-ctx.Done()
+	if interrupted(ctx) || stoppedEarly(ctx) != "timed out" {
+		t.Fatalf("deadline: cause=%v", context.Cause(ctx))
+	}
+}
+
+// awsScanStub is a local AWS endpoint for a whole scan: the caller is
+// account 111122223333, which has three buckets in eu-west-1, and while hold
+// is set each bucket's lifecycle read waits until the client gives up.
+type awsScanStub struct {
+	hold    atomic.Bool
+	mu      sync.Mutex
+	reached chan struct{} // closed by the first held read
+	release chan struct{}
+}
+
+const awsStubAccount = "111122223333"
+
+func startAWSScanStub(t *testing.T) *awsScanStub {
+	t.Helper()
+	s := &awsScanStub{release: make(chan struct{})}
+	s.hold.Store(true)
+	s.reset()
+	srv := httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(s.release) }) // before srv.Close: free held reads
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "AKIDEXAMPLE", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "",
+		"AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "", "AWS_PROFILE": "", "AWS_EC2_METADATA_DISABLED": "true",
+		"AWS_CONFIG_FILE": "/dev/null", "AWS_SHARED_CREDENTIALS_FILE": "/dev/null", "AWS_ENDPOINT_URL": srv.URL,
+		"XDG_CONFIG_HOME": dir, "HOME": dir, "COSTHOUND_LICENSE": "", "COSTHOUND_SLACK_WEBHOOK": "",
+	} {
+		t.Setenv(k, v)
+	}
+	// The region probe answers from a fake: eu-west-1 is open.
+	old := newRegionProbeEC2
+	newRegionProbeEC2 = func(context.Context, aws.Config, string) inventory.EC2API { return &probeFakeEC2{} }
+	t.Cleanup(func() { newRegionProbeEC2 = old })
+	return s
+}
+
+// reset arms a fresh "reached" signal for the next scan.
+func (s *awsScanStub) reset() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reached = make(chan struct{})
+	return s.reached
+}
+
+func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	q := r.URL.Query()
+	switch {
+	case strings.Contains(string(body)+r.URL.RawQuery, "Action=GetCallerIdentity"):
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = io.WriteString(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Account>`+awsStubAccount+`</Account><Arn>arn:aws:iam::`+awsStubAccount+`:user/fixture</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`)
+	case r.Method == http.MethodGet && r.URL.Path == "/" && q.Has("max-buckets"):
+		w.Header().Set("Content-Type", "application/xml")
+		var b strings.Builder
+		b.WriteString(`<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>fixture</ID></Owner><Buckets>`)
+		for _, name := range []string{"fixture-a", "fixture-b", "fixture-c"} {
+			b.WriteString(`<Bucket><Name>` + name + `</Name><CreationDate>2025-01-01T00:00:00.000Z</CreationDate><BucketRegion>eu-west-1</BucketRegion></Bucket>`)
+		}
+		b.WriteString(`</Buckets></ListAllMyBucketsResult>`)
+		_, _ = io.WriteString(w, b.String())
+	case q.Has("lifecycle") && s.hold.Load():
+		s.mu.Lock()
+		select {
+		case <-s.reached:
+		default:
+			close(s.reached)
+		}
+		s.mu.Unlock()
+		select {
+		case <-r.Context().Done():
+		case <-s.release:
+		}
+	default:
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}
+}
+
+// scanRun is runDefault running in the background with os.Stdout and
+// os.Stderr captured.
+type scanRun struct {
+	returned chan struct{}
+	code     int
+	finish   sync.Once
+	restore  func()
+	stdout   bytes.Buffer
+	stderr   bytes.Buffer
+}
+
+func startScan(t *testing.T, args ...string) *scanRun {
+	t.Helper()
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &scanRun{returned: make(chan struct{})}
+	oldOut, oldErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outW, errW
+	var readers sync.WaitGroup
+	readers.Add(2)
+	go func() { defer readers.Done(); _, _ = io.Copy(&r.stdout, outR) }()
+	go func() { defer readers.Done(); _, _ = io.Copy(&r.stderr, errR) }()
+	r.restore = func() {
+		os.Stdout, os.Stderr = oldOut, oldErr
+		_ = outW.Close()
+		_ = errW.Close()
+		readers.Wait()
+		_ = outR.Close()
+		_ = errR.Close()
+	}
+	go func() {
+		defer close(r.returned)
+		r.code = runDefault(args)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-r.returned:
+		case <-time.After(30 * time.Second):
+		}
+		r.finish.Do(r.restore)
+	})
+	return r
+}
+
+// await waits for ch, and fails if the scan returns first.
+func (r *scanRun) await(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-r.returned:
+		code, _, stderr := r.wait(t)
+		t.Fatalf("the scan returned %d before %s; stderr:\n%s", code, what, stderr)
+	case <-time.After(30 * time.Second):
+		t.Fatalf("no %s after 30s", what)
+	}
+}
+
+func (r *scanRun) wait(t *testing.T) (code int, stdout, stderr string) {
+	t.Helper()
+	select {
+	case <-r.returned:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the scan did not return within 60s")
+	}
+	r.finish.Do(r.restore)
+	return r.code, r.stdout.String(), r.stderr.String()
+}
+
+// lifecycleSkips counts the buckets whose lifecycle rules the JSON report
+// says were not read.
+func lifecycleSkips(t *testing.T, stdout string) int {
+	t.Helper()
+	var rep struct {
+		Account string           `json:"account"`
+		Skipped []inventory.Skip `json:"skipped"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("stdout is not one JSON report: %v\n%s", err, stdout)
+	}
+	if rep.Account != awsStubAccount {
+		t.Fatalf("account %q", rep.Account)
+	}
+	n := 0
+	for _, s := range rep.Skipped {
+		if s.What == "s3:GetLifecycleConfiguration" && s.Region == "eu-west-1" {
+			n++
+		}
+	}
+	return n
+}
+
+var awsStubScanArgs = []string{"-regions", "eu-west-1", "-json", "-no-history", "-ignore-file", "none"}
+
+// Ctrl-C during the bucket reads ends the scan like -timeout does: the
+// report prints what was read, the bucket reads it cut short are skips, the
+// stderr line says interrupted, and the exit code is the timeout one.
+func TestAWSScanInterruptPrintsPartialReport(t *testing.T) {
+	stub := startAWSScanStub(t)
+	sigs := installFakeSignals(t)
+
+	run := startScan(t, append(awsStubScanArgs, "-timeout", "1m")...)
+	run.await(t, stub.reached, "held bucket read")
+	sigs.send(t, os.Interrupt)
+	code, stdout, stderr := run.wait(t)
+	if !strings.Contains(stderr, "costhound: interrupted: stopping the reads") ||
+		!strings.Contains(stderr, "costhound: interrupted after ") ||
+		!strings.Contains(stderr, "the report below is incomplete") ||
+		strings.Contains(stderr, "timed out") {
+		t.Fatalf("stderr:\n%s", stderr)
+	}
+	if n := lifecycleSkips(t, stdout); n != 3 {
+		t.Fatalf("lifecycle skips = %d, want 3 (every bucket)\n%s", n, stdout)
+	}
+	if sigs.listening() {
+		t.Fatal("Ctrl-C must end the process again once the scan is done")
+	}
+
+	// The same scan cut by -timeout: same exit code, "timed out" instead.
+	reached := stub.reset()
+	timedOut := startScan(t, append(awsStubScanArgs, "-timeout", "3s")...)
+	timedOut.await(t, reached, "held bucket read")
+	tCode, tStdout, tStderr := timedOut.wait(t)
+	if !strings.Contains(tStderr, "costhound: timed out after 3s; the report below is incomplete") || strings.Contains(tStderr, "interrupted") {
+		t.Fatalf("timeout stderr:\n%s", tStderr)
+	}
+	if n := lifecycleSkips(t, tStdout); n != 3 {
+		t.Fatalf("timeout lifecycle skips = %d, want 3", n)
+	}
+	if code != tCode {
+		t.Fatalf("interrupt exit %d, timeout exit %d: they must match", code, tCode)
+	}
+}
+
+// stuckProbeEC2 is a region probe whose first read ignores the context and
+// waits for release.
+type stuckProbeEC2 struct {
+	probeFakeEC2
+	once             sync.Once
+	reached, release chan struct{}
+}
+
+func (s *stuckProbeEC2) DescribeVolumes(context.Context, *ec2.DescribeVolumesInput, ...func(*ec2.Options)) (*ec2.DescribeVolumesOutput, error) {
+	s.once.Do(func() { close(s.reached) })
+	<-s.release
+	return &ec2.DescribeVolumesOutput{}, nil
+}
+
+// A second Ctrl-C exits at once, even when a read does not stop.
+func TestAWSScanSecondInterruptExitsAtOnce(t *testing.T) {
+	startAWSScanStub(t)
+	stuck := &stuckProbeEC2{reached: make(chan struct{}), release: make(chan struct{})}
+	newRegionProbeEC2 = func(context.Context, aws.Config, string) inventory.EC2API { return stuck }
+	sigs := installFakeSignals(t)
+
+	run := startScan(t, append(awsStubScanArgs, "-timeout", "1m")...)
+	run.await(t, stuck.reached, "stuck region probe")
+	sigs.send(t, os.Interrupt)
+	sigs.send(t, os.Interrupt)
+	select {
+	case code := <-sigs.exits:
+		if code != 130 {
+			t.Fatalf("exit %d, want 130", code)
+		}
+	case <-run.returned:
+		t.Fatal("the scan returned first: the second Ctrl-C must not wait for it")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second Ctrl-C did not exit")
+	}
+	select {
+	case <-run.returned:
+		t.Fatal("the stuck read should still hold the scan")
+	default:
+	}
+	close(stuck.release)
+	_, _, stderr := run.wait(t)
+	if !strings.Contains(stderr, "costhound: interrupted again: quitting without a report") {
+		t.Fatalf("stderr:\n%s", stderr)
+	}
+}

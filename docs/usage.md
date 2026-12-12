@@ -47,7 +47,7 @@ costhound serve                              # Team: local dashboard on http://1
 | `-secret-days` | 90 | days without a read before a secret is reported |
 | `-min-log-gib` | 1 | never-expiring log groups this big are listed one by one; smaller ones are grouped |
 | `-concurrency` | 6 | regions scanned at the same time |
-| `-timeout` | 10m | stop after this long |
+| `-timeout` | 10m | stop after this long; the report then shows what was read, marked incomplete, and the run is not saved. Ctrl-C during the scan does the same; a second Ctrl-C quits at once |
 | `-ignore-file` | `./.costhound.yaml` | [acknowledged findings](#acknowledging-findings-in-costhoundyaml); `none` turns it off |
 | `-version` | off | print the version and plan, then exit |
 | `-license` | | Pro/Team key, or a file holding it (also `$COSTHOUND_LICENSE`) |

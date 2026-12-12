@@ -337,6 +337,11 @@ func runDefault(args []string) int {
 	st := settings{regionsFlag: *regionsFlag, o: checkOpts, concurrency: *concurrency, minUSD: *minUSD, noHistory: *noHistory, historyDir: *historyDir, ignore: rules, org: org,
 		owners: owner.NewKeys(rules.OwnerKeys()).WithAliases(rules.OwnerAliases()), proPreview: *proPreview, plan: lic.Plan}
 
+	// From here until the report is written, Ctrl-C ends the scan like the
+	// -timeout deadline does: the report prints what was read.
+	ctx, stopWatch := watchInterrupt(ctx, os.Stderr, "costhound")
+	defer stopWatch()
+
 	var rep *report.Report
 	if *orgMode {
 		if license.Rank(lic.Plan) < license.Rank(license.PlanTeam) {
@@ -357,7 +362,11 @@ func runDefault(args []string) int {
 		rep.FreeIncomplete = true
 	}
 	if rep != nil && rep.FreeIncomplete {
-		fmt.Fprintf(os.Stderr, "costhound: timed out after %s; the report below is incomplete\n", *timeout)
+		after := timeout.String()
+		if interrupted(ctx) {
+			after = time.Since(started).Round(time.Second).String()
+		}
+		fmt.Fprintf(os.Stderr, "costhound: %s after %s; the report below is incomplete\n", stoppedEarly(ctx), after)
 	}
 	if len(tfStates) > 0 {
 		if err := mapTerraform(rep, tfStates); err != nil {
@@ -373,6 +382,9 @@ func runDefault(args []string) int {
 			findCreators(ctx, cfg, rep, st.owners)
 		}
 	}
+	// The reads are done: Ctrl-C ends the process again while the report is
+	// written.
+	stopWatch()
 	// The run record last: -creators' CloudTrail calls are calls too.
 	rep.Run = &report.RunInfo{ID: run.ID, UserAgent: run.UserAgent(), Caller: aws.ToString(who.Arn),
 		Started: started, Finished: time.Now(), Calls: run.Calls(),
