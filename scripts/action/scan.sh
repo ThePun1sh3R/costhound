@@ -5,8 +5,9 @@
 # the CI gates (exit 3) fail the job.
 # Inputs (env): COSTHOUND_BIN, INPUT_CLOUD, INPUT_ARGS, INPUT_LICENSE,
 # INPUT_REPORT, INPUT_SUMMARY. A scan cut by -timeout, a stop signal or an
-# expired AWS login (the report's "incomplete") also sets incomplete=true and
-# says so in the summary.
+# expired AWS login, or a Google Cloud scan with a project it could not read
+# (the report's "incomplete") also sets incomplete=true and says so in the
+# summary.
 set -euo pipefail
 # bash 3.2 safe (macOS): empty arrays expand with ${a[@]+"${a[@]}"}.
 
@@ -50,13 +51,15 @@ if command -v jq >/dev/null 2>&1 && jq -e 'type == "object" and has("findings")'
   valid=1
   total=$(jq -r '.total_monthly_usd // 0' "$report")
   count=$(jq -r '(.findings // []) | length' "$report")
-  # A scan cut by -timeout, a stop signal or an expired AWS login: say so
-  # (the totals are partial).
+  # A scan cut by -timeout, a stop signal or an expired AWS login, or a
+  # Google Cloud project that could not be read: say so (the totals are
+  # partial).
   case "$(jq -r '.incomplete // "" | tostring' "$report")" in
     "") ;;
     timeout) cut="stopped by -timeout" ;;
     interrupted) cut="interrupted by SIGINT or SIGTERM" ;;
     credentials) cut="the AWS login expired" ;;
+    unread-project) cut="a project could not be read" ;;
     *) cut="stopped early" ;;
   esac
 fi

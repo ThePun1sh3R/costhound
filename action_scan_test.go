@@ -75,6 +75,13 @@ func TestActionScanScriptMarksACutScan(t *testing.T) {
 				"3 findings (1 without a price), plan: team, exit code 1.\n\n" + table,
 		},
 		{
+			name: "a Google Cloud project not read", cloud: "gcp", summary: "totals", rc: "0",
+			report:      `{"incomplete":"unread-project",` + findings + `}`,
+			wantOutputs: outputs("0", "103.65", "3") + "incomplete=true\n",
+			wantSummary: "### costhound (gcp): incomplete scan (a project could not be read): $103.65 / month of estimated waste in what was read\n\n" +
+				"3 findings (1 without a price), plan: team, exit code 0.\n\n" + table,
+		},
+		{
 			name: "a reason this script doesn't know", cloud: "azure", summary: "totals", rc: "0",
 			report:      `{"incomplete":"<b>x</b>","plan":"team","total_monthly_usd":0,"findings":[]}`,
 			wantOutputs: outputs("0", "0.00", "0") + "incomplete=true\n",
