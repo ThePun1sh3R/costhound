@@ -102,6 +102,11 @@ func runAWSCheck(ctx context.Context, cfg aws.Config, plan string, opts AWSCheck
 
 	regions, regDetail, regErr := awsCheckRegions(ctx, cfg, opts.Regions)
 	rep.Items = append(rep.Items, classifyRegionItem(regDetail, regErr))
+	if strings.TrimSpace(opts.Regions) != "" && len(regions) > 0 {
+		var named []AWSCheckItem
+		regions, named = awsCheckNamedRegions(ctx, cfg, regions)
+		rep.Items = append(rep.Items, named...)
+	}
 	if len(regions) == 0 {
 		rep.Ready = !awsCheckHasFIX(rep.Items)
 		lic := opts.License.ForAccount(account, opts.OrgID)
@@ -283,6 +288,40 @@ func awsCheckRegions(ctx context.Context, cfg aws.Config, flag string) ([]string
 		return nil, "", err
 	}
 	return regions, fmt.Sprintf("%d enabled region(s)", len(regions)), nil
+}
+
+// awsCheckNamedRegions looks up the names given in -regions, as a scan does
+// before it reads anything: a name AWS doesn't list is a FIX (the scan stops
+// on it with exit 2), one the account hasn't enabled is a NOTE (the scan
+// skips it). It returns the names a scan would read, for the probes. If the
+// list can't be read (ec2:DescribeRegions denied, say) the names are taken
+// as given, as the scan takes them.
+func awsCheckNamedRegions(ctx context.Context, cfg aws.Config, regions []string) ([]string, []AWSCheckItem) {
+	regions = uniqueRegions(regions)
+	status, err := regionStatuses(ctx, cfg)
+	if err != nil || len(status) == 0 {
+		return regions, nil
+	}
+	var usable []string
+	var items []AWSCheckItem
+	for _, r := range regions {
+		switch st, known := status[r]; {
+		case !known:
+			items = append(items, AWSCheckItem{
+				Status: awsCheckFIX, Name: "regions",
+				Detail: unknownRegionText(r),
+				Fix:    "correct the name in -regions; a scan stops on it before it reads anything",
+			})
+		case st == "not-opted-in":
+			items = append(items, AWSCheckItem{
+				Status: awsCheckNOTE, Name: "regions",
+				Detail: fmt.Sprintf("region %q in -regions is not enabled for this account; it will be skipped", r),
+			})
+		default:
+			usable = append(usable, r)
+		}
+	}
+	return usable, items
 }
 
 func classifyRegionItem(detail string, err error) AWSCheckItem {

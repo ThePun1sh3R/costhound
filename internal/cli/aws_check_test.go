@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -258,5 +259,87 @@ func TestClassifyAWSProbeSCPDenyIsNote(t *testing.T) {
 	own := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "User: x is not authorized to perform: compute-optimizer:GetEnrollmentStatus because no identity-based policy allows the action"}
 	if it := classifyAWSProbe(p, own, true); it.Status != awsCheckFIX || it.Fix != "attach iam-policy.json" {
 		t.Fatalf("IAM deny: %+v", it)
+	}
+}
+
+// -check with -regions looks the names up as a scan does: a name AWS doesn't
+// list is a FIX (exit 1), one the account hasn't enabled a NOTE, and the
+// probes go to the first name a scan would read, not to a typo. When the
+// list can't be read the names are taken as given, with no extra line.
+func TestAWSCheckNamedRegions(t *testing.T) {
+	const typo = `unknown region "eu-west-l" in -regions (not a region this login's AWS partition lists: a typo?)`
+	const off = `region "me-south-1" in -regions is not enabled for this account; it will be skipped`
+	list := regionList(map[string]string{"us-east-1": "opt-in-not-required", "eu-west-1": "opt-in-not-required", "me-south-1": "not-opted-in"})
+	for _, tc := range []struct {
+		name, flag string
+		denied     bool
+		fix, note  bool
+		probed     string // the region the regional probes are signed for
+	}{
+		{name: "typo first, a good name, one not enabled", flag: "eu-west-l,eu-west-1,me-south-1", fix: true, note: true, probed: "eu-west-1"},
+		{name: "not enabled first", flag: "me-south-1, eu-west-1", note: true, probed: "eu-west-1"},
+		{name: "all good", flag: "eu-west-1,us-east-1", probed: "eu-west-1"},
+		{name: "only a typo: nothing to probe", flag: "eu-west-l", fix: true},
+		{name: "the list is denied: as given", flag: "eu-west-l,eu-west-1", denied: true, probed: "eu-west-l"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, _ := checkTestConfig(t, nil)
+			var mu sync.Mutex
+			signed := map[string]bool{}
+			allRegions := 0
+			base := checkStubHandler(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				_, scope, _ := strings.Cut(r.Header.Get("Authorization"), "Credential=")
+				if parts := strings.Split(scope, "/"); len(parts) > 2 {
+					mu.Lock()
+					signed[parts[2]] = true
+					mu.Unlock()
+				}
+				if strings.Contains(string(body), "Action=DescribeRegions") {
+					if !strings.Contains(string(body), "AllRegions=true") {
+						t.Errorf("DescribeRegions was sent without AllRegions: %q", body)
+					}
+					mu.Lock()
+					allRegions++
+					mu.Unlock()
+					w.Header().Set("Content-Type", "text/xml")
+					if tc.denied {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, regionsDenied)
+						return
+					}
+					_, _ = io.WriteString(w, list)
+					return
+				}
+				base(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			cfg.BaseEndpoint = aws.String(srv.URL)
+
+			var out, errOut bytes.Buffer
+			code := runAWSCheckCLI(context.Background(), cfg, license.Status{Plan: license.PlanFree}, "", false, "", tc.flag, false, &out, &errOut)
+			text := out.String()
+			if want := map[bool]int{false: 0, true: 1}[tc.fix]; code != want {
+				t.Fatalf("exit %d, want %d:\n%s", code, want, text)
+			}
+			if tc.fix != strings.Contains(text, "FIX  regions: "+typo+"\n     fix: correct the name in -regions") ||
+				tc.note != strings.Contains(text, "NOTE regions: "+off+"\n") {
+				t.Fatalf("fix %v, note %v:\n%s", tc.fix, tc.note, text)
+			}
+			if !tc.fix && !tc.note && strings.Count(text, " regions: ") != 1 {
+				t.Fatalf("an extra regions line:\n%s", text)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if allRegions != 1 {
+				t.Fatalf("the region list was asked %d times, want 1", allRegions)
+			}
+			delete(signed, "us-east-1") // the login check, the region list and the global probes
+			if (tc.probed == "") != (len(signed) == 0) || (tc.probed != "" && !signed[tc.probed]) || len(signed) > 1 {
+				t.Fatalf("probes were signed for %v, want %q", signed, tc.probed)
+			}
+		})
 	}
 }

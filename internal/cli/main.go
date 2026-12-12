@@ -296,10 +296,7 @@ func runDefault(args []string) int {
 	// A region name AWS doesn't know is a typo: scanning the other names
 	// (or none) would read as a clean run of the region that was meant.
 	if unknown := unknownRegions(ctx, cfg, *regionsFlag); len(unknown) > 0 {
-		for i, r := range unknown {
-			unknown[i] = strconv.Quote(r)
-		}
-		fmt.Fprintf(os.Stderr, "costhound: unknown region %s in -regions; nothing was scanned\n", strings.Join(unknown, ", "))
+		fmt.Fprintf(os.Stderr, "costhound: %s; nothing was scanned\n", unknownRegionText(unknown...))
 		return 2
 	}
 
@@ -373,6 +370,9 @@ func runDefault(args []string) int {
 	// its Pro scan shared this deadline: a cut there makes only the preview
 	// partial.
 	previewCut := st.proPreview && ctx.Err() != nil
+	// What scanAccount decided the run history on: "" when every finding and
+	// total was read (an -org report is marked only below).
+	cutInScan := *orgMode || rep.Incomplete != ""
 	if len(tfStates) > 0 {
 		if err := mapTerraform(rep, tfStates); err != nil {
 			fmt.Fprintf(os.Stderr, "costhound: %v\n", err)
@@ -398,7 +398,16 @@ func runDefault(args []string) int {
 	if !previewCut {
 		rep.SetIncomplete(cutReason(ctx))
 	}
-	if rep.FreeIncomplete {
+	switch {
+	case rep.Incomplete == "":
+	case checkOpts.Creators && !cutInScan:
+		// The cut came after the scan's own reads: only -creators lost some.
+		saved := "; the run was saved"
+		if *noHistory {
+			saved = ""
+		}
+		fmt.Fprintf(os.Stderr, "costhound: %s during the -creators lookups: findings and totals are complete, creators are not%s\n", stoppedEarly(ctx), saved)
+	default:
 		after := timeout.String()
 		if interrupted(ctx) {
 			after = time.Since(started).Round(time.Second).String()
@@ -546,7 +555,19 @@ func regionStatuses(ctx context.Context, cfg aws.Config) (map[string]string, err
 	return out, nil
 }
 
-// unknownRegions are the names in -regions that AWS doesn't list: a typo.
+// unknownRegionText names the -regions names AWS doesn't list. The list is
+// the one of the login's own partition (aws, aws-us-gov or aws-cn), so a real
+// region of another partition is unknown here too.
+func unknownRegionText(names ...string) string {
+	quoted := make([]string, len(names))
+	for i, r := range names {
+		quoted[i] = strconv.Quote(r)
+	}
+	return "unknown region " + strings.Join(quoted, ", ") + " in -regions (not a region this login's AWS partition lists: a typo?)"
+}
+
+// unknownRegions are the names in -regions that AWS doesn't list: a typo, or
+// a region of another AWS partition than the login's.
 // Asked once, with the caller's own login, before anything is scanned. If the
 // list can't be read (ec2:DescribeRegions denied, say) no name is called
 // unknown and -regions is taken as given.
@@ -1022,7 +1043,7 @@ func scanAccount(ctx context.Context, cfg aws.Config, account string, st setting
 	st.ignore.Apply(rep, st.o.Now)
 	// Decide free-report completeness before -pro-preview shares this timeout.
 	rep.SetIncomplete(cutReason(ctx))
-	freeTimedOut := rep.FreeIncomplete
+	freeTimedOut := rep.Incomplete != ""
 	if paid && !st.noHistory {
 		keepHistory(rep, st.historyDir, !freeTimedOut)
 	}

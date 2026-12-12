@@ -20,14 +20,14 @@ func TestIncompleteBanner(t *testing.T) {
 	}
 }
 
-// FreeIncomplete (what the CI gates read) and Incomplete (what the outputs
-// show) are one mark: SetIncomplete sets both, and clears both.
+// Incomplete is the one mark: what the CI gates read and what the outputs
+// show. SetIncomplete sets it and clears it.
 func TestSetIncompleteKeepsOneMark(t *testing.T) {
 	r := sample()
 	for _, reason := range []string{CutTimeout, "", CutInterrupted, ""} {
 		r.SetIncomplete(reason)
-		if r.Incomplete != reason || r.FreeIncomplete != (reason != "") {
-			t.Fatalf("SetIncomplete(%q): Incomplete %q, FreeIncomplete %v", reason, r.Incomplete, r.FreeIncomplete)
+		if r.Incomplete != reason {
+			t.Fatalf("SetIncomplete(%q): Incomplete %q", reason, r.Incomplete)
 		}
 	}
 }
@@ -66,7 +66,7 @@ func jsonIncomplete(t *testing.T, doc string) (string, bool) {
 func TestAWSReportMarksACutScan(t *testing.T) {
 	full := sample()
 	fullJSON, _ := jsonWithout(t, func(b *bytes.Buffer) error { return full.JSON(b) }, "")
-	if _, ok := jsonIncomplete(t, fullJSON); ok || full.FreeIncomplete {
+	if _, ok := jsonIncomplete(t, fullJSON); ok || full.Incomplete != "" {
 		t.Fatalf("a full scan's JSON has an incomplete key:\n%s", fullJSON)
 	}
 	var fullText bytes.Buffer

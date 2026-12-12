@@ -625,9 +625,9 @@ func TestAWSUnknownRegionStopsTheRun(t *testing.T) {
 	stub.enabled, stub.optIn = []string{"eu-west-1", "us-east-1"}, []string{"me-south-1"}
 	stub.mu.Unlock()
 	for flag, want := range map[string]string{
-		"eu-west-1,eu-west-l":         "costhound: unknown region \"eu-west-l\" in -regions; nothing was scanned\n",
-		"eu-west-l":                   "costhound: unknown region \"eu-west-l\" in -regions; nothing was scanned\n",
-		"eu-wset-1,me-south-1,mars-1": "costhound: unknown region \"eu-wset-1\", \"mars-1\" in -regions; nothing was scanned\n",
+		"eu-west-1,eu-west-l":         "costhound: unknown region \"eu-west-l\" in -regions (not a region this login's AWS partition lists: a typo?); nothing was scanned\n",
+		"eu-west-l":                   "costhound: unknown region \"eu-west-l\" in -regions (not a region this login's AWS partition lists: a typo?); nothing was scanned\n",
+		"eu-wset-1,me-south-1,mars-1": "costhound: unknown region \"eu-wset-1\", \"mars-1\" in -regions (not a region this login's AWS partition lists: a typo?); nothing was scanned\n",
 	} {
 		stub.mu.Lock()
 		stub.signed = nil

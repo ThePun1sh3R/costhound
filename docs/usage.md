@@ -40,7 +40,7 @@ costhound serve                              # Team: local dashboard on http://1
 |---|---|---|
 | `-profile` | | AWS profile to use |
 | `-regions` | all enabled | comma-separated regions. A name AWS doesn't know stops the run before anything is scanned (exit 2). A region the account hasn't enabled is skipped and listed under "Couldn't check" (with `-org`, per account) |
-| `-check` | off | verify AWS access only (read-only; no findings) |
+| `-check` | off | verify AWS access only (read-only; no findings); with `-regions`, a name AWS doesn't list for this login is a FIX and a region the account hasn't enabled is a note |
 | `-json` | off | JSON output |
 | `-no-fix` | off | hide fix commands |
 | `-min-usd` | 0.50 | hide priced findings under this many dollars a month. Orphan alarms, unused secrets, empty hosted zones, EC2 detailed monitoring and orphan backups count by their region's total, so 200 alarms at $0.10 show. The report says how many it hid and what they cost together, by check, and a hidden finding is never counted as fixed |
@@ -49,7 +49,7 @@ costhound serve                              # Team: local dashboard on http://1
 | `-secret-days` | 90 | days without a read before a secret is reported |
 | `-min-log-gib` | 1 | never-expiring log groups this big are listed one by one; smaller ones are grouped |
 | `-concurrency` | 6 | regions scanned at the same time |
-| `-timeout` | 10m | stop after this long; the report then shows what was read and lists the rest under "Couldn't check" (`skipped` in `-json`), stderr says it is incomplete, the run is not saved, and a CI gate exits 1. The text, HTML and Slack summary then start with an "Incomplete scan" line and `-json` has `"incomplete": "timeout"` (`"interrupted"` after Ctrl-C), `-redact` copies included; a cut during the `-creators` lookups marks it too, but that run is still saved (its findings were all read). Ctrl-C (or SIGTERM) during the scan does the same but exits 130 (143); a second Ctrl-C quits at once |
+| `-timeout` | 10m | stop after this long; the report then shows what was read and lists the rest under "Couldn't check" (`skipped` in `-json`), stderr says it is incomplete, the run is not saved, and a CI gate exits 1. The text, HTML and Slack summary then start with an "Incomplete scan" line and `-json` has `"incomplete": "timeout"` (`"interrupted"` after Ctrl-C), `-redact` copies included; a cut during the `-creators` lookups marks it too, but that run is still saved (its findings were all read), and stderr says so instead of calling the report incomplete. Ctrl-C (or SIGTERM) during the scan does the same but exits 130 (143); a second Ctrl-C quits at once |
 | `-ignore-file` | `./.costhound.yaml` | [acknowledged findings](#acknowledging-findings-in-costhoundyaml); `none` turns it off |
 | `-version` | off | print the version and plan, then exit |
 | `-license` | | Pro/Team key, or a file holding it (also `$COSTHOUND_LICENSE`) |
