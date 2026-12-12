@@ -5,7 +5,7 @@ PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
 # open-source tree builds without them.
 TAGS ?= pro
 
-.PHONY: build build-free license-tool test e2e price-audit release public
+.PHONY: build build-free license-tool test e2e price-audit gcp-schemas release public
 
 build:
 	go build -tags "$(TAGS)" -ldflags "$(LDFLAGS)" -o bin/costhound .
@@ -37,6 +37,13 @@ price-audit:
 	COSTHOUND_LIVE_PRICES=1 go test -tags pro -run TestLivePriceAudit -count=1 -v ./internal/gcp/
 	COSTHOUND_LIVE_PRICES=1 go test -tags pro -run TestLivePriceAudit -count=1 -v -timeout 45m ./internal/pricing/
 	COSTHOUND_LIVE_PRICES=1 go test -tags pro -run TestLiveLoaderAudit -count=1 -v -timeout 45m ./internal/inventory/
+
+# Refresh the trimmed Google API schemas in internal/gcp/**/testdata/discovery
+# from the live discovery documents (network, no login). The offline schema
+# test then checks every Go type costhound decodes Google JSON into against
+# them. Not part of test/e2e.
+gcp-schemas:
+	COSTHOUND_REFRESH_GCP_SCHEMAS=1 go test -tags pro -run TestRefreshDiscoverySchemas -count=1 -v ./internal/gcp/ ./internal/gcp/gcpmonitor/ ./internal/gcp/gcprice/
 
 # Cross-compiled official binaries, a .gz of each (the installer prefers it:
 # a much smaller download) + checksums of both in dist/.
