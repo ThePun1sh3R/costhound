@@ -16,8 +16,12 @@
 #              its .e2e/real-undo-<run>.txt, a file this script wrote: it runs
 #              the deletes that file holds. They run in the normal cleanup's
 #              order (what is already gone counts as done), then the same
-#              proof. The region comes from the file. Without --yes it only
-#              lists what it would delete.
+#              proof. The region and the account come from the file. Without
+#              --yes it prints every command it would run, in order, and runs
+#              none. The file is code (the cleanup runs its commands): each
+#              line must be a command this script writes there, or nothing
+#              runs (exit 2, naming the line); a file from another account is
+#              refused, and one that names no account gets a warning.
 # SMOKE_REGION picks the region (default eu-north-1). The account ID guard
 # stops the script before it creates or deletes anything when the profile
 # points at a different account. Every aws call names the profile and the region.
@@ -70,6 +74,156 @@ for s in ${STAGES//,/ }; do
 done
 has() { case ",$STAGES," in *",$1,"*) return 0 ;; esac; return 1; }
 
+# ---- the cleanup's lists. A normal run fills them as it creates (track,
+# maybe, undo, below); --cleanup fills them from the run's undo file
+# (replay_load) before anything runs.
+UNDO=() UNDO_LABEL=() PROBES=() NPROBES=() NOTES=() BYNAME=" " ECS_ROLE_MADE="" FILE_ACCOUNT=""
+# undo_order: the UNDO indexes in the order the cleanup runs them: phases
+# 1 1w 2 2w 3 3w 4, each one newest first.
+undo_order() {
+  local ph i
+  for ph in 1 1w 2 2w 3 3w 4; do
+    for ((i = ${#UNDO[@]} - 1; i >= 0; i--)); do
+      if [ "${UNDO[i]%% *}" = "$ph" ]; then echo "$i"; fi
+    done
+  done
+}
+# An undo file is code: the cleanup evals its commands. So --cleanup checks
+# every #replay line before it runs anything, and stops (exit 2) at the first
+# one that isn't a command this script writes there: a command must start
+# with one of the script's own words for its kind, hold no shell syntax outside
+# printf %q's backslash escapes, and leave the profile, region and endpoint to
+# the script. The words, from the script's undo, track and maybe calls:
+#   delete  aws <service> delete-*, terminate-*, release-*, deregister-* or
+#           schedule-key-deletion; retrydel <tries> <seconds> (aws ... or
+#           del_bucket); del_role, del_bucket, del_waf, del_vault, del_taskdef,
+#           stop_backup_job
+#   wait    after <step> (aws <service> wait ... or waitgone <minutes> <probe>)
+#   probe   q <service> describe-*, get-* or list-*
+replay_bad() {
+  echo "$UNDOFILE line $1: $2. Nothing was run: --cleanup checks every #replay line before it runs any." >&2
+  exit 2
+}
+replay_cmd() { # replay_cmd <line number> <delete|wait|probe> <command>
+  local ln=$1 kind=$2 cmd=$3 chk w=() x re='^([A-Za-z0-9%+,./:=@_ -]|\\.)*$'
+  # %q writes an empty word as '': the only quotes it may hold.
+  chk=" $cmd "
+  while [[ $chk == *" '' "* ]]; do chk=${chk//" '' "/" x "}; done
+  [[ $chk =~ $re ]] || replay_bad "$ln" "shell syntax outside the script's own quoting (printf %q's backslash escapes): $cmd"
+  # shellcheck disable=SC2162 # without -r, read undoes the backslash escapes as eval will
+  read -a w <<< "$cmd"
+  for x in "${w[@]}"; do
+    case "$x" in
+      --profile* | --region* | --endpoint-url* | --cli-* | --ca-bundle* | --no-verify-ssl | file://* | fileb://* | http://* | https://*)
+        replay_bad "$ln" "$x: the script gives aws the profile and region itself" ;;
+    esac
+  done
+  case "$kind" in
+    wait)
+      [ "${w[0]:-}" = after ] && [[ ${w[1]:-} =~ ^[0-9]+$ ]] || replay_bad "$ln" "a wait starts with: after <step>"
+      w=("${w[@]:2}")
+      if [ "${w[0]:-}" = waitgone ] && [[ ${w[1]:-} =~ ^[0-9]+$ ]]; then
+        w=("${w[@]:2}") kind=probe
+      elif [ "${w[0]:-}" = aws ] && [ "${w[2]:-}" = wait ]; then
+        kind=awswait
+      else
+        replay_bad "$ln" "a wait is aws <service> wait ... or waitgone <minutes> <probe>: $cmd"
+      fi
+      ;;
+    delete)
+      if [ "${w[0]:-}" = retrydel ]; then
+        [[ ${w[1]:-} =~ ^[0-9]+$ && ${w[2]:-} =~ ^[0-9]+$ ]] || replay_bad "$ln" "retrydel takes <tries> <seconds> first"
+        w=("${w[@]:3}")
+        case "${w[0]:-}" in aws | del_bucket) ;; *) replay_bad "$ln" "retrydel repeats aws or del_bucket, not ${w[0]:-nothing}" ;; esac
+      fi
+      ;;
+  esac
+  case "${w[0]:-}" in aws | q) [[ ${w[1]:-} =~ ^[a-z0-9-]+$ ]] || replay_bad "$ln" "${w[0]} needs a service: $cmd" ;; esac
+  case "$kind:${w[0]:-}" in
+    delete:aws)
+      case "${w[2]:-}" in delete-* | terminate-* | release-* | deregister-* | schedule-key-deletion) ;;
+        *) replay_bad "$ln" "aws ${w[1]} ${w[2]:-} is not a delete" ;;
+      esac ;;
+    delete:del_role | delete:del_bucket | delete:del_waf | delete:del_vault | delete:del_taskdef | delete:stop_backup_job | awswait:aws) ;;
+    probe:q)
+      case "${w[2]:-}" in describe-* | get-* | list-*) ;; *) replay_bad "$ln" "q ${w[1]} ${w[2]:-} is not a read" ;; esac ;;
+    *) replay_bad "$ln" "${w[0]:-an empty command} is not one of the script's own $kind commands" ;;
+  esac
+}
+# replay_load: --cleanup rebuilds the run's lists from the #replay lines of its
+# undo file, in the order the run made them: the deletes (each wait still
+# points at its own delete), the probes, the free notes, the stages and the
+# account. A delete by name of what the run was about to make (maybe) is added
+# only when the run never tracked that label: that is the create whose answer
+# was lost. Every line is checked first (replay_cmd).
+replay_load() {
+  local line kind rest ph n label h cls cmd i=0 ln=0 s
+  local -A tracked=() idx=()
+  while IFS= read -r line; do
+    case "$line" in "#replay"$'\t'probe$'\t'*) IFS=$'\t' read -r _ _ _ label _ <<< "$line"; tracked[$label]=1 ;; esac
+  done < "$UNDOFILE"
+  while IFS= read -r line; do
+    ln=$((ln + 1))
+    case "$line" in "#replay"$'\t'*) ;; *) continue ;; esac
+    line=${line#*$'\t'}
+    kind=${line%%$'\t'*}
+    rest=${line#*$'\t'}
+    case "$kind" in
+      stages)
+        for s in ${rest//,/ }; do
+          case ",$ALLSTAGES," in *",$s,"*) ;; *) replay_bad "$ln" "unknown stage $s" ;; esac
+        done
+        STAGES=$rest
+        ;;
+      account)
+        [[ $rest =~ ^[0-9]{12}$ ]] || replay_bad "$ln" "an account ID has 12 digits"
+        FILE_ACCOUNT=$rest
+        ;;
+      undo)
+        ph=${rest%% *}
+        case "$ph" in
+          [1-4]) replay_cmd "$ln" delete "${rest#* }" ;;
+          [1-3]w)
+            replay_cmd "$ln" wait "${rest#* }"
+            read -r _ _ n _ <<< "$rest" # "<phase>w after <the delete's index> <wait...>"
+            [ -n "${idx[$n]:-}" ] || replay_bad "$ln" "this wait points at delete $n, which isn't there"
+            rest="$ph after ${idx[$n]} ${rest#"$ph after $n "}"
+            ;;
+          *) replay_bad "$ln" "unknown cleanup phase $ph" ;;
+        esac
+        idx[$i]=${#UNDO[@]}
+        i=$((i + 1))
+        UNDO+=("$rest")
+        ;;
+      probe | nprobe)
+        IFS=$'\t' read -r cls label h cmd <<< "$rest"
+        case "$cls" in billable | free) ;; *) replay_bad "$ln" "a probe is billable or free, not $cls" ;; esac
+        replay_cmd "$ln" probe "$cmd"
+        if [ "$kind" = nprobe ]; then
+          NPROBES+=("$rest")
+        else
+          [ ${#UNDO[@]} -gt 0 ] || replay_bad "$ln" "a probe before any delete"
+          PROBES+=("$rest")
+          UNDO_LABEL[${#UNDO[@]} - 1]="$label"$'\t'"$h"
+        fi
+        ;;
+      maybe)
+        IFS=$'\t' read -r label h cmd <<< "$rest"
+        case "${cmd%% *}" in [1-4]) ;; *) replay_bad "$ln" "unknown cleanup phase ${cmd%% *}" ;; esac
+        replay_cmd "$ln" delete "${cmd#* }"
+        [ -z "${tracked[$label]:-}" ] || continue
+        BYNAME+="${#UNDO[@]} "
+        UNDO+=("$cmd")
+        UNDO_LABEL[${#UNDO[@]} - 1]="$label"$'\t'"$h"
+        ;;
+      note) NOTES+=("$rest") ;;
+      ecsrole) ECS_ROLE_MADE=1 ;;
+      *) replay_bad "$ln" "unknown #replay line ($kind)" ;;
+    esac
+  done < "$UNDOFILE"
+  [ ${#UNDO[@]} -gt 0 ] || { echo "$UNDOFILE lists nothing to delete" >&2; exit 2; }
+}
+
 R=${SMOKE_REGION:-eu-north-1}
 BIN=bin/costhound
 RUN=costhound-smoke-$(date +%s)
@@ -89,6 +243,7 @@ if [ -n "$CLEANUP_OF" ]; then
     echo "$UNDOFILE was written before --cleanup existed (it has no #replay lines): delete what it lists with the commands it names" >&2
     exit 2
   fi
+  replay_load
 fi
 SID=${RUN##*-}
 # Only the named profile: credentials in the environment would win over it.
@@ -182,17 +337,31 @@ print_plan() {
   echo "   A hosted zone deleted within 12 hours is free; the Lambda calls usually fit in the Lambda free tier."
 }
 
-# cleanup_plan: what --cleanup would delete, from the undo file's lines for people.
+# cleanup_plan: what --cleanup will run, command by command in the cleanup's
+# order, exactly as it evals them, then the proof's reads.
 cleanup_plan() {
+  local i e l p
   log "cleanup of run $RUN in $R, from $UNDOFILE"
-  awk -F'\t' '
-    /^created: / { l = substr($1, 10); if (!(l in seen)) { seen[l] = 1; order[++n] = l } }
-    $1 == "#replay" && $2 == "maybe" { if (!($3 in may)) { may[$3] = 1; morder[++k] = $3 } }
-    END {
-      for (i = 1; i <= n; i++) print "   delete: " order[i]
-      for (i = 1; i <= k; i++) if (!(morder[i] in seen)) print "   delete by name if it is there (the run was making it): " morder[i]
-    }' "$UNDOFILE"
-  echo "   What is already gone counts as done; then the proof asks AWS whether anything from $RUN is left (also by name and by tag)."
+  echo "   It runs these commands, in this order ([n] numbers a step; after n skips a wait when step n's delete failed):"
+  for i in $(undo_order); do
+    e=${UNDO[i]} l=${UNDO_LABEL[i]:-}
+    l=${l%%$'\t'*}
+    case "$BYNAME" in *" $i "*) l+="; by name: the run was making it and never tracked it" ;; esac
+    printf '   [%d] %s%s\n' "$i" "${e#* }" "${l:+   ($l)}"
+  done
+  echo "   aws is aws --profile $PROFILE --region $R; q is the same with --output text. retrydel <tries> <seconds> <delete> repeats"
+  echo "   a delete until AWS says the resource is gone; waitgone <minutes> <probe> waits until the probe finds nothing;"
+  echo "   del_role, del_bucket, del_waf, del_vault, del_taskdef and stop_backup_job are the script's own (see its source)."
+  echo "   What is already gone counts as done. Then the proof asks AWS (read-only) with these, and sweeps EC2 and the"
+  echo "   tag index for anything else tagged $RUN:"
+  for e in ${PROBES[@]+"${PROBES[@]}"} ${NPROBES[@]+"${NPROBES[@]}"}; do
+    IFS=$'\t' read -r _ _ _ p <<< "$e"
+    echo "      $p"
+  done
+  if [ -z "$FILE_ACCOUNT" ]; then
+    echo "   WARNING: $UNDOFILE doesn't name its account (it was made by hand, or before undo files did):"
+    echo "   make sure what it lists is account $ACCOUNT's before you add --yes."
+  fi
 }
 # login_cmd: how this profile logs in again.
 login_cmd() {
@@ -241,6 +410,10 @@ if [ "$ACCOUNT" != "$EXPECT" ]; then
   echo "profile $PROFILE is account $ACCOUNT, not $EXPECT: stopping, nothing was created or deleted" >&2
   exit 1
 fi
+if [ -n "$FILE_ACCOUNT" ] && [ "$FILE_ACCOUNT" != "$ACCOUNT" ]; then
+  echo "$UNDOFILE is a run in account $FILE_ACCOUNT, and profile $PROFILE is account $ACCOUNT: stopping, nothing was deleted" >&2
+  exit 1
+fi
 if [ -n "$CLEANUP_OF" ]; then cleanup_plan; else print_plan; fi
 session_note
 if [ "$YES" != yes ]; then
@@ -274,6 +447,7 @@ else
     echo "# Tagged ones: aws --profile $PROFILE --region $R resourcegroupstaggingapi get-resources --tag-filters Key=costhound-smoke,Values=$RUN"
     echo "# Lines starting with #replay are for: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN"
     printf '#replay\tstages\t%s\n' "$STAGES"
+    printf '#replay\taccount\t%s\n' "$ACCOUNT"
   } > "$UNDOFILE"
   : > "$EXPECTS"
   : > "$SKIPS"
@@ -409,9 +583,17 @@ ecs_role() {
   printf '#replay\tecsrole\n' >> "$UNDOFILE"
   ECS_ROLE_MADE=1
 }
-ECS_ROLE_MADE=""
+# last_line <text>: its last line that isn't blank.
+last_line() { printf '%s\n' "$1" | awk 'NF { l = $0 } END { print l }'; }
+# is_gone <answer>: AWS says the resource isn't there. Only the answer's last
+# line counts: a helper such as del_role may hear "not found" for one of its
+# policies and then fail to delete the role itself. A missing command ("command
+# not found") never counts.
 is_gone() {
-  case "$1" in *NotFound* | *NoSuch* | *Nonexistent* | *"Not Found"* | *"not found"* | *"does not exist"*) return 0 ;; esac
+  local l
+  l=$(last_line "$1")
+  case "$l" in *"command not found"*) return 1 ;; esac
+  case "$l" in *NotFound* | *NoSuch* | *Nonexistent* | *"Not Found"* | *"not found"* | *"does not exist"*) return 0 ;; esac
   return 1
 }
 retrydel() { # retrydel <tries> <seconds> <delete command...>: "not found" means done
@@ -455,8 +637,9 @@ waitfor() { # waitfor <minutes> <answer> <command...>: polls every 15 s
 # to the delete added just before it, and is skipped when that delete failed:
 # the proof then reports the resource at once instead of after the wait.
 # Each entry is also written to the undo file as a #replay line, so
-# --cleanup <run> rebuilds the same lists in another process (replay_load).
-UNDO=() UNDO_LABEL=() PROBES=() NPROBES=() NOTES=() LASTDEL=0 FAILED=" " DONE=" "
+# --cleanup <run> rebuilds the same lists in another process (replay_load,
+# at the top: UNDO and the other lists are set up there).
+LASTDEL=0 FAILED=" " DONE=" "
 qcmd() { printf '%q ' "$@"; }
 undo() {
   local ph=$1 e
@@ -679,10 +862,13 @@ rand() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 # when anyone still reads it (a closed pipe or terminal can't stop it).
 cl() { printf '%s\n' "$*" >> "$CLEANLOG"; printf '%s\n' "$*" 2> /dev/null || true; }
 # already_gone <error text>: a delete that found nothing to delete, or found
-# the delete under way (a second cleanup of the same run), is done.
+# the delete under way (a second cleanup of the same run), is done. As in
+# is_gone, only the last line counts, and never a missing command.
 already_gone() {
+  local l
   is_gone "$1" && return 0
-  case "$1" in *"being deleted"* | *"pending deletion"*) return 0 ;; esac
+  l=$(last_line "$1")
+  case "$l" in *"command not found"*) return 1 ;; *"being deleted"* | *"pending deletion"*) return 0 ;; esac
   return 1
 }
 cleanup() {
@@ -696,31 +882,28 @@ cleanup() {
   rm -f "$EXPIREDFILE"
   cl ""
   cl "== [$((SECONDS / 60))m] cleanup: deleting everything run $RUN created; Ctrl-C can't stop it (commands and answers: $CLEANLOG)"
-  local ph i e out
+  local i e out
   out=$(mktemp)
-  for ph in 1 1w 2 2w 3 3w 4; do
-    for ((i = ${#UNDO[@]} - 1; i >= 0; i--)); do
-      e=${UNDO[i]}
-      [ "${e%% *}" = "$ph" ] || continue
-      echo "+ ${e#* }" >> "$CLEANLOG"
-      if eval "${e#* }" < /dev/null > "$out" 2>&1; then
-        cat "$out" >> "$CLEANLOG"
-        DONE+="$i "
-        continue
-      fi
+  for i in $(undo_order); do
+    e=${UNDO[i]}
+    echo "+ ${e#* }" >> "$CLEANLOG"
+    if eval "${e#* }" < /dev/null > "$out" 2>&1; then
       cat "$out" >> "$CLEANLOG"
-      if expired "$(cat "$out")" || session_gone; then
-        rm -f "$out"
-        session_over
-      fi
-      if already_gone "$(cat "$out")"; then
-        echo "(already gone: done)" >> "$CLEANLOG"
-        DONE+="$i "
-        continue
-      fi
-      FAILED+="$i "
-      cl "   a cleanup step failed (the proof below says whether anything is left): ${e#* }"
-    done
+      DONE+="$i "
+      continue
+    fi
+    cat "$out" >> "$CLEANLOG"
+    if expired "$(cat "$out")" || session_gone; then
+      rm -f "$out"
+      session_over
+    fi
+    if already_gone "$(cat "$out")"; then
+      echo "(already gone: done)" >> "$CLEANLOG"
+      DONE+="$i "
+      continue
+    fi
+    FAILED+="$i "
+    cl "   a cleanup step failed (the proof below says whether anything is left): ${e#* }"
   done
   rm -f "$out"
   prove_clean
@@ -729,22 +912,20 @@ cleanup() {
 # way, so nothing retries and no proof runs: the cleanup writes what it has not
 # finished, says how to log in and finish it with --cleanup, and exits 3.
 session_over() {
-  local ph i e n=0
+  local i e n=0
   {
     echo "# run $RUN in $R: what the cleanup had not finished when the AWS session of profile $PROFILE expired ($(date '+%F %T'))."
     echo "# Log in again, then: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN --yes (it replays $UNDOFILE; what is already gone counts as done)."
-    for ph in 1 2 3 4; do
-      for ((i = ${#UNDO[@]} - 1; i >= 0; i--)); do
-        e=${UNDO[i]}
-        [ "${e%% *}" = "$ph" ] || continue
-        case "$DONE" in *" $i "*) continue ;; esac
-        if [ -n "${UNDO_LABEL[i]:-}" ]; then
-          printf 'left: %s\n' "${UNDO_LABEL[i]}"
-        else
-          printf 'step: %s\n' "${e#* }"
-        fi
-        n=$((n + 1))
-      done
+    for i in $(undo_order); do
+      e=${UNDO[i]}
+      case "${e%% *}" in *w) continue ;; esac # a wait is no delete
+      case "$DONE" in *" $i "*) continue ;; esac
+      if [ -n "${UNDO_LABEL[i]:-}" ]; then
+        printf 'left: %s\n' "${UNDO_LABEL[i]}"
+      else
+        printf 'step: %s\n' "${e#* }"
+      fi
+      n=$((n + 1))
     done
   } > "$LEFTFILE"
   cl ""
@@ -758,53 +939,6 @@ session_over() {
   cl "$(login_cmd)"
   cl "scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN --yes"
   exit 3
-}
-# replay_load: --cleanup rebuilds the run's lists from the #replay lines of its
-# undo file, in the order the run made them: the deletes (each wait still
-# points at its own delete), the probes, the free notes and the stages. A
-# delete by name of what the run was about to make (maybe) is added only when
-# the run never tracked that label: that is the create whose answer was lost.
-replay_load() {
-  local line kind rest ph n label h cmd i=0
-  local -A tracked=() idx=()
-  while IFS= read -r line; do
-    case "$line" in "#replay"$'\t'probe$'\t'*) IFS=$'\t' read -r _ _ _ label _ <<< "$line"; tracked[$label]=1 ;; esac
-  done < "$UNDOFILE"
-  while IFS= read -r line; do
-    case "$line" in "#replay"$'\t'*) ;; *) continue ;; esac
-    line=${line#*$'\t'}
-    kind=${line%%$'\t'*}
-    rest=${line#*$'\t'}
-    case "$kind" in
-      stages) STAGES=$rest ;;
-      undo)
-        ph=${rest%% *}
-        if [ "${ph%w}" != "$ph" ]; then # "<phase>w after <the delete's index> <wait...>"
-          read -r _ _ n _ <<< "$rest"
-          [ -n "${idx[$n]:-}" ] || { echo "$UNDOFILE: a wait points at delete $n, which isn't there" >&2; exit 2; }
-          rest="$ph after ${idx[$n]} ${rest#"$ph after $n "}"
-        fi
-        idx[$i]=${#UNDO[@]}
-        i=$((i + 1))
-        UNDO+=("$rest")
-        ;;
-      probe)
-        PROBES+=("$rest")
-        IFS=$'\t' read -r _ label h _ <<< "$rest"
-        UNDO_LABEL[${#UNDO[@]} - 1]="$label"$'\t'"$h"
-        ;;
-      nprobe) NPROBES+=("$rest") ;;
-      maybe)
-        IFS=$'\t' read -r label h cmd <<< "$rest"
-        [ -z "${tracked[$label]:-}" ] || continue
-        UNDO+=("$cmd")
-        UNDO_LABEL[${#UNDO[@]} - 1]="$label"$'\t'"$h"
-        ;;
-      note) NOTES+=("$rest") ;;
-      ecsrole) ECS_ROLE_MADE=1 ;;
-    esac
-  done < "$UNDOFILE"
-  [ ${#UNDO[@]} -gt 0 ] || { echo "$UNDOFILE lists nothing to delete" >&2; exit 2; }
 }
 # tag_index_left <known file>: every ARN the tag index holds for this run, here
 # and in us-east-1 (Route 53 lives there), that no tracked resource accounts
@@ -1028,11 +1162,13 @@ on_exit() {
   exit "$st"
 }
 
-# ---- --cleanup <run>: the earlier run's cleanup and proof, nothing else
+# ---- --cleanup <run>: the earlier run's cleanup and proof, nothing else (its
+# lists were loaded and checked at the top). The EXIT trap is the normal run's:
+# cleanup() itself ignores Ctrl-C, TERM and HUP from its first line to the end
+# of the proof, and on_exit turns a NOT CLEAN proof into exit 1 on every path.
 if [ -n "$CLEANUP_OF" ]; then
-  replay_load
+  trap on_exit EXIT
   cleanup
-  [ -z "$CLEAN_FAIL" ] || exit 1
   exit 0
 fi
 
