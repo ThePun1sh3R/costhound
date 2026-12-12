@@ -25,15 +25,17 @@ says what would have to run and for how long.
 How the days are counted: a metric check needs a point for every whole UTC day
 of its window (14 days for idle, 30 for oversized, 28 for off-hours), and the
 resource has to be older than the window, so "16 days" means 14 whole days plus
-the day it was created and the day of the scan. A resource with a day missing
+the day it was created and the day of the scan. The age checks (disks 7 days,
+snapshots and images 1 day) count from the creation time. `--check-aged` uses
+the same day numbers, counted from the moment the planting finished. A resource with a day missing
 is skipped, not reported.
 
 ## The checks
 
 | # | Check | Status | What makes it fire | Script |
 |---|---|---|---|---|
-| 1 | gcp-unattached-disk | planted-aged | 8 days: a disk attached to nothing for 7 days (no option shortens it) | aged: 10 GiB pd-standard |
-| 2 | gcp-retained-disk | planted-aged | 8 days: the disk of a stopped VM, 7 days old | aged: stopped e2-micro |
+| 1 | gcp-unattached-disk | planted-aged | 7 days: a disk attached to nothing for 7 days (no option shortens it) | aged: 10 GiB pd-standard |
+| 2 | gcp-retained-disk | planted-aged | 7 days: the disk of a stopped VM, 7 days old (reported without a price) | aged: stopped e2-micro |
 | 3 | gcp-unused-public-ip | planted-now | a reserved static IPv4 with no user, regional or global | compute |
 | 4 | gcp-public-ipv4-in-use | planted-now | a running VM with a public IPv4, or a stopped VM keeping a static one | compute |
 | 5 | gcp-idle-running-vm | planted-aged | 16 days: a running VM that is not shared-core (n1-standard-1, $0.0475/h) left idle | no: about $18 |
@@ -65,7 +67,7 @@ is skipped, not reported.
 | 31 | gcp-oversized-filestore | planted-aged | 32 days: a share of 1280 GiB or more, mostly empty | no |
 | 32 | gcp-idle-cloudrun-min | planted-aged | 16 days: a Cloud Run service with a minimum instance and no requests ($0.013/h) | no: about $5, the next one worth adding |
 | 33 | gcp-oversized-cloudrun | planted-aged | 32 days: a service with low use, saving at least $15 a month | no |
-| 34 | gcp-empty-gke-regional | planted-now | a running regional Standard cluster with 0 nodes ($0.10/h fee) | gke |
+| 34 | gcp-empty-gke-regional | planted-now | a running regional Standard cluster with no autoscaling whose node pools' instance groups add up to 0 nodes ($0.10/h fee); `initialNodeCount` is ignored, and a `currentNodeCount` the API left out counts as 0 only when those instance groups were read | gke |
 | 35 | gcp-gke-nodepool-underrequested | planted-aged | 16 days: a node pool whose pods request little of it | no |
 | 36 | gcp-gke-nodepool-underused | planted-aged | 16 days: a node pool with low CPU and memory use | no |
 | 37 | gcp-gke-autoscaler-min-count | planted-aged | 16 days: an autoscaled pool that sits at its minimum | no |
@@ -82,7 +84,7 @@ is skipped, not reported.
 | 48 | gcp-idle-bigtable | too-expensive | 16 days of an idle Bigtable node at $0.65/h | no |
 | 49 | gcp-oversized-bigtable | too-expensive | 32 days of Bigtable nodes at $0.65/h each | no |
 | 50 | gcp-idle-dataproc | planted-aged | 16 days: a Dataproc cluster with no jobs | no |
-| 51 | gcp-old-snapshot | planted-aged | 2 days: a snapshot at least 1 day old, scanned with `-snapshot-age 1` | aged |
+| 51 | gcp-old-snapshot | planted-aged | 1 day: a snapshot at least 1 day old, scanned with `-snapshot-age 1` | aged |
 | 52 | gcp-idle-cloudsql-mysql | planted-aged | 16 days: a running MySQL instance with no connections | no |
 | 53 | gcp-idle-memorystore-redis-standard | planted-aged | 16 days: a Standard Redis instance (1 GiB, $0.064/h) with no clients | no: about $25 |
 | 54 | gcp-idle-ha-vpn-tunnel | planted-aged | 16 days: an HA VPN tunnel ($0.05/h) with no traffic | no: about $19 |
@@ -96,12 +98,12 @@ is skipped, not reported.
 | 62 | gcp-idle-workbench-instance | planted-aged | 16 days: a running Workbench instance nobody uses | no |
 | 63 | gcp-idle-dataflow-streaming | planted-aged | 16 days: a streaming Dataflow job that processes nothing | no |
 | 64 | gcp-idle-regional-lb-forwarding-rule | planted-aged | 16 days: a regional load balancer rule with no traffic | no: an unused rule may send no points at all |
-| 65 | gcp-old-custom-image | planted-aged | 2 days: a custom image at least 1 day old, scanned with `-snapshot-age 1` | aged |
+| 65 | gcp-old-custom-image | planted-aged | 1 day: a custom image at least 1 day old, scanned with `-snapshot-age 1` | aged |
 | 66 | gcp-unused-reservation | planted-now | a specific reservation with more VMs reserved than in use | compute |
-| 67 | gcp-empty-sole-tenant-node | blocked-by-trial | the smallest node has 96 cores (the trial allows 8) and costs $6.25/h | no |
+| 67 | gcp-empty-sole-tenant-node | blocked-by-trial | the smallest node type (c2-node-60-240) has 60 cores, the trial allows 8; an n1-node-96-624 lists at $6.25/h | no |
 | 68 | gcp-idle-cloudsql-sqlserver | planted-aged | 16 days: a running SQL Server instance (licence billed too) with no connections | no |
 | 69 | gcp-artifact-registry-no-cleanup | other | needs 100 GiB or more of images pushed to a repository with no cleanup policy | no |
-| 70 | gcp-old-machine-image | planted-aged | 2 days: a machine image at least 1 day old, scanned with `-snapshot-age 1` | aged |
+| 70 | gcp-old-machine-image | planted-aged | 1 day: a machine image at least 1 day old, scanned with `-snapshot-age 1` | aged |
 | 71 | gcp-idle-data-fusion | planted-aged | 16 days: a Data Fusion instance (Developer, $0.35/h) with no pipeline runs | no: about $135 |
 | 72 | gcp-idle-vector-search-endpoint | too-expensive | 16 days of a Vector Search serving node at $1.01/h | no |
 | 73 | gcp-idle-memcached | planted-aged | 16 days: a Memorystore for Memcached instance with no traffic | no |
@@ -141,10 +143,13 @@ These stay covered by the unit tests and the emulated end-to-end run only.
 
 - gcp-unused-reservation: does the API send `inUseCount` when it is 0, and is
   an e2-micro reservation allowed.
-- gcp-empty-gke-regional: does the API send `currentNodeCount` for a cluster
-  resized to 0 nodes, and does the pool's `initialNodeCount` follow the resize.
+- gcp-empty-gke-regional: the check now counts nodes from the pools' instance
+  groups, because the API leaves out a `currentNodeCount` of 0 and keeps
+  `initialNodeCount` at 1 after a resize; the first run shows whether a pool
+  resized to 0 still lists its instance groups.
 - gcp-cloudsql-extended-support: can a MySQL 5.7 instance still be created
   (the priced case); the PostgreSQL 14 forecast doesn't depend on it.
-- gcp-public-ipv4-in-use: does a stopped VM still show its static address.
+- gcp-public-ipv4-in-use: does a stopped VM still show its static address
+  (the group's VM has no public IP, so the running-VM case is not planted).
 - The 14-day idle checks on NAT, VPN, regional load balancers and Cloud Run:
   does an unused resource send zero points or none.

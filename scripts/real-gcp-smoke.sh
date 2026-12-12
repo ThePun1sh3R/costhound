@@ -9,7 +9,14 @@
 #   scripts/real-gcp-smoke.sh <project-id> [region] [zone] [--stage compute|sql|gke|all]
 #   scripts/real-gcp-smoke.sh <project-id> [region] [zone] --aged
 #   scripts/real-gcp-smoke.sh <project-id> --check-aged [--keep]
-# Defaults: region us-central1, zone <region>-a, stage compute.
+# Defaults: region us-central1, zone <region>-a, stage compute. The binary is
+# bin/costhound; COSTHOUND_BIN=/path/to/costhound picks another one (a relative
+# path counts from the repo root).
+#
+# Run it inside tmux or screen: a closed terminal or a dropped SSH session
+# must not cut a 40 minute stage or its cleanup. During cleanup Ctrl-C is
+# ignored, by the gcloud calls it starts too, so a slow delete can't be
+# skipped: let it finish.
 #
 # Login: only the separate gcloud folder ~/.config/gcloud-costhound is used
 # (gcloud auth login and gcloud auth application-default login, both run with
@@ -31,8 +38,8 @@
 #   <run>-vm             stopped e2-micro keeping the static    gcp-public-ipv4-in-use
 #                        IPv4 <run>-vmip
 #   <run>-mig            managed instance group, one running    gcp-spot-candidate-nonprod
-#                        on-demand e2-micro labelled env=dev    and gcp-public-ipv4-in-use
-#                                                               (its VM's public IPv4)
+#                        on-demand e2-micro labelled env=dev,
+#                        no public IP
 #   <run>-rsv            reservation for one e2-micro nothing   gcp-unused-reservation
 #                        uses (skipped if not allowed)
 #   <run>-fr             classic global HTTP rule whose         gcp-idle-http-forwarding-rule
@@ -63,7 +70,8 @@
 # --aged plants what only counts after days and LEAVES IT RUNNING (about $0.31
 # a day at list prices, about $5 for the 16 days the slowest check needs):
 #   <run>-disk   10 GiB pd-standard attached to nothing         gcp-unattached-disk      (7 days)
-#   <run>-off    stopped e2-micro, no public IP                 gcp-retained-disk        (7 days)
+#   <run>-off    stopped e2-micro, no public IP                 gcp-retained-disk        (7 days,
+#                                                               never priced)
 #   <run>-snap, <run>-img, <run>-mimg   snapshot, image and     gcp-old-snapshot,        (1 day,
 #                machine image of that VM                       gcp-old-custom-image,    -snapshot-age 1)
 #                                                               gcp-old-machine-image
@@ -73,7 +81,8 @@
 #                with 8 MiB in it                               (4 days)
 # --check-aged scans, checks whatever is old enough by then, and then deletes
 # it all; with --keep it only scans, so you can look in on day 2, 8 and 16.
-# The run is remembered in .e2e/real-gcp-aged.state.
+# The run is remembered in .e2e/real-gcp-aged.state; the days count from the
+# moment the planting finished.
 #
 # What it turns on and what stays: an API a stage needs and finds off is turned
 # on (gcloud services enable) and left on. An API with nothing in it costs
@@ -81,7 +90,9 @@
 # started to use, and the next run needs it; the last lines print the command
 # to turn it off yourself. Turning on Compute Engine makes Google create the
 # "default" network with its firewall rules and the default Compute service
-# account: both are free and stay.
+# account: both are free and stay. The VM, cluster and aged stages need that
+# default network: if it isn't there two or three minutes after the API came
+# on, the run fails (it is never skipped quietly).
 #
 # How a run's resources are marked: every name starts with the run ID, and
 # everything gcloud can label carries costhound-smoke=<run> (VMs, templates,
@@ -115,7 +126,7 @@ done
 PROJECT=${POS[0]:?$USAGE}
 R=${POS[1]:-us-central1}
 Z=${POS[2]:-$R-a}
-BIN=bin/costhound
+BIN=${COSTHOUND_BIN:-bin/costhound}
 GDIR=$HOME/.config/gcloud-costhound
 ADC=$GDIR/application_default_credentials.json
 STATE=.e2e/real-gcp-aged.state
@@ -147,7 +158,7 @@ case "$MODE" in
 esac
 [[ $R =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || stop "'$R' is not a GCP region"
 [[ $Z == "$R"-[a-z] ]] || stop "zone '$Z' is not in region $R"
-[ -x "$BIN" ] || { echo "build first: make build" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "no costhound binary at $BIN: make build, or set COSTHOUND_BIN" >&2; exit 1; }
 
 # --- the login guard: only the separate folder, only its own account ---
 if [ -n "${CLOUDSDK_CONFIG:-}" ] && [ "${CLOUDSDK_CONFIG%/}" != "$GDIR" ]; then
@@ -217,6 +228,7 @@ Real-GCP smoke test
   account  $ACCOUNT (gcloud folder $GDIR)
   place    region $R, zone $Z
   run      $RUN
+  binary   $BIN
 
 EOF
 if [ ${#TURN_ON[@]} -gt 0 ]; then
@@ -233,7 +245,7 @@ case "$MODE" in
     echo "Stages, one after the other; each is scanned, checked and deleted before the next:"
     for s in "${STAGES[@]}"; do
       case "$s" in
-        compute) echo "  compute  3 static IPv4, 2 e2-micro VMs (one stopped, one in a managed group), a reservation, a classic HTTP load balancer with no backends: about 15 minutes, \$0.08 an hour, about 2 cents" ;;
+        compute) echo "  compute  3 static IPv4, 2 e2-micro VMs (one stopped, one in a managed group without a public IP), a reservation, a classic HTTP load balancer with no backends: about 15 minutes, \$0.08 an hour, about 2 cents" ;;
         sql) echo "  sql      3 Cloud SQL instances (PostgreSQL 14 regional 1 vCPU; PostgreSQL 14 db-f1-micro, then stopped; MySQL 5.7 db-f1-micro): 35 to 50 minutes, \$0.18 an hour, about 15 cents" ;;
         gke) echo "  gke      2 GKE Standard clusters (regional on the Extended channel, resized to 0 nodes; zonal with 2 e2-medium nodes): 30 to 40 minutes, \$0.29 an hour, about 20 cents (\$0.50 an hour more if the Extended channel's version is already past standard support)" ;;
       esac
@@ -278,7 +290,11 @@ expect() { echo "$1|$2|${3:-priced}" >> "$EXPECTS"; }
 TMP=$(mktemp -d)
 LABEL=costhound-smoke=$RUN
 # No key and an empty config folder: the free plan, as a new user gets it.
-hound() { env -u COSTHOUND_LICENSE XDG_CONFIG_HOME="$TMP/xdg" "$BIN" gcp -projects "$PROJECT" "$@"; }
+# The quota project is pinned to the same project, whatever the shell has set.
+hound() {
+  env -u COSTHOUND_LICENSE -u GOOGLE_CLOUD_QUOTA_PROJECT XDG_CONFIG_HOME="$TMP/xdg" \
+    "$BIN" gcp -projects "$PROJECT" -quota-project "$PROJECT" "$@"
+}
 
 log "costhound's own setup check (read-only), before anything is created"
 hound -check || stop "costhound gcp -check is not ready on $PROJECT"
@@ -441,14 +457,17 @@ wait_for() {
 
 # Scans twice (the text report to read, the JSON to check) and checks every
 # expectation written so far. $1 names the report files; the rest are extra
-# costhound flags.
+# costhound flags. It is called as `scan ... || FAILED+=...`, which switches
+# set -e off inside it, so every step returns its own failure.
 scan() {
   local tag=$1
   shift
   log "running costhound (no key): $tag"
-  hound -min-usd 0 -ignore-file none "$@" > ".e2e/real-gcp-$tag-report.txt"
-  hound -min-usd 0 -ignore-file none "$@" -json > ".e2e/real-gcp-$tag-report.json" 2> ".e2e/real-gcp-$tag-scan.log"
-  python3 - "$EXPECTS" "$RUN" ".e2e/real-gcp-$tag-report.json" << 'PY'
+  hound -min-usd 0 -ignore-file none "$@" > ".e2e/real-gcp-$tag-report.txt" ||
+    { echo "SMOKE FAIL: the scan failed (.e2e/real-gcp-$tag-report.txt)"; return 1; }
+  hound -min-usd 0 -ignore-file none "$@" -json > ".e2e/real-gcp-$tag-report.json" 2> ".e2e/real-gcp-$tag-scan.log" ||
+    { echo "SMOKE FAIL: the JSON scan failed (.e2e/real-gcp-$tag-scan.log)"; return 1; }
+  python3 - "$EXPECTS" "$RUN" ".e2e/real-gcp-$tag-report.json" << 'PY' || return 1
 import json, sys
 want = [l.strip().split("|") for l in open(sys.argv[1]) if l.strip()]
 run = sys.argv[2]
@@ -497,7 +516,6 @@ PY
 VMFLAGS=(--machine-type e2-micro --image-family debian-12 --image-project debian-cloud
   --boot-disk-type pd-standard --boot-disk-size 10GB --no-service-account --no-scopes
   --metadata block-project-ssh-keys=true)
-has_default_network() { g compute networks describe default --format='value(name)' > /dev/null 2>&1; }
 
 plant_compute() {
   log "static IPv4 attached to nothing, regional and global"
@@ -506,25 +524,17 @@ plant_compute() {
   g compute addresses create "$RUN-gip" --global --ip-version IPV4
   expect gcp-unused-public-ip "$RUN-gip"
 
-  if has_default_network; then
-    log "stopped VM that keeps a static IPv4 (e2-micro)"
-    g compute addresses create "$RUN-vmip" --region "$R"
-    g compute instances create "$RUN-vm" --zone "$Z" "${VMFLAGS[@]}" --address "$RUN-vmip" --labels "$LABEL"
-    g compute instances stop "$RUN-vm" --zone "$Z"
-    expect gcp-public-ipv4-in-use "$RUN-vm"
+  log "stopped VM that keeps a static IPv4 (e2-micro)"
+  g compute addresses create "$RUN-vmip" --region "$R"
+  g compute instances create "$RUN-vm" --zone "$Z" "${VMFLAGS[@]}" --address "$RUN-vmip" --labels "$LABEL"
+  g compute instances stop "$RUN-vm" --zone "$Z"
+  expect gcp-public-ipv4-in-use "$RUN-vm"
 
-    log "managed instance group: one running on-demand e2-micro labelled env=dev"
-    g compute instance-templates create "$RUN-tpl" "${VMFLAGS[@]}" --labels "$LABEL,env=dev"
-    g compute instance-groups managed create "$RUN-mig" --zone "$Z" --template "$RUN-tpl" --size 1 --base-instance-name "$RUN-mig"
-    g compute instance-groups managed wait-until "$RUN-mig" --zone "$Z" --stable --timeout 600
-    local member
-    member=$(g compute instance-groups managed list-instances "$RUN-mig" --zone "$Z" --format='value(instance.basename())' | head -1)
-    [ -n "$member" ] || { echo "the group $RUN-mig has no VM" >&2; return 1; }
-    expect gcp-spot-candidate-nonprod "$RUN-mig"
-    expect gcp-public-ipv4-in-use "$member"
-  else
-    echo "no default network: skipping the stopped VM and the managed instance group"
-  fi
+  log "managed instance group: one running on-demand e2-micro labelled env=dev, no public IP"
+  g compute instance-templates create "$RUN-tpl" "${VMFLAGS[@]}" --no-address --labels "$LABEL,env=dev"
+  g compute instance-groups managed create "$RUN-mig" --zone "$Z" --template "$RUN-tpl" --size 1 --base-instance-name "$RUN-mig"
+  g compute instance-groups managed wait-until "$RUN-mig" --zone "$Z" --stable --timeout 600
+  expect gcp-spot-candidate-nonprod "$RUN-mig"
 
   # --require-specific-reservation: the group's e2-micro must not use it up.
   log "reservation for one e2-micro nothing uses (skipped if the project may not reserve)"
@@ -549,7 +559,8 @@ plant_sql() {
   retry g sql instances list --limit 1
   # gcloud beta: the plain command can't label an instance when it creates it.
   # No password is set and no network is allowed in: nothing can connect.
-  local base=(--region "$R" --storage-size 10 --no-storage-auto-increase --async)
+  # Backups go with the instance: none may stay behind and be billed.
+  local base=(--region "$R" --storage-size 10 --no-storage-auto-increase --no-retain-backups-on-delete --async)
   log "three Cloud SQL instances, created side by side (10 to 25 minutes)"
   g beta sql instances create "$RUN-ha" --database-version POSTGRES_14 --edition enterprise --tier db-custom-1-3840 \
     --availability-type REGIONAL --storage-type SSD --labels "$LABEL,env=dev" "${base[@]}"
@@ -577,7 +588,6 @@ plant_sql() {
 
 gke_status() { g container clusters describe "$1" --location "$2" --format='value(status)'; }
 plant_gke() {
-  has_default_network || { echo "no default network: skipping the gke stage"; return 0; }
   retry g container get-server-config --location "$R" --format='value(defaultClusterVersion)'
   local nodes=(--machine-type e2-medium --disk-type pd-standard --disk-size 20 --async)
   log "two GKE Standard clusters, created side by side (10 to 20 minutes)"
@@ -594,6 +604,10 @@ plant_gke() {
   expect gcp-spot-candidate-nonprod "$RUN-gke-z"
   local ver
   ver=$(g container clusters describe "$RUN-gke-r" --location "$R" --format='value(currentMasterVersion)')
+  # Keep in step with gkeExtendedSupportWindows and gkeExtendedSupportUpcomingDays
+  # in internal/gcp/check_gke_extsupport_pro.go: the versions that are in
+  # extended support today, or whose standard support ends within 180 days
+  # (1.34 on 2027-01-25, 1.35 on 2027-04-11; 1.36 joins on 2027-02-10).
   case "$ver" in
     1.32.* | 1.33.* | 1.34.* | 1.35.*) expect gcp-gke-extended-support "$RUN-gke-r" any ;;
     *) echo "the Extended channel gave version $ver, more than 180 days from the end of standard support: gcp-gke-extended-support is not expected" ;;
@@ -601,7 +615,6 @@ plant_gke() {
 }
 
 plant_aged() {
-  has_default_network || { echo "no default network: the aged VMs can't be created" >&2; return 1; }
   log "unattached disk, stopped VM, and a snapshot, image and machine image of it"
   g compute disks create "$RUN-disk" --zone "$Z" --size 10GB --type pd-standard --labels "$LABEL"
   g compute instances create "$RUN-off" --zone "$Z" "${VMFLAGS[@]}" --no-address --labels "$LABEL"
@@ -617,7 +630,7 @@ plant_aged() {
 
   log "multi-region bucket labelled env=dev with 8 MiB in it"
   g storage buckets create "gs://$RUN-$PROJECT" --location US --default-storage-class STANDARD \
-    --uniform-bucket-level-access --public-access-prevention
+    --uniform-bucket-level-access --public-access-prevention --soft-delete-duration 0
   g storage buckets update "gs://$RUN-$PROJECT" --update-labels "$LABEL,env=dev"
   head -c 8388608 /dev/urandom > "$TMP/blob"
   g storage cp "$TMP/blob" "gs://$RUN-$PROJECT/blob"
@@ -636,6 +649,19 @@ if [ "$USE_COMPUTE" = 1 ]; then
     sleep 10
   done
   [ "$ZONE_REGION" = "$R" ] || { echo "zone $Z is not readable or not in region $R (got '$ZONE_REGION')" >&2; exit 1; }
+  # Google creates the default network a little after the API comes on. The
+  # VMs and clusters need it: without it the run fails, it is never skipped.
+  if [ "$MODE" != check-aged ] && [ "$STAGE" != sql ]; then
+    NET=""
+    for _ in $(seq 1 18); do
+      NET=$(g compute networks describe default --format='value(name)' 2> /dev/null) && break
+      sleep 10
+    done
+    if [ "$NET" != default ]; then
+      echo "SMOKE FAIL: project $PROJECT has no \"default\" network after 3 minutes (deleted, or blocked by an organization policy); the VMs and clusters need it. Create one (gcloud compute networks create default --subnet-mode auto) and run again." >&2
+      exit 1
+    fi
+  fi
 fi
 
 case "$MODE" in
@@ -656,6 +682,8 @@ case "$MODE" in
     # up with --check-aged. A failed plant is deleted right away by the trap.
     printf 'run=%s\nproject=%s\nregion=%s\nzone=%s\nplanted=%s\n' "$RUN" "$PROJECT" "$R" "$Z" "$(date +%s)" > "$STATE"
     plant_aged
+    # The days count from now: everything exists, so nothing is expected early.
+    sed -i "s/^planted=.*/planted=$(date +%s)/" "$STATE"
     LEAVE=1
     cat << EOF
 
@@ -685,7 +713,7 @@ EOF
     after 1 gcp-old-machine-image "$RUN-mimg"
     after 4 gcp-multiregion-bucket-nonprod "$RUN-$PROJECT" any
     after 7 gcp-unattached-disk "$RUN-disk"
-    after 7 gcp-retained-disk "$RUN-off"
+    after 7 gcp-retained-disk "$RUN-off" any # this check never carries a price
     after 16 gcp-idle-ssd-to-balanced "$RUN-ssd"
     scan aged -snapshot-age 1 || FAILED+=" aged"
     ;;
