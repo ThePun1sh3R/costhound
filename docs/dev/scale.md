@@ -37,7 +37,7 @@ Doubling the resources changed only these calls:
 
 | Call | Grows by | At 1,000 of them |
 |---|---|---|
-| S3 GetBucketLifecycleConfiguration, GetBucketVersioning | 2 calls per bucket, one after another, for the whole account before any region starts | 2,000 calls |
+| S3 GetBucketLifecycleConfiguration, GetBucketVersioning | 2 calls per bucket, 8 buckets at a time, for the whole account before any region starts | 2,000 calls |
 | S3 ListMultipartUploads | 1 per bucket with no rule that aborts unfinished uploads, inside the bucket's region | 1,000 calls |
 | S3 GetBucketLocation | 1 per bucket, only when ListBuckets gives no region (moto does not; AWS does) | 0 on AWS |
 | DynamoDB DescribeTable | 1 per table (ListTables returns names only) | 1,000 calls |
@@ -75,27 +75,41 @@ Metrics requested per resource, from the probe's count:
 
 Both limits are from the AWS API reference; they were not checked against live AWS in this change.
 
+## Reads that run side by side
+
+The per-item reads run several at a time (`internal/inventory/read_items.go`): S3 bucket reads (lifecycle and versioning before the regions, unfinished-upload and old-version listings inside them), ECR repositories and DynamoDB tables 8 at a time; ELB target health and listeners 4 at a time, because one failed read there drops the region's load balancers. The list calls of each service still run one after another.
+
+This changes the time, not the calls: every call count measured on this page is the same. With 1,000 buckets the 2,000 reads before the regions are still the longest wait, about 250 calls in a row.
+
 ## Not fixed
 
-- The S3 reads run one bucket after another, and the lifecycle and versioning reads of every bucket in the account run before any region starts. With 1,000 buckets that is 2,000 calls in a row before the regions, then 1,000 or more inside them: the slowest part of a big scan, and the one that passes the default `-timeout 10m`. Reading several buckets at once would fix it; it is not a small change.
-- DynamoDB DescribeTable and ELB DescribeTargetHealth are one call per item with no batch API. They could also run several at once.
 - EC2 DescribeVolumes, DescribeInstances and DescribeSnapshots send no page size, so each returns everything in one answer. That is the fewest calls, but AWS recommends paging for very large accounts. Left as it is.
 
 ## Real AWS: time
 
-Not measured at this size. This is an estimate from the emulator's call counts and the time per call of small real scans.
+Not measured at this size. These are estimates from the emulator's call counts, the time per call of small real scans and the number of reads the code runs at once. The measured call counts above do not change.
 
-The order of a scan: first the lifecycle and versioning reads of every bucket in the account, one after another; then the regions, six at a time (`-concurrency`), each making its calls one after another. So the time is about the bucket reads plus the calls of the busiest region, times the time per call.
+The order of a scan: first the lifecycle and versioning reads of every bucket in the account, 8 buckets at a time; then the regions, six at a time (`-concurrency`). Inside a region the list calls run one after another and the per-item reads 8 (ELB 4) at a time. So the time is about:
 
-Time per call: 0.26 to 0.41 seconds, from ten scans of a near-empty account run from a laptop (whole scan divided by the calls of its one region). A bigger account or a slower network can differ; throttling makes it slower (the scan retries up to 8 times).
+- before any region: (buckets x calls per bucket / 8) x time per call;
+- then the calls in a row of the busiest region: its list calls plus its per-item reads divided by 8 (ELB 4), times the time per call.
+
+Time per call: 0.26 to 0.41 seconds, from ten scans of a near-empty account run from a laptop (whole scan divided by the calls of its one region). A bigger account or a slower network can differ; throttling makes it slower (the scan retries up to 8 times), and reads running side by side make throttling likelier.
 
 | Account | Calls in a row | Time |
 |---|---|---|
-| 759 resources, `-regions` set to its three regions | about 250 | 1 to 2 minutes |
-| 1,518 resources, `-regions` set to its three regions | about 360 | 1.5 to 2.5 minutes |
+| 759 resources, `-regions` set to its three regions | about 150 | 40 seconds to 1 minute |
+| 1,518 resources, `-regions` set to its three regions | about 170 | 45 to 70 seconds |
 | Empty account, every enabled region (the default; usually 17) | about 315 | about 2 minutes |
-| 1,518 resources, every enabled region | about 570 | 2 to 4 minutes |
-| 1,000 S3 buckets | 2,000 before the regions, 1,000 or more inside them | 15 to 20 minutes, more with versioned buckets; run it with `-timeout 30m` |
+| 1,518 resources, every enabled region | about 380 | 1.5 to 2.5 minutes |
+| 1,000 S3 buckets in one region, `-regions` set to it | about 550 | 2.5 to 4 minutes |
+| 1,000 S3 buckets, every enabled region | about 760 | 3.5 to 5 minutes |
+
+How the rows add up:
+
+- 759 resources: 42 buckets x 2 reads / 8 is about 11 calls before the regions; the busiest region's 162 calls (the measured 232 less 42 GetBucketLocation and its 28 bucket reads) hold 31 per-item reads (14 ListMultipartUploads, 5 DescribeTable, 4 each of DescribeTargetHealth, DescribeListeners and DescribeRules) that now take about 6 in a row.
+- 1,518 resources: 84 buckets x 2 / 8 is about 21; the busiest region's 196 calls (the measured 336 less 84 GetBucketLocation and its 56 bucket reads) hold 62 per-item reads that take about 12.
+- 1,000 buckets: 2,000 reads / 8 is about 250 before the regions; inside the region 1,000 ListMultipartUploads / 8 is about 125, plus about 55 GetMetricData calls (27,000 metrics, 500 a call, one after another) and the region's fixed calls (about 105, a few more in us-east-1). That fits the default `-timeout 10m`. Versioned buckets that keep every old version add a GetObjectLockConfiguration each before the regions and up to 20 ListObjectVersions each inside them, and buckets with many unfinished uploads up to 20 list requests each, still 8 buckets at a time; with many of those, run it with `-timeout 30m`.
 
 Without `-regions` the scan reads every region enabled in the account, about 105 fixed calls each, so 17 regions add about two more rounds of 105 calls to the busiest one.
 
