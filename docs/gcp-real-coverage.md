@@ -67,7 +67,7 @@ is skipped, not reported.
 | 31 | gcp-oversized-filestore | planted-aged | 32 days: a share of 1280 GiB or more, mostly empty | no |
 | 32 | gcp-idle-cloudrun-min | planted-aged | 16 days: a Cloud Run service with a minimum instance and no requests ($0.013/h) | no: about $5, the next one worth adding |
 | 33 | gcp-oversized-cloudrun | planted-aged | 32 days: a service with low use, saving at least $15 a month | no |
-| 34 | gcp-empty-gke-regional | planted-now | a running regional Standard cluster with no autoscaling whose node pools' instance groups add up to 0 nodes ($0.10/h fee); `initialNodeCount` is ignored, and a `currentNodeCount` the API left out counts as 0 only when those instance groups were read | gke |
+| 34 | gcp-empty-gke-regional | planted-now | a running regional Standard cluster with no autoscaling whose node pools' instance groups add up to 0 nodes ($0.10/h fee); `initialNodeCount` is ignored, and the cluster is not judged when a pool's instance groups could not be read, whatever `currentNodeCount` says | gke |
 | 35 | gcp-gke-nodepool-underrequested | planted-aged | 16 days: a node pool whose pods request little of it | no |
 | 36 | gcp-gke-nodepool-underused | planted-aged | 16 days: a node pool with low CPU and memory use | no |
 | 37 | gcp-gke-autoscaler-min-count | planted-aged | 16 days: an autoscaled pool that sits at its minimum | no |

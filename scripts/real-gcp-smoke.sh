@@ -81,6 +81,12 @@
 #                with 8 MiB in it                               (4 days)
 # --check-aged scans, checks whatever is old enough by then, and then deletes
 # it all; with --keep it only scans, so you can look in on day 2, 8 and 16.
+# Before day 1 nothing is old enough: it says so and neither scans nor deletes.
+#
+# The last lines are the verdict: SMOKE PASS with the number of resources found
+# and the checks proven, then "NOT proven in this run" with everything that
+# was skipped (a reservation or a MySQL 5.7 instance Google refused, a GKE
+# version outside the check's window, an aged check that is too early).
 # The run is remembered in .e2e/real-gcp-aged.state; the days count from the
 # moment the planting finished.
 #
@@ -268,7 +274,9 @@ EOF
     AGE=$((($(date +%s) - PLANTED) / 86400))
     echo "The aged run $RUN is $AGE whole days old. Old enough to be checked from day:"
     echo "  1 snapshot, image, machine image; 4 bucket; 7 the two disks; 16 the pd-ssd disk"
-    if [ "$KEEP" = 1 ]; then
+    if [ "$AGE" -lt 1 ]; then
+      echo "Nothing is old enough yet: it will say so and stop, without scanning or deleting."
+    elif [ "$KEEP" = 1 ]; then
       echo "It will scan and check, and leave everything running (--keep)."
     else
       echo "It will scan and check, then DELETE everything the aged run created."
@@ -299,7 +307,12 @@ hound() {
 log "costhound's own setup check (read-only), before anything is created"
 hound -check || stop "costhound gcp -check is not ready on $PROJECT"
 
-TOUCHED=0 LEAVE=0 FAILED=""
+TOUCHED=0 LEAVE=0 FAILED="" VERDICT=""
+# What this run could not plant or could not judge yet, one line each: the
+# final verdict lists them, so a PASS says what it did and did not prove.
+SKIPPED=()
+PROVED=.e2e/real-gcp-proved.txt
+: > "$PROVED"
 
 # Deletes with retries; "not found" is done. TRIES and PAUSE can be raised for
 # the slow kinds (a cluster or a database that is still being created can't be
@@ -399,6 +412,7 @@ cleanup() {
   fi
   if [ "$LEAVE" = 1 ]; then
     rm -rf "$TMP"
+    [ -z "$VERDICT" ] || printf '\n%s\n' "$VERDICT"
     exit "$code"
   fi
   log "cleanup: deleting everything this run created ($RUN)"
@@ -422,6 +436,7 @@ cleanup() {
   echo "  CLOUDSDK_CONFIG=$GDIR gcloud services disable <api> --project $PROJECT"
   if [ -n "$left$errs" ] && [ "$code" = 0 ]; then code=1; fi
   rm -rf "$TMP"
+  [ -z "$VERDICT" ] || printf '\n%s\n' "$VERDICT"
   exit "$code"
 }
 trap cleanup EXIT
@@ -462,6 +477,10 @@ wait_for() {
 scan() {
   local tag=$1
   shift
+  if [ ! -s "$EXPECTS" ]; then
+    echo "SMOKE FAIL: nothing was planted for $tag, so there is nothing to check"
+    return 1
+  fi
   log "running costhound (no key): $tag"
   hound -min-usd 0 -ignore-file none "$@" > ".e2e/real-gcp-$tag-report.txt" ||
     { echo "SMOKE FAIL: the scan failed (.e2e/real-gcp-$tag-report.txt)"; return 1; }
@@ -507,8 +526,12 @@ if missing or unpriced:
     if unpriced:
         print(" found but not priced:\n  " + "\n  ".join(unpriced))
     sys.exit(1)
-print(f"SMOKE PASS (plan {r['plan']}): found all {len(want)} planted resources")
+if not want:
+    print("SMOKE FAIL: nothing was expected, so nothing was checked")
+    sys.exit(1)
+print(f"stage pass (plan {r['plan']}): found all {len(want)} planted resources")
 PY
+  cat "$EXPECTS" >> "$PROVED"
   echo "full report: .e2e/real-gcp-$tag-report.txt"
 }
 
@@ -542,6 +565,7 @@ plant_compute() {
     expect gcp-unused-reservation "$RUN-rsv"
   else
     echo "reservation not allowed here: skipping the gcp-unused-reservation check"
+    SKIPPED+=("gcp-unused-reservation: the project may not create the reservation")
   fi
 
   # The health check is free; it is there so the backend service is accepted.
@@ -583,6 +607,7 @@ plant_sql() {
     expect gcp-cloudsql-extended-support "$RUN-old"
   else
     echo "MySQL 5.7 can't be created here any more: the priced gcp-cloudsql-extended-support case is skipped"
+    SKIPPED+=("gcp-cloudsql-extended-support, priced case: MySQL 5.7 can't be created (the forecast on $RUN-ha still counts)")
   fi
 }
 
@@ -610,7 +635,10 @@ plant_gke() {
   # (1.34 on 2027-01-25, 1.35 on 2027-04-11; 1.36 joins on 2027-02-10).
   case "$ver" in
     1.32.* | 1.33.* | 1.34.* | 1.35.*) expect gcp-gke-extended-support "$RUN-gke-r" any ;;
-    *) echo "the Extended channel gave version $ver, more than 180 days from the end of standard support: gcp-gke-extended-support is not expected" ;;
+    *)
+      echo "the Extended channel gave version $ver, more than 180 days from the end of standard support: gcp-gke-extended-support is not expected"
+      SKIPPED+=("gcp-gke-extended-support: the Extended channel gave version $ver, outside the check's window")
+      ;;
   esac
 }
 
@@ -705,6 +733,7 @@ EOF
         expect "$2" "$3" "${4:-priced}"
       else
         echo "  too early (day $1): $2"
+        SKIPPED+=("$2: too early, counts from day $1 (today is day $AGE)")
       fi
     }
     log "the aged run is $AGE whole days old"
@@ -715,11 +744,29 @@ EOF
     after 7 gcp-unattached-disk "$RUN-disk"
     after 7 gcp-retained-disk "$RUN-off" any # this check never carries a price
     after 16 gcp-idle-ssd-to-balanced "$RUN-ssd"
+    if [ ! -s "$EXPECTS" ]; then
+      # Nothing to check means nothing to learn from deleting: it all stays.
+      LEAVE=1
+      echo "nothing old enough yet (day $AGE; the first checks count from day 1): nothing was scanned, nothing was deleted"
+      exit 0
+    fi
     scan aged -snapshot-age 1 || FAILED+=" aged"
     ;;
 esac
 
-if [ -n "$FAILED" ]; then
-  echo "SMOKE FAIL in:$FAILED"
-  exit 1
+# The verdict: what was proven, and what this run did not get to prove. It is
+# printed here and once more as the very last line, after the cleanup.
+if [ "$MODE" != aged ]; then
+  CHECKS=$(cut -d'|' -f1 "$PROVED" | sort -u | tr '\n' ' ')
+  if [ -n "$FAILED" ]; then
+    VERDICT="SMOKE FAIL in:$FAILED"
+  else
+    VERDICT="SMOKE PASS: $(wc -l < "$PROVED" | tr -d ' ') planted resources found, $(wc -w <<< "$CHECKS" | tr -d ' ') checks proven: ${CHECKS% }"
+  fi
+  if [ ${#SKIPPED[@]} -gt 0 ]; then
+    VERDICT+=$'\n'"NOT proven in this run (${#SKIPPED[@]}):"
+    for s in "${SKIPPED[@]}"; do VERDICT+=$'\n'"  $s"; done
+  fi
+  printf '\n%s\n' "$VERDICT"
+  [ -z "$FAILED" ] || exit 1
 fi
