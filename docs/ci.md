@@ -26,6 +26,7 @@ AWS failed reads: a gate that would pass exits **1** instead when a read was los
 - Doesn't count: access denied (also an HTTP 401 or 403 with no AWS error code), a region or service that needs an opt-in or a subscription (`OptInRequired`, `AuthFailure`), a service that is off, a region named in `-regions` that the account hasn't enabled (it is not scanned), and the reads that only add an owner or a creator to a finding (`tag:GetResources`, `cloudtrail:LookupEvents`). The gate judges what was read, as before.
 - An error code costhound doesn't know doesn't count either. So a new harmless AWS code can't fail every nightly; the price is that a new kind of real failure passes until costhound knows it.
 - A gate that already fails on what was read still exits **3**: the failed read only replaces a pass.
+- A name in `-regions` that AWS doesn't list (a typo) stops the run with exit **2** before anything is scanned; a region the account hasn't enabled is skipped and doesn't count.
 
 `-fail-on-new` needs a previous run in `-history-dir`. With no previous run (or `-no-history`), all three clouds say so on stderr and fail nothing. If the history cache is missed (evicted or first run), `-fail-on-new` has nothing to compare with and will not catch new waste — keep `.costhound-runs` warm with a daily schedule (workflows below), or store it on a branch/artifact yourself.
 
