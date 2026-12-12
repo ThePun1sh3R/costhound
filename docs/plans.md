@@ -1,26 +1,13 @@
 # Plans and checks
 
-Every check runs free in the official release, on one AWS account, Azure subscription or Google Cloud project per run, with most findings priced (unpriced ones say why): AWS (149 checks), Azure (111 checks) and Google Cloud (85 checks), the last two in preview. A key adds what you do with the findings.
-Every check runs free in the official release, priced, on one AWS account, Azure subscription or Google Cloud project per run: AWS (150 checks), Azure (111 checks) and Google Cloud (86 checks), the last two in preview. A key adds what you do with the findings.
+Every check runs free in the official release, on one AWS account, Azure subscription or Google Cloud project per run, with most findings priced (unpriced ones say why): AWS (150 checks), Azure (112 checks) and Google Cloud (86 checks), the last two in preview. A key adds what you do with the findings.
 
 | | Checks |
 |---|---|
 | **AWS** | 150: 43 open source, 107 more in the official release |
-| **Azure** (preview) | 111 |
-| **Google Cloud** (preview) | 85 |
-| **Total** | 345 |
-| | Checks | Plans |
-|---|---|---|
-| **AWS** | 43 free, 104 more on Pro, 3 more on Team | Free, Pro, Team |
-| **Azure** (preview) | 108 | Pro, Team |
-| **Google Cloud** (preview) | 84 | Pro, Team |
-| **Total** | 342 | |
+| **Azure** (preview) | 112 |
 | **Google Cloud** (preview) | 86 |
-| **Total** | 347 |
-| **AWS** | 43 free, 103 more on Pro, 3 more on Team | Free, Pro, Team |
-| **Azure** (preview) | 112 | Pro, Team |
-| **Google Cloud** (preview) | 85 | Pro, Team |
-| **Total** | 346 | |
+| **Total** | 348 |
 
 | | Free | Pro | Team |
 |---|---|---|---|
@@ -30,11 +17,6 @@ Every check runs free in the official release, priced, on one AWS account, Azure
 | **Fixes** | | fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
 | **Proves** | | verified savings ledger: each fix costhound confirms, counted once; monthly savings report | summed across the Organization |
 | **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies, who created it (CloudTrail) | + one report for the whole AWS Organization, Terraform state mapping |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 104 AWS checks that use billing and usage data: rightsizing, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer and cost anomalies<br>+ Azure (108 checks) and Google Cloud (84 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
-| **Finds** | 43 classic AWS waste checks: things nobody uses, gp2 to gp3, old instance types, logs that never expire | + 103 AWS checks that read real usage: sizes, extended support, underused commitments, Cost Optimization Hub, Compute Optimizer<br>+ Azure (112 checks) and Google Cloud (85 checks), preview | + 3 checks: Savings Plans and Reserved Instances to buy or about to end, and recurring off-hours for non-production databases, EC2 instances, Auto Scaling groups and Fargate ECS services |
-| **Fixes** | a fix command per finding | + fix bundles: each fix as a script that checks again, backs up, changes, verifies, with a rollback | + one folder per account of the Organization |
-| **Proves** | | verified savings ledger: each fix costhound confirms, counted once, and what it has saved so far; monthly savings report | summed across the Organization |
-| **Reports** | text, JSON | + interactive HTML report, "new since last run", cost-cliff calendar, redacted and signed copies | + one report for the whole AWS Organization, Terraform state mapping |
 | **Automation** | | | Slack summary, CI gate |
 | **Dashboard** | | | `costhound serve`: waste over time, new and fixed since the last run (localhost only) |
 | **Source** | official binary; `go install` builds the open-source 43 AWS checks (MIT) | official binary + license key | official binary + license key |
@@ -108,7 +90,6 @@ An AWS scan makes CloudWatch reads (GetMetricData, $0.01 per 1,000 metrics in US
 
 <details>
 <summary><b>Show the 103 more checks in the official release</b></summary>
-<summary><b>Show the 104 Pro checks</b></summary>
 
 | Check | What it finds |
 |---|---|

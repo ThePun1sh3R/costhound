@@ -188,13 +188,6 @@ type Report struct {
 	// cost-cliff calendar holds. Not in the JSON.
 	FixScriptable int `json:"-"`
 	CalendarDates int `json:"-"`
-	// FreeIncomplete is set when the -timeout deadline, a Ctrl-C (SIGINT,
-	// SIGTERM) or an expired AWS login cut the scan, before any -pro-preview
-	// Pro scan. Drives the "report below is incomplete" line and makes the CI
-	// gates refuse; not saved. In a live scan it is Incomplete != ""
-	// (SetIncomplete sets both); a report read back from JSON has only
-	// Incomplete.
-	FreeIncomplete bool `json:"-"`
 }
 
 // Why a scan stopped before every read finished: the Incomplete field of
@@ -208,14 +201,10 @@ const (
 	CutUnreadProject = "unread-project"
 )
 
-// SetIncomplete marks the report as cut short for reason (CutTimeout or
-// CutInterrupted), or as a full scan for "". The one place a scan sets the
-// mark; the stderr line, the outputs and the CI gates all read Incomplete, in
-// a live report and in one decoded from JSON.
 // SetIncomplete marks the report as cut short for reason (CutTimeout,
 // CutInterrupted or CutCredentials), or as a full scan for "". The one place
-// a scan sets Incomplete and FreeIncomplete, so they never disagree in a
-// live report. A report decoded from JSON has only Incomplete: read that one.
+// a scan sets the mark; the stderr line, the outputs and the CI gates all read
+// Incomplete, in a live report and in one decoded from JSON.
 func (r *Report) SetIncomplete(reason string) {
 	r.Incomplete = reason
 }

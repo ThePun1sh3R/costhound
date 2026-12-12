@@ -350,6 +350,7 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 		ip := ecr.NewDescribeImagesPaginator(c, &ecr.DescribeImagesInput{
 			RepositoryName: rp.RepositoryName,
 			Filter:         &ecrtypes.DescribeImagesFilter{TagStatus: ecrtypes.TagStatusUntagged},
+			MaxResults:     aws.Int32(ecrPageSize),
 		})
 		g.imagesErr = drain(ctx, ip.HasMorePages, ip.NextPage, func(o *ecr.DescribeImagesOutput) {
 			for _, img := range o.ImageDetails {
@@ -375,17 +376,6 @@ func loadRepos(ctx context.Context, r *Region, c ECRAPI) error {
 			r.Skipped = append(r.Skipped, Skip{Region: r.Name, What: "ecr:GetLifecyclePolicy", Error: ShortError(err)})
 			repo.HasLifecycle = true // unknown: don't flag it
 		}
-		ip := ecr.NewDescribeImagesPaginator(c, &ecr.DescribeImagesInput{
-			RepositoryName: rp.RepositoryName,
-			Filter:         &ecrtypes.DescribeImagesFilter{TagStatus: ecrtypes.TagStatusUntagged},
-			MaxResults:     aws.Int32(ecrPageSize),
-		})
-		if err := drain(ctx, ip.HasMorePages, ip.NextPage, func(o *ecr.DescribeImagesOutput) {
-			for _, img := range o.ImageDetails {
-				repo.UntaggedBytes += aws.ToInt64(img.ImageSizeInBytes)
-				repo.UntaggedCount++
-			}
-		}); err != nil {
 		if err := g.imagesErr; err != nil {
 			r.Skipped = append(r.Skipped, Skip{Region: r.Name, What: "ecr:DescribeImages", Error: ShortError(err)})
 		}

@@ -198,10 +198,7 @@ func runDefault(args []string) int {
 	minLogGiB := fs.Float64("min-log-gib", 1, "list never-expiring log groups this big one by one (smaller ones are grouped)")
 	usageDays := fs.Int("usage-days", 14, "days of CloudWatch usage to judge a resource by (and its minimum age)")
 	minIngest := fs.Float64("min-ingest-gib", 10, "list log groups ingesting at least this many GiB a month")
-	noCostExplorer := fs.Bool("no-cost-explorer", false, "skip the Cost Explorer reads (underused commitments, data-transfer spend; ~$0.01 per request)")
-	usageDays := fs.Int("usage-days", 14, "Pro: days of CloudWatch usage to judge a resource by (and its minimum age)")
-	minIngest := fs.Float64("min-ingest-gib", 10, "Pro: list log groups ingesting at least this many GiB a month")
-	noCostExplorer := fs.Bool("no-cost-explorer", false, "Pro: skip the Cost Explorer reads (underused commitments, data-transfer spend, cost anomalies; ~$0.01 per request)")
+	noCostExplorer := fs.Bool("no-cost-explorer", false, "skip the Cost Explorer reads (underused commitments, data-transfer spend, cost anomalies; ~$0.01 per request)")
 	concurrency := fs.Int("concurrency", 6, "regions scanned at the same time")
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up after this long")
 	licenseFlag := fs.String("license", "", "Pro/Team license key, or a file holding it (default: $"+license.EnvVar+", then <config dir>/costhound/license)")
@@ -258,12 +255,7 @@ func runDefault(args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
-	opts := []func(*config.LoadOptions) error{config.WithRetryMaxAttempts(8)}
-	if *profile != "" {
-		opts = append(opts, config.WithSharedConfigProfile(*profile))
-	}
-	cfg, err := loadAWSConfig(ctx, opts...)
-	cfg, err := config.LoadDefaultConfig(ctx, awsLoadOptions(*profile)...)
+	cfg, err := loadAWSConfig(ctx, awsLoadOptions(*profile)...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, configHelp(err))
 		return 1
@@ -417,9 +409,10 @@ func runDefault(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "costhound: %s during the -creators lookups: findings and totals are complete, creators are not, so the report is marked incomplete%s\n", stoppedEarly(ctx), saved)
 	default:
-	if at, expired := loginExpired(ctx); rep.FreeIncomplete && expired {
-		fmt.Fprintln(os.Stderr, expiredLoginLine(at.Sub(started).Round(time.Second), *profile))
-	} else if rep.FreeIncomplete {
+		if at, expired := loginExpired(ctx); expired {
+			fmt.Fprintln(os.Stderr, expiredLoginLine(at.Sub(started).Round(time.Second), *profile))
+			break
+		}
 		after := timeout.String()
 		if interrupted(ctx) {
 			after = time.Since(started).Round(time.Second).String()

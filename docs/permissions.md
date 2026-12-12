@@ -36,10 +36,9 @@ costhound needs read-only access. Use the minimal policy in [`iam-policy.json`](
 
 For the checks covering underused Savings Plans and Reserved Instances and data-transfer charges (Cost Explorer), non-production Spot candidates, Comprehend endpoints, EMR previous-generation instances, EMR Serverless, Neptune Analytics, Keyspaces, RDS Proxies, DAX, Redshift snapshots and WAFv2 web ACLs, attach [`iam-policy-pro-services.json`](../iam-policy-pro-services.json) alongside the base policy. AWS limits each managed policy to 6,144 characters. Keyspaces listings use `cassandra:Select` scoped to AWS system keyspaces. Spot pricing uses `ec2:DescribeSpotPriceHistory`, and EKS node group capacity and tags use `eks:DescribeNodegroup`. WAF asks each service that can sit behind a regional web ACL for its own list permission, so the policy also carries `elasticloadbalancing:DescribeWebACLAssociation`, `elasticloadbalancing:ListProxyWafAssociations`, `appsync:ListResourcesForWebACL`, `cognito-idp:ListResourcesForWebACL`, `apprunner:ListAssociatedServicesForWebAcl`, `ec2:DescribeVerifiedAccessInstanceWebAclAssociations`, `bedrock-agentcore:GatewayListResourcesForWebACL` and `amplify:ListResourcesForWebACL`; without one of them a regional web ACL stays unjudged instead of being reported as unused.
 
-The supplemental policy also supports the Fargate ECS off-hours check. It uses `ecs:DescribeClusters` to read cluster tags and `application-autoscaling:DescribeScheduledActions` to check for existing schedules.
-The base and strict policies grant `ce:GetAnomalyMonitors` and `ce:GetAnomalies` for the Pro `cost-anomalies` check. Use `-no-cost-explorer` to skip Cost Explorer requests and their charges.
+The base and strict policies grant `ce:GetAnomalyMonitors` and `ce:GetAnomalies` for the `cost-anomalies` check. Use `-no-cost-explorer` to skip Cost Explorer requests and their charges.
 
-The supplemental policy also supports the Team Fargate ECS off-hours check. It uses `ecs:DescribeClusters` to read cluster tags and `application-autoscaling:DescribeScheduledActions` to check for existing schedules.
+The supplemental policy also supports the Fargate ECS off-hours check. It uses `ecs:DescribeClusters` to read cluster tags and `application-autoscaling:DescribeScheduledActions` to check for existing schedules.
 
 ```sh
 aws iam create-policy --policy-name costhound-pro-services --policy-document file://iam-policy-pro-services.json

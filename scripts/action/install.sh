@@ -43,16 +43,6 @@ mkdir -p "$dir"
 base="$REPO_URL/releases/download/$tag"
 curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$base/SHA256SUMS"
 
-want=$(awk -v a="$asset" '$2 == a || $2 == "*" a { print $1 }' "$dir/SHA256SUMS")
-if [ -z "$want" ]; then
-  echo "::error::SHA256SUMS of $tag has no line for $asset"; exit 1
-fi
-# Hash from stdin: on Windows runners RUNNER_TEMP is a backslash path, and
-# sha256sum/shasum put a "\" before the hash when the file name has one.
-if command -v sha256sum >/dev/null 2>&1; then
-  got=$(sha256sum < "$dir/$asset" | awk '{print $1}')
-else
-  got=$(shasum -a 256 < "$dir/$asset" | awk '{print $1}')
 # Print the SHA256SUMS checksum of one file name ($1), or nothing.
 sum_of() {
   awk -v a="$1" '$2 == a || $2 == "*" a { print $1; exit }' "$dir/SHA256SUMS"
