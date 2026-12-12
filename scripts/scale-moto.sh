@@ -33,8 +33,10 @@ if [ ! -x "$VENV/bin/moto_server" ]; then
 fi
 mkdir -p "$OUT"
 rm -f "$OUT/metrics.count"
-rm -rf "$OUT/home"
-mkdir -p "$OUT/home"
+# The scan's home, config and cache: a fresh folder made here and the only
+# thing the exit trap deletes, so no SCALE_OUT value can point it elsewhere.
+SCAN_HOME=$(mktemp -d "$OUT/scan-home.XXXXXX")
+trap 'rm -rf -- "$SCAN_HOME"' EXIT
 
 # A server already on the port would be seeded and scanned in place of ours.
 if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
@@ -116,7 +118,7 @@ DomainDispatcherApplication.__call__ = scale_dispatch
 main(["-H", "127.0.0.1", "-p", sys.argv[1]])
 PYMOTO
 MOTO=$!
-trap 'kill $MOTO 2>/dev/null; wait $MOTO 2>/dev/null || true' EXIT
+trap 'kill $MOTO 2>/dev/null; wait $MOTO 2>/dev/null || true; rm -rf -- "$SCAN_HOME"' EXIT
 for _ in $(seq 1 80); do curl -s -o /dev/null "http://127.0.0.1:$PORT/moto-api/" && break; sleep 0.25; done
 curl -s -o /dev/null "http://127.0.0.1:$PORT/moto-api/" && kill -0 "$MOTO" 2>/dev/null \
   || { echo "moto did not start: see $OUT/moto.log" >&2; exit 1; }
@@ -235,19 +237,19 @@ echo "scanning $REGIONS..."
 # The scan runs as a child of this python so its wall time and peak memory
 # (ru_maxrss, the number /usr/bin/time -v prints) come from the kernel. It gets
 # no license key, no chat webhook and an empty home, config and cache folder.
-"$VENV/bin/python" - "$BIN" "$REGIONS" "$OUT" <<'PYRUN'
+"$VENV/bin/python" - "$BIN" "$REGIONS" "$OUT" "$SCAN_HOME" <<'PYRUN'
 import json
 import os
 import subprocess
 import sys
 import time
 
-binary, regions, out = sys.argv[1:4]
+binary, regions, out, home = sys.argv[1:5]
 cmd = [binary, "-json", "-regions", regions, "-no-cost-explorer", "-no-history", "-ignore-file", "none"]
 start = time.monotonic()
 with open(f"{out}/report.json", "wb") as report, open(f"{out}/scan.err", "wb") as err:
     env = {k: v for k, v in os.environ.items() if k not in ("COSTHOUND_LICENSE", "COSTHOUND_SLACK_WEBHOOK")}
-    home = os.path.abspath(f"{out}/home")
+    home = os.path.abspath(home)
     env.update(HOME=home, XDG_CONFIG_HOME=f"{home}/config", XDG_CACHE_HOME=f"{home}/cache")
     proc = subprocess.Popen(cmd, stdout=report, stderr=err, env=env)
     _, status, usage = os.wait4(proc.pid, 0)

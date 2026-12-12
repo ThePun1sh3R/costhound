@@ -87,13 +87,13 @@ Not measured at this size. This is an estimate from the emulator's call counts a
 
 The order of a scan: first the lifecycle and versioning reads of every bucket in the account, one after another; then the regions, six at a time (`-concurrency`), each making its calls one after another. So the time is about the bucket reads plus the calls of the busiest region, times the time per call.
 
-Time per call: 0.26 to 0.41 seconds, from eleven scans of a near-empty account run from a laptop (whole scan divided by the calls of its one region). A bigger account or a slower network can differ; throttling makes it slower (the scan retries up to 8 times).
+Time per call: 0.26 to 0.41 seconds, from ten scans of a near-empty account run from a laptop (whole scan divided by the calls of its one region). A bigger account or a slower network can differ; throttling makes it slower (the scan retries up to 8 times).
 
 | Account | Calls in a row | Time |
 |---|---|---|
 | 759 resources, `-regions` set to its three regions | about 250 | 1 to 2 minutes |
 | 1,518 resources, `-regions` set to its three regions | about 360 | 1.5 to 2.5 minutes |
-| Empty account, every enabled region (the default; usually 17) | about 315 | 1 to 2 minutes |
+| Empty account, every enabled region (the default; usually 17) | about 315 | about 2 minutes |
 | 1,518 resources, every enabled region | about 570 | 2 to 4 minutes |
 | 1,000 S3 buckets | 2,000 before the regions, 1,000 or more inside them | 15 to 20 minutes, more with versioned buckets; run it with `-timeout 30m` |
 
