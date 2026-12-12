@@ -5,18 +5,37 @@
 # AWS to prove nothing billable is left.
 #
 # Usage: scripts/real-aws-smoke.sh <aws-profile> <account-id> [--stage S]... [--yes]
+#        scripts/real-aws-smoke.sh <aws-profile> <account-id> --cleanup <run> [--yes]
 #   --stage S  core (the default), network, compute, data, rds, eks, search or
 #              all. Repeat it or use commas: --stage network,data.
 #   --yes      create the resources (or SMOKE_CONFIRM=yes). Without it the
 #              script prints what it would plant and what that costs, and
 #              creates nothing.
+#   --cleanup <run>  finish an earlier run's cleanup. <run> is its id
+#              (costhound-smoke-1797095101, or just the number) or the path of
+#              its .e2e/real-undo-<run>.txt, a file this script wrote: it runs
+#              the deletes that file holds. They run in the normal cleanup's
+#              order (what is already gone counts as done), then the same
+#              proof. The region comes from the file. Without --yes it only
+#              lists what it would delete.
 # SMOKE_REGION picks the region (default eu-north-1). The account ID guard
-# stops the script before it creates anything when the profile points at a
-# different account. Every aws call names the profile and the region.
+# stops the script before it creates or deletes anything when the profile
+# points at a different account. Every aws call names the profile and the region.
+#
+# The AWS session must outlast the run and its cleanup. The plan prints when
+# the run starts and how long it may take; an `aws login` session lasts at most
+# 12 hours, and the CLI can't tell when it ends (only its refresh token knows,
+# and the script reads no secrets): log in fresh before a long run. If the
+# session expires anyway, the run stops at the first "session has expired"
+# answer, without retrying: it writes what is left to .e2e/real-left-<run>.txt,
+# prints how to log in and finish with --cleanup, and exits 3.
+# Exit codes: 0 pass and clean, 1 a failed check or not clean, 2 bad arguments,
+# 3 the session expired (the cleanup is unfinished), 129/130/143 stopped by a signal.
 #
 # Which checks each stage proves, and why the others can't be proven on a real
 # account: docs/aws-real-coverage.md. Build first: make build.
 set -euo pipefail
+HERE=$PWD
 # A closed stdout (a pipe whose reader quit) must not kill the script before
 # its cleanup: writes then just fail.
 trap '' PIPE
@@ -24,12 +43,14 @@ cd "$(dirname "$0")/.."
 
 usage() { sed -n '/^# Usage:/,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 ALLSTAGES=core,network,compute,data,rds,eks,search
-POS=() STAGES="" YES=${SMOKE_CONFIRM:-}
+POS=() STAGES="" YES=${SMOKE_CONFIRM:-} CLEANUP_OF=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --stage) [ $# -ge 2 ] || { echo "--stage needs a value" >&2; exit 2; }; STAGES+=",$2"; shift 2 ;;
     --stage=*) STAGES+=",${1#*=}"; shift ;;
     --yes) YES=yes; shift ;;
+    --cleanup) [ $# -ge 2 ] || { echo "--cleanup needs a run id or an undo file" >&2; exit 2; }; CLEANUP_OF=$2; shift 2 ;;
+    --cleanup=*) CLEANUP_OF=${1#*=}; shift ;;
     -h | --help) usage; exit 0 ;;
     -*) echo "unknown flag $1" >&2; usage >&2; exit 2 ;;
     *) POS+=("$1"); shift ;;
@@ -37,6 +58,10 @@ while [ $# -gt 0 ]; do
 done
 [ ${#POS[@]} -eq 2 ] || { usage >&2; exit 2; }
 PROFILE=${POS[0]} EXPECT=${POS[1]}
+if [ -n "$CLEANUP_OF" ] && [ -n "$STAGES" ]; then
+  echo "--cleanup takes no --stage: it deletes what the run's undo file lists" >&2
+  exit 2
+fi
 STAGES=${STAGES#,}
 STAGES=${STAGES:-core}
 case ",$STAGES," in *,all,*) STAGES=$ALLSTAGES ;; esac
@@ -48,6 +73,23 @@ has() { case ",$STAGES," in *",$1,"*) return 0 ;; esac; return 1; }
 R=${SMOKE_REGION:-eu-north-1}
 BIN=bin/costhound
 RUN=costhound-smoke-$(date +%s)
+UNDOFILE=""
+if [ -n "$CLEANUP_OF" ]; then
+  # --cleanup: the run, its region and what it made come from its undo file.
+  case "$CLEANUP_OF" in /*) UNDOFILE=$CLEANUP_OF ;; *) UNDOFILE=$HERE/$CLEANUP_OF ;; esac
+  [ -f "$UNDOFILE" ] || UNDOFILE=.e2e/real-undo-costhound-smoke-${CLEANUP_OF#costhound-smoke-}.txt
+  [ -f "$UNDOFILE" ] || { echo "no undo file for $CLEANUP_OF (give the run's id, as in .e2e/real-undo-<run>.txt, or the file's path)" >&2; exit 2; }
+  read -r _ _ RUN _ R _ < "$UNDOFILE" || true # "# run costhound-smoke-N in eu-north-1: ..."
+  R=${R%:}
+  if ! [[ $RUN =~ ^costhound-smoke-[0-9]+$ && $R =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
+    echo "$UNDOFILE doesn't start with a run's header (# run costhound-smoke-<n> in <region>: ...)" >&2
+    exit 2
+  fi
+  if ! grep -q "^#replay"$'\t' "$UNDOFILE"; then
+    echo "$UNDOFILE was written before --cleanup existed (it has no #replay lines): delete what it lists with the commands it names" >&2
+    exit 2
+  fi
+fi
 SID=${RUN##*-}
 # Only the named profile: credentials in the environment would win over it.
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN \
@@ -62,7 +104,26 @@ q() { aws "$@" --output text; }
 # next safe point (chk), so a resource that was just created is tracked before
 # the cleanup starts. In the cleanup chk does nothing: it runs to the end.
 STOP="" CLEANED="" CLEAN_FAIL=""
-chk() { [ -z "$STOP" ] || [ -n "$CLEANED" ] || exit "$STOP"; }
+# expired <error text>: the AWS session ran out (aws login, SSO or a temporary
+# key). Every later call fails the same way until the person logs in again, so
+# nothing retries it: the run stops at its next chk (exit 3), and the cleanup
+# stops at once and says how to finish it (session_over). The mark is a file,
+# so a check inside $( ) is seen too.
+EXPIREDFILE=""
+expired() {
+  case "$1" in
+    *"session has expired"* | *ExpiredToken* | *"security token included in the request is expired"* | \
+      *"Please reauthenticate"* | *"Token has expired"*) ;;
+    *) return 1 ;;
+  esac
+  [ -z "$EXPIREDFILE" ] || : > "$EXPIREDFILE"
+}
+session_gone() { [ -n "$EXPIREDFILE" ] && [ -e "$EXPIREDFILE" ]; }
+chk() {
+  [ -z "$CLEANED" ] || return 0
+  [ -z "$STOP" ] || exit "$STOP"
+  ! session_gone || exit 3
+}
 # mk <command...>: a create runs to its end even on Ctrl-C, TERM or a closed
 # terminal, so what it made is tracked and deleted. Inside $( ) bash resets the
 # traps above to the default, and a TERM or HUP to the process group would kill
@@ -121,35 +182,106 @@ print_plan() {
   echo "   A hosted zone deleted within 12 hours is free; the Lambda calls usually fit in the Lambda free tier."
 }
 
-[ -x "$BIN" ] || { echo "build first: make build" >&2; exit 1; }
-ACCOUNT=$(q sts get-caller-identity --query Account)
-if [ "$ACCOUNT" != "$EXPECT" ]; then
-  echo "profile $PROFILE is account $ACCOUNT, not $EXPECT: stopping, nothing was created" >&2
+# cleanup_plan: what --cleanup would delete, from the undo file's lines for people.
+cleanup_plan() {
+  log "cleanup of run $RUN in $R, from $UNDOFILE"
+  awk -F'\t' '
+    /^created: / { l = substr($1, 10); if (!(l in seen)) { seen[l] = 1; order[++n] = l } }
+    $1 == "#replay" && $2 == "maybe" { if (!($3 in may)) { may[$3] = 1; morder[++k] = $3 } }
+    END {
+      for (i = 1; i <= n; i++) print "   delete: " order[i]
+      for (i = 1; i <= k; i++) if (!(morder[i] in seen)) print "   delete by name if it is there (the run was making it): " morder[i]
+    }' "$UNDOFILE"
+  echo "   What is already gone counts as done; then the proof asks AWS whether anything from $RUN is left (also by name and by tag)."
+}
+# login_cmd: how this profile logs in again.
+login_cmd() {
+  if [ -n "$(command aws configure get login_session --profile "$PROFILE" 2> /dev/null)" ]; then
+    echo "aws login --profile $PROFILE"
+  elif [ -n "$(command aws configure get sso_session --profile "$PROFILE" 2> /dev/null)$(command aws configure get sso_start_url --profile "$PROFILE" 2> /dev/null)" ]; then
+    echo "aws sso login --profile $PROFILE"
+  else
+    echo "aws login --profile $PROFILE"
+  fi
+}
+# session_note: the session must outlast the run and its cleanup. Its end can't
+# be read without a secret: an aws login session keeps it in its refresh token
+# (the CLI shows only the 15-minute key it refreshes from it). So this says when
+# the run starts and until when the session must last, instead of refusing.
+session_note() {
+  local t need until
+  if [ -n "$CLEANUP_OF" ]; then
+    need=30
+  else
+    t=$(awk -F'|' -v sel=",$STAGES," 'index(sel, "," $1 ",") { if ($4 > m) m = $4; n++ } END { print m + 5 * (n - 1) }' <<< "$STAGE_TABLE")
+    need=$(((t * 18 + 9) / 10 + 30)) # every wait long (as the worst-case cost), and 30 minutes of cleanup
+  fi
+  until=$(python3 -c 'import sys, time; print(time.strftime("%H:%M", time.localtime(time.time() + int(sys.argv[1]) * 60)))' "$need")
+  echo "   session: it is $(date +%H:%M) and this may take about $need minutes, so the AWS session of profile $PROFILE must last until about $until."
+  if [ -n "$(command aws configure get login_session --profile "$PROFILE" 2> /dev/null)" ]; then
+    echo "   It signs in with aws login: that session lasts at most 12 hours (less if its role allows less), and the CLI can't tell when it ends."
+    echo "   Unless you logged in recently, log in fresh first: aws login --profile $PROFILE"
+  fi
+}
+
+[ -n "$CLEANUP_OF" ] || [ -x "$BIN" ] || { echo "build first: make build" >&2; exit 1; }
+GUARD_ERR=$(mktemp)
+if ! ACCOUNT=$(q sts get-caller-identity --query Account 2> "$GUARD_ERR"); then
+  cat "$GUARD_ERR" >&2
+  if expired "$(cat "$GUARD_ERR")"; then
+    rm -f "$GUARD_ERR"
+    echo "the AWS session of profile $PROFILE has expired: log in again ($(login_cmd)), then run this again; nothing was created or deleted" >&2
+    exit 3
+  fi
+  rm -f "$GUARD_ERR"
   exit 1
 fi
-print_plan
+rm -f "$GUARD_ERR"
+if [ "$ACCOUNT" != "$EXPECT" ]; then
+  echo "profile $PROFILE is account $ACCOUNT, not $EXPECT: stopping, nothing was created or deleted" >&2
+  exit 1
+fi
+if [ -n "$CLEANUP_OF" ]; then cleanup_plan; else print_plan; fi
+session_note
 if [ "$YES" != yes ]; then
   echo
-  echo "Nothing was created. To plant these resources in account $ACCOUNT, run again with --yes (or SMOKE_CONFIRM=yes)."
+  if [ -n "$CLEANUP_OF" ]; then
+    echo "Nothing was deleted. To delete these in account $ACCOUNT, run again with --yes (or SMOKE_CONFIRM=yes)."
+  else
+    echo "Nothing was created. To plant these resources in account $ACCOUNT, run again with --yes (or SMOKE_CONFIRM=yes)."
+  fi
   exit 0
 fi
 
 mkdir -p .e2e
-EXPECTS=.e2e/real-expect.txt SKIPS=.e2e/real-skips.txt RESULTS=.e2e/real-results.txt FIXRES=.e2e/real-fix.txt CLEANLOG=.e2e/real-cleanup.log
-# The paper trail: every resource this run tracked, and every one it was about
-# to create by name. If the script is killed outright, delete what it lists.
-UNDOFILE=.e2e/real-undo-$RUN.txt MADEFILE=.e2e/real-lastmade.txt
-rm -f "$MADEFILE"
-{
-  echo "# run $RUN in $R: what it created (created:) or was about to create (may exist:), with the delete command."
-  echo "# Tagged ones: aws --profile $PROFILE --region $R resourcegroupstaggingapi get-resources --tag-filters Key=costhound-smoke,Values=$RUN"
-} > "$UNDOFILE"
-: > "$EXPECTS"
-: > "$SKIPS"
-: > "$RESULTS"
-: > "$FIXRES"
-: > "$CLEANLOG"
-rm -f .e2e/real-seen-u0.txt .e2e/real-seen-u1.txt .e2e/real-report-u0.json .e2e/real-report-u1.json
+EXPIREDFILE=.e2e/real-expired-$RUN LEFTFILE=.e2e/real-left-$RUN.txt
+rm -f "$EXPIREDFILE"
+if [ -n "$CLEANUP_OF" ]; then
+  # A cleanup of an earlier run: its undo file is read, never rewritten.
+  CLEANLOG=.e2e/real-cleanup-$RUN.log MADEFILE=.e2e/real-lastmade-none.txt
+  rm -f "$MADEFILE"
+  echo "== $(date '+%F %T') --cleanup of $RUN from $UNDOFILE" >> "$CLEANLOG"
+else
+  EXPECTS=.e2e/real-expect.txt SKIPS=.e2e/real-skips.txt RESULTS=.e2e/real-results.txt FIXRES=.e2e/real-fix.txt CLEANLOG=.e2e/real-cleanup.log
+  # The paper trail: every resource this run tracked, and every one it was
+  # about to create by name. If the script is killed outright or the session
+  # expires, --cleanup <run> replays it (the #replay lines); a person can
+  # delete what it lists by hand.
+  UNDOFILE=.e2e/real-undo-$RUN.txt MADEFILE=.e2e/real-lastmade.txt
+  rm -f "$MADEFILE"
+  {
+    echo "# run $RUN in $R: what it created (created:) or was about to create (may exist:), with the delete command."
+    echo "# Tagged ones: aws --profile $PROFILE --region $R resourcegroupstaggingapi get-resources --tag-filters Key=costhound-smoke,Values=$RUN"
+    echo "# Lines starting with #replay are for: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN"
+    printf '#replay\tstages\t%s\n' "$STAGES"
+  } > "$UNDOFILE"
+  : > "$EXPECTS"
+  : > "$SKIPS"
+  : > "$RESULTS"
+  : > "$FIXRES"
+  : > "$CLEANLOG"
+  rm -f .e2e/real-seen-u0.txt .e2e/real-seen-u1.txt .e2e/real-report-u0.json .e2e/real-report-u1.json
+fi
 # expect <u0|u1> <check[,another]> <needle>: that scan must show it.
 # soft <scan> <check> <needle> <why>: reported as NOT SEEN, not failed, when
 # CloudWatch hasn't published what the check needs yet.
@@ -207,6 +339,7 @@ try() { # try <checks> <command...>: the command's stdout passes through
   if [ $rc -eq 0 ]; then rm -f "$err"; return 0; fi
   out=$(tr '\n' ' ' < "$err" | cut -c1-400)
   rm -f "$err"
+  expired "$out" || true
   if refused "$out"; then
     echo "plan|$checks|$out" >> "$SKIPS"
     say "SKIPPED (the account's plan, a quota or the region doesn't allow it): $checks: $out"
@@ -234,6 +367,7 @@ retry() {
   for ((i = 1; i <= n; i++)); do
     chk
     if "$@" 2> "$err"; then rm -f "$err"; return 0; fi
+    if expired "$(cat "$err")"; then break; fi
     if [ "$i" -gt 1 ] && exists_err "$(cat "$err")"; then
       rm -f "$err"
       echo "# a create's answer was lost and a retry heard \"already exists\": found by its name with: ${look[*]}" >> "$UNDOFILE"
@@ -254,6 +388,7 @@ retry_on() {
   for ((i = 1; i <= n; i++)); do
     chk
     if "$@" 2> "$err"; then rm -f "$err"; return 0; fi
+    if expired "$(cat "$err")"; then break; fi
     grep -qF "$want" "$err" || break
     if [ "$i" -lt "$n" ]; then sleep "$s"; fi
   done
@@ -271,6 +406,7 @@ ecs_role() {
   case "$out" in *NoSuchEntity*) ;; *) printf '%s\n' "$out" >&2; return 1 ;; esac
   mk aws iam create-service-linked-role --aws-service-name ecs.amazonaws.com > /dev/null || return 1
   echo "# made the ECS service-linked role AWSServiceRoleForECS (free, account-wide; kept on purpose)" >> "$UNDOFILE"
+  printf '#replay\tecsrole\n' >> "$UNDOFILE"
   ECS_ROLE_MADE=1
 }
 ECS_ROLE_MADE=""
@@ -284,6 +420,7 @@ retrydel() { # retrydel <tries> <seconds> <delete command...>: "not found" means
   for ((i = 1; i <= n; i++)); do
     if out=$("$@" 2>&1); then return 0; fi
     is_gone "$out" && return 0
+    expired "$out" && break
     [ "$i" -lt "$n" ] && sleep "$s"
   done
   printf '%s\n' "$out" >&2
@@ -298,6 +435,9 @@ waitfor() { # waitfor <minutes> <answer> <command...>: polls every 15 s
     if got=$("$@" 2>&1); then
       [ "$got" = "$want" ] && return 0
       case "$got" in *[Ff]ailed* | *FAILED* | *ABORTED* | *incompatible*) echo "$*: $got" >&2; return 1 ;; esac
+    elif expired "$got"; then
+      echo "$*: $got" >&2
+      return 1
     fi
     sleep 15
   done
@@ -314,17 +454,21 @@ waitfor() { # waitfor <minutes> <answer> <command...>: polls every 15 s
 # used (2), subnets and VPCs (3), IAM roles (4). A wait (1w, 2w, 3w) belongs
 # to the delete added just before it, and is skipped when that delete failed:
 # the proof then reports the resource at once instead of after the wait.
-UNDO=() PROBES=() NPROBES=() NOTES=() LASTDEL=0 FAILED=" "
+# Each entry is also written to the undo file as a #replay line, so
+# --cleanup <run> rebuilds the same lists in another process (replay_load).
+UNDO=() UNDO_LABEL=() PROBES=() NPROBES=() NOTES=() LASTDEL=0 FAILED=" " DONE=" "
 qcmd() { printf '%q ' "$@"; }
 undo() {
-  local ph=$1
+  local ph=$1 e
   shift
   if [ "${ph%w}" != "$ph" ]; then
-    UNDO+=("$ph after $LASTDEL $(qcmd "$@")")
+    e="$ph after $LASTDEL $(qcmd "$@")"
   else
-    UNDO+=("$ph $(qcmd "$@")")
-    LASTDEL=$((${#UNDO[@]} - 1))
+    e="$ph $(qcmd "$@")"
+    LASTDEL=${#UNDO[@]}
   fi
+  UNDO+=("$e")
+  printf '#replay\tundo\t%s\n' "$e" >> "$UNDOFILE"
 }
 after() { # after <delete's index> <wait...>
   case "$FAILED" in *" $1 "*) echo "skipped: its delete failed"; return 0 ;; esac
@@ -332,29 +476,42 @@ after() { # after <delete's index> <wait...>
   "$@"
 }
 track() {
-  local ph=$1 cls=$2 label=$3 del=() h
+  local ph=$1 cls=$2 label=$3 del=() h e
   shift 3
   while [ $# -gt 0 ] && [ "$1" != -- ]; do del+=("$1"); shift; done
   shift
   undo "$ph" "${del[@]}"
   h=$(hint "${del[@]}")
   printf 'created: %s\t%s\n' "$label" "$h" >> "$UNDOFILE"
-  PROBES+=("$cls"$'\t'"$label"$'\t'"$h"$'\t'"$(qcmd "$@")")
+  UNDO_LABEL[LASTDEL]="$label"$'\t'"$h"
+  e="$cls"$'\t'"$label"$'\t'"$h"$'\t'"$(qcmd "$@")"
+  PROBES+=("$e")
+  printf '#replay\tprobe\t%s\n' "$e" >> "$UNDOFILE"
 }
-# maybe <billable|free> <label> <delete command...> [-- <probe...>]: written to
-# the paper trail BEFORE a create whose name is known, so a run killed between
-# the create and its track still names it. With a probe, the proof also asks
-# AWS by name, for what the tag index can't show: S3 buckets and Route 53
-# (tagged only after their create), Lightsail, IAM.
+# maybe <phase> <billable|free> <label> <delete command...> [-- <probe...>]:
+# written to the paper trail BEFORE a create whose name is known, so a run
+# killed between the create and its track still names it. With a probe, the
+# proof also asks AWS by name, for what the tag index can't show: S3 buckets
+# and Route 53 (tagged only after their create), Lightsail, IAM. The phase is
+# the one its track uses: --cleanup runs a delete by name (not a note) in it
+# when the run never tracked that label.
 maybe() {
-  local cls=$1 label=$2 del=() h
-  shift 2
+  local ph=$1 cls=$2 label=$3 del=() h e
+  shift 3
   while [ $# -gt 0 ] && [ "$1" != -- ]; do del+=("$1"); shift; done
   h=$(hint "${del[@]}")
   printf 'may exist: %s\t%s\n' "$label" "$h" >> "$UNDOFILE"
+  [ "${del[0]}" = note ] || printf '#replay\tmaybe\t%s\t%s\t%s\n' "$label" "$h" "$ph $(qcmd "${del[@]}")" >> "$UNDOFILE"
   [ $# -gt 0 ] || return 0
   shift
-  NPROBES+=("$cls"$'\t'"$label"$'\t'"$h"$'\t'"$(qcmd "$@")")
+  e="$cls"$'\t'"$label"$'\t'"$h"$'\t'"$(qcmd "$@")"
+  NPROBES+=("$e")
+  printf '#replay\tnprobe\t%s\n' "$e" >> "$UNDOFILE"
+}
+# freenote <text>: a free leftover the proof names (it is kept on purpose).
+freenote() {
+  NOTES+=("$1")
+  printf '#replay\tnote\t%s\n' "$1" >> "$UNDOFILE"
 }
 # shellcheck disable=SC2016 # del_waf's $(...) is for the person who pastes it
 hint() { # the delete command as a person pastes it
@@ -383,6 +540,7 @@ still_there() {
     return 0
   fi
   is_gone "$out" && return 1
+  expired "$out" || true
   printf '%s' "$out" | tail -1
   return 2
 }
@@ -393,6 +551,7 @@ waitgone() { # waitgone <minutes> <probe...>
     rc=0
     still_there "$@" > /dev/null || rc=$?
     [ $rc -eq 1 ] && return 0
+    [ $rc -eq 2 ] && session_gone && return 1
     sleep 15
   done
   return 1
@@ -519,6 +678,13 @@ rand() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 # cl <line>: the cleanup's output goes to its log first, then to the screen
 # when anyone still reads it (a closed pipe or terminal can't stop it).
 cl() { printf '%s\n' "$*" >> "$CLEANLOG"; printf '%s\n' "$*" 2> /dev/null || true; }
+# already_gone <error text>: a delete that found nothing to delete, or found
+# the delete under way (a second cleanup of the same run), is done.
+already_gone() {
+  is_gone "$1" && return 0
+  case "$1" in *"being deleted"* | *"pending deletion"*) return 0 ;; esac
+  return 1
+}
 cleanup() {
   [ -z "$CLEANED" ] || return 0
   CLEANED=1
@@ -526,21 +692,119 @@ cleanup() {
   # are ignored until the proof is done, and the aws calls inherit that.
   trap '' INT TERM HUP
   set +e
+  # An expiry seen during the run is asked again: the first delete tells.
+  rm -f "$EXPIREDFILE"
   cl ""
   cl "== [$((SECONDS / 60))m] cleanup: deleting everything run $RUN created; Ctrl-C can't stop it (commands and answers: $CLEANLOG)"
-  local ph i e
+  local ph i e out
+  out=$(mktemp)
   for ph in 1 1w 2 2w 3 3w 4; do
     for ((i = ${#UNDO[@]} - 1; i >= 0; i--)); do
       e=${UNDO[i]}
       [ "${e%% *}" = "$ph" ] || continue
       echo "+ ${e#* }" >> "$CLEANLOG"
-      if ! eval "${e#* }" < /dev/null >> "$CLEANLOG" 2>&1; then
-        FAILED+="$i "
-        cl "   a cleanup step failed (the proof below says whether anything is left): ${e#* }"
+      if eval "${e#* }" < /dev/null > "$out" 2>&1; then
+        cat "$out" >> "$CLEANLOG"
+        DONE+="$i "
+        continue
       fi
+      cat "$out" >> "$CLEANLOG"
+      if expired "$(cat "$out")" || session_gone; then
+        rm -f "$out"
+        session_over
+      fi
+      if already_gone "$(cat "$out")"; then
+        echo "(already gone: done)" >> "$CLEANLOG"
+        DONE+="$i "
+        continue
+      fi
+      FAILED+="$i "
+      cl "   a cleanup step failed (the proof below says whether anything is left): ${e#* }"
     done
   done
+  rm -f "$out"
   prove_clean
+}
+# session_over: the AWS session expired. Every later call would fail the same
+# way, so nothing retries and no proof runs: the cleanup writes what it has not
+# finished, says how to log in and finish it with --cleanup, and exits 3.
+session_over() {
+  local ph i e n=0
+  {
+    echo "# run $RUN in $R: what the cleanup had not finished when the AWS session of profile $PROFILE expired ($(date '+%F %T'))."
+    echo "# Log in again, then: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN --yes (it replays $UNDOFILE; what is already gone counts as done)."
+    for ph in 1 2 3 4; do
+      for ((i = ${#UNDO[@]} - 1; i >= 0; i--)); do
+        e=${UNDO[i]}
+        [ "${e%% *}" = "$ph" ] || continue
+        case "$DONE" in *" $i "*) continue ;; esac
+        if [ -n "${UNDO_LABEL[i]:-}" ]; then
+          printf 'left: %s\n' "${UNDO_LABEL[i]}"
+        else
+          printf 'step: %s\n' "${e#* }"
+        fi
+        n=$((n + 1))
+      done
+    done
+  } > "$LEFTFILE"
+  cl ""
+  cl "== [$((SECONDS / 60))m] the AWS session of profile $PROFILE has expired: the cleanup stopped (every call fails until you log in again)"
+  if [ $n -gt 0 ]; then
+    cl "   $n delete step(s) not done, or not confirmed: $LEFTFILE"
+  else
+    cl "   every delete ran, but the proof that nothing is left could not ask AWS"
+  fi
+  cl "   Log in again, then finish the cleanup (what is already gone counts as done, then the proof runs):"
+  cl "$(login_cmd)"
+  cl "scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN --yes"
+  exit 3
+}
+# replay_load: --cleanup rebuilds the run's lists from the #replay lines of its
+# undo file, in the order the run made them: the deletes (each wait still
+# points at its own delete), the probes, the free notes and the stages. A
+# delete by name of what the run was about to make (maybe) is added only when
+# the run never tracked that label: that is the create whose answer was lost.
+replay_load() {
+  local line kind rest ph n label h cmd i=0
+  local -A tracked=() idx=()
+  while IFS= read -r line; do
+    case "$line" in "#replay"$'\t'probe$'\t'*) IFS=$'\t' read -r _ _ _ label _ <<< "$line"; tracked[$label]=1 ;; esac
+  done < "$UNDOFILE"
+  while IFS= read -r line; do
+    case "$line" in "#replay"$'\t'*) ;; *) continue ;; esac
+    line=${line#*$'\t'}
+    kind=${line%%$'\t'*}
+    rest=${line#*$'\t'}
+    case "$kind" in
+      stages) STAGES=$rest ;;
+      undo)
+        ph=${rest%% *}
+        if [ "${ph%w}" != "$ph" ]; then # "<phase>w after <the delete's index> <wait...>"
+          read -r _ _ n _ <<< "$rest"
+          [ -n "${idx[$n]:-}" ] || { echo "$UNDOFILE: a wait points at delete $n, which isn't there" >&2; exit 2; }
+          rest="$ph after ${idx[$n]} ${rest#"$ph after $n "}"
+        fi
+        idx[$i]=${#UNDO[@]}
+        i=$((i + 1))
+        UNDO+=("$rest")
+        ;;
+      probe)
+        PROBES+=("$rest")
+        IFS=$'\t' read -r _ label h _ <<< "$rest"
+        UNDO_LABEL[${#UNDO[@]} - 1]="$label"$'\t'"$h"
+        ;;
+      nprobe) NPROBES+=("$rest") ;;
+      maybe)
+        IFS=$'\t' read -r label h cmd <<< "$rest"
+        [ -z "${tracked[$label]:-}" ] || continue
+        UNDO+=("$cmd")
+        UNDO_LABEL[${#UNDO[@]} - 1]="$label"$'\t'"$h"
+        ;;
+      note) NOTES+=("$rest") ;;
+      ecsrole) ECS_ROLE_MADE=1 ;;
+    esac
+  done < "$UNDOFILE"
+  [ ${#UNDO[@]} -gt 0 ] || { echo "$UNDOFILE lists nothing to delete" >&2; exit 2; }
 }
 # tag_index_left <known file>: every ARN the tag index holds for this run, here
 # and in us-east-1 (Route 53 lives there), that no tracked resource accounts
@@ -557,6 +821,7 @@ tag_index_left() {
       --tag-filters "Key=costhound-smoke,Values=$RUN" --query 'ResourceTagMappingList[].ResourceARN' --output text 2>&1 < /dev/null) || rc=$?
     if [ $rc -ne 0 ]; then
       out=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)
+      expired "$out" || true
       if [ "$reg" != "$R" ] && shut_out "$out"; then
         echo "tag index in $reg refused (the Route 53 checks by name cover it): $out" >> "$CLEANLOG"
       else
@@ -642,6 +907,7 @@ prove_clean() {
         cl "    $h"
         ;;
       2)
+        session_gone && session_over
         unk=$((unk + 1))
         cl "COULD NOT CHECK: $label: $out. If it is still there, delete it with:"
         cl "    $h"
@@ -668,6 +934,7 @@ prove_clean() {
         cl "    $h"
         ;;
       2)
+        session_gone && session_over
         # The account can't even read this kind of resource: the run can't have made one.
         if shut_out "$out"; then
           echo "check by name refused, so nothing was made: $label: $out" >> "$CLEANLOG"
@@ -685,6 +952,7 @@ prove_clean() {
     rc=0
     out=$(eval "still_there q $p" < /dev/null) || rc=$?
     if [ $rc -eq 2 ]; then
+      session_gone && session_over
       unk=$((unk + 1))
       cl "COULD NOT CHECK the tagged $what: $out"
       continue
@@ -713,6 +981,7 @@ EOF
   for tries in 1 2 3; do
     rc=0
     left=$(tag_index_left "$known" 2>> "$CLEANLOG") || rc=$?
+    session_gone && session_over
     [ "$tries" -lt 3 ] || break
     if [ -n "$left" ]; then
       sleep "${SMOKE_TAG_WAIT:-60}"
@@ -758,6 +1027,14 @@ on_exit() {
   if [ -n "$CLEAN_FAIL" ] && [ "$st" -eq 0 ]; then st=1; fi
   exit "$st"
 }
+
+# ---- --cleanup <run>: the earlier run's cleanup and proof, nothing else
+if [ -n "$CLEANUP_OF" ]; then
+  replay_load
+  cleanup
+  [ -z "$CLEAN_FAIL" ] || exit 1
+  exit 0
+fi
 
 # ---- what every stage shares (read-only)
 TAGS="{Key=costhound-smoke,Value=$RUN}"
@@ -845,7 +1122,7 @@ stage_core() {
 
   log "core: log group that never expires"
   LG=/costhound-smoke/$RUN
-  maybe billable "log group $LG" aws logs delete-log-group --log-group-name "$LG"
+  maybe 2 billable "log group $LG" aws logs delete-log-group --log-group-name "$LG"
   if try log-retention aws logs create-log-group --log-group-name "$LG" --tags "costhound-smoke=$RUN"; then
     own_loggroup "$LG"
     expect u1 log-retention "$LG"
@@ -856,8 +1133,8 @@ stage_core() {
     return 0
   fi
   log "core: load balancer with an empty target group"
-  maybe billable "load balancer cs-$SID" note "elbv2 delete-load-balancer --load-balancer-arn <the ARN that elbv2 describe-load-balancers --names cs-$SID shows>"
-  maybe free "target group cs-tg-$SID" note "elbv2 delete-target-group --target-group-arn <the ARN that elbv2 describe-target-groups --names cs-tg-$SID shows>"
+  maybe 1 billable "load balancer cs-$SID" note "elbv2 delete-load-balancer --load-balancer-arn <the ARN that elbv2 describe-load-balancers --names cs-$SID shows>"
+  maybe 2 free "target group cs-tg-$SID" note "elbv2 delete-target-group --target-group-arn <the ARN that elbv2 describe-target-groups --names cs-tg-$SID shows>"
   if CORE_LB=$(try idle-load-balancer q elbv2 create-load-balancer --name "cs-$SID" --subnets "$SUB1" "$SUB2" \
     --tags "Key=costhound-smoke,Value=$RUN" --query 'LoadBalancers[0].LoadBalancerArn'); then
     track 1 billable "load balancer cs-$SID" aws elbv2 delete-load-balancer --load-balancer-arn "$CORE_LB" -- \
@@ -935,7 +1212,7 @@ stage_network() {
 
   # Created first so IAM has spread it before the flow logs use it.
   FLR=cs-$SID-flowlogs
-  maybe free "IAM role $FLR" del_role "$FLR" -- q iam get-role --role-name "$FLR" --query Role.RoleName
+  maybe 4 free "IAM role $FLR" del_role "$FLR" -- q iam get-role --role-name "$FLR" --query Role.RoleName
   if FLA=$(try flow-logs-duplicate make_role "$FLR" vpc-flow-logs.amazonaws.com); then
     own_role "$FLR"
     aws iam put-role-policy --role-name "$FLR" --policy-name write-logs --policy-document \
@@ -987,8 +1264,8 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
   fi
 
   log "network: two internal Classic Load Balancers, one empty, one with a healthy instance"
-  maybe billable "Classic Load Balancer cs-$SID-e" aws elb delete-load-balancer --load-balancer-name "cs-$SID-e"
-  [ -z "$NI" ] || maybe billable "Classic Load Balancer cs-$SID-q" aws elb delete-load-balancer --load-balancer-name "cs-$SID-q"
+  maybe 1 billable "Classic Load Balancer cs-$SID-e" aws elb delete-load-balancer --load-balancer-name "cs-$SID-e"
+  [ -z "$NI" ] || maybe 1 billable "Classic Load Balancer cs-$SID-q" aws elb delete-load-balancer --load-balancer-name "cs-$SID-q"
   if try idle-classic-lb aws elb create-load-balancer --load-balancer-name "cs-$SID-e" --scheme internal \
     --listeners Protocol=HTTP,LoadBalancerPort=80,InstanceProtocol=HTTP,InstancePort=80 \
     --subnets "$NSA" --security-groups "$NSG" --tags "Key=costhound-smoke,Value=$RUN" > /dev/null; then
@@ -1032,7 +1309,7 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
   fi
 
   log "network: regional WAF web ACL attached to nothing"
-  maybe billable "WAF web ACL cs-$SID" note "wafv2 delete-web-acl --scope REGIONAL --name cs-$SID --id <its Id> --lock-token <its LockToken> (wafv2 list-web-acls --scope REGIONAL shows both)"
+  maybe 1 billable "WAF web ACL cs-$SID" note "wafv2 delete-web-acl --scope REGIONAL --name cs-$SID --id <its Id> --lock-token <its LockToken> (wafv2 list-web-acls --scope REGIONAL shows both)"
   if WAF=$(try waf-unused-web-acl q wafv2 create-web-acl --name "cs-$SID" --scope REGIONAL --default-action 'Allow={}' \
     --visibility-config "SampledRequestsEnabled=false,CloudWatchMetricsEnabled=false,MetricName=cs$SID" \
     --tags "Key=costhound-smoke,Value=$RUN" --query Summary.Id); then
@@ -1043,7 +1320,7 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
   log "network: Route 53 health check nothing uses, and a hosted zone with only NS and SOA"
   # A calculated check bills as an AWS-endpoint check: the first 50 are free.
   # Both are tagged only after their create, so the proof also asks by name.
-  maybe billable "Route 53 health check with caller reference cs-$SID-hc" \
+  maybe 1 billable "Route 53 health check with caller reference cs-$SID-hc" \
     note "route53 delete-health-check --health-check-id <the Id that route53 list-health-checks shows for caller reference cs-$SID-hc>" -- \
     q route53 list-health-checks --query "HealthChecks[?CallerReference=='cs-$SID-hc'].Id"
   if HC=$(try r53-unused-health-check q route53 create-health-check --caller-reference "cs-$SID-hc" \
@@ -1054,7 +1331,7 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
     expect u1 r53-unused-health-check "$HC"
   fi
   # Free when it is deleted within 12 hours. Nobody owns this name, so nothing queries it.
-  maybe billable "Route 53 hosted zone costhound-smoke-$SID.com" \
+  maybe 1 billable "Route 53 hosted zone costhound-smoke-$SID.com" \
     note "route53 delete-hosted-zone --id <the Id that route53 list-hosted-zones-by-name --dns-name costhound-smoke-$SID.com shows>" -- \
     q route53 list-hosted-zones-by-name --dns-name "costhound-smoke-$SID.com" --max-items 1 --query "HostedZones[?Name=='costhound-smoke-$SID.com.'].Id"
   if ZONE=$(try empty-hosted-zone q route53 create-hosted-zone --name "costhound-smoke-$SID.com" --caller-reference "cs-$SID-zone" \
@@ -1104,8 +1381,8 @@ stage_compute() {
   fi
 
   log "compute: Auto Scaling group of one on-demand t3.micro tagged env=dev"
-  maybe free "launch template cs-$SID" aws ec2 delete-launch-template --launch-template-name "cs-$SID"
-  maybe billable "Auto Scaling group cs-$SID" aws autoscaling delete-auto-scaling-group --auto-scaling-group-name "cs-$SID" --force-delete
+  maybe 2 free "launch template cs-$SID" aws ec2 delete-launch-template --launch-template-name "cs-$SID"
+  maybe 1 billable "Auto Scaling group cs-$SID" aws autoscaling delete-auto-scaling-group --auto-scaling-group-name "cs-$SID" --force-delete
   if LT=$(try spot-candidate-nonprod q ec2 create-launch-template --launch-template-name "cs-$SID" \
     --tag-specifications "ResourceType=launch-template,Tags=[$TAGS]" --query LaunchTemplate.LaunchTemplateId \
     --launch-template-data "{\"ImageId\":\"$AMI\",\"InstanceType\":\"t3.micro\",\"TagSpecifications\":[{\"ResourceType\":\"volume\",\"Tags\":[{\"Key\":\"costhound-smoke\",\"Value\":\"$RUN\"}]}]}"); then
@@ -1126,7 +1403,7 @@ stage_compute() {
 
   log "compute: two x86 Lambda functions, one timing out and one failing, called asynchronously"
   LR=cs-$SID-lambda
-  maybe free "IAM role $LR" del_role "$LR" -- q iam get-role --role-name "$LR" --query Role.RoleName
+  maybe 4 free "IAM role $LR" del_role "$LR" -- q iam get-role --role-name "$LR" --query Role.RoleName
   # No policy at all: the functions can't create log groups, so nothing is left in CloudWatch Logs.
   if LRA=$(try lambda-x86,lambda-errors,lambda-timeouts make_role "$LR" lambda.amazonaws.com); then
     own_role "$LR"
@@ -1142,7 +1419,7 @@ PY
     F1=cs-$SID-timeout F2=cs-$SID-errors
     LAMBDA_CONC=$(q lambda get-account-settings --query AccountLimit.ConcurrentExecutions 2> /dev/null) || LAMBDA_CONC=""
     case "$LAMBDA_CONC" in '' | *[!0-9]*) LAMBDA_CONC=1000 ;; esac # unknown: try, and let the 40-minute cap judge
-    maybe free "Lambda function $F1" aws lambda delete-function --function-name "$F1"
+    maybe 1 free "Lambda function $F1" aws lambda delete-function --function-name "$F1"
     if try lambda-x86,lambda-timeouts retry 6 10 q lambda get-function --function-name "$F1" --query Configuration.FunctionName -- \
       aws lambda create-function --function-name "$F1" --runtime python3.12 --architectures x86_64 \
       --role "$LRA" --handler smoke.slow --timeout 1 --memory-size 128 --zip-file "fileb://$ZIP" --tags "costhound-smoke=$RUN" > /dev/null; then
@@ -1169,7 +1446,7 @@ PY
     if [ "$LAMBDA_CONC" -lt 20 ]; then
       noplant lambda-errors "account Lambda concurrency $LAMBDA_CONC: the \$5 floor needs about 20,000 s of failing calls at 512 MB, about $(((112 * 180 + LAMBDA_CONC * 60 - 1) / (LAMBDA_CONC * 60))) min at $LAMBDA_CONC at once (the run waits at most 40)"
     else
-      maybe free "Lambda function $F2" aws lambda delete-function --function-name "$F2"
+      maybe 1 free "Lambda function $F2" aws lambda delete-function --function-name "$F2"
       if try lambda-errors retry 6 10 q lambda get-function --function-name "$F2" --query Configuration.FunctionName -- \
         aws lambda create-function --function-name "$F2" --runtime python3.12 --architectures x86_64 \
         --role "$LRA" --handler smoke.fail --timeout 300 --memory-size 512 --zip-file "fileb://$ZIP" --tags "costhound-smoke=$RUN" > /dev/null; then
@@ -1184,9 +1461,9 @@ PY
   fi
 
   log "compute: Fargate service, one x86 task (256 CPU, 512 MB) that sleeps"
-  maybe free "ECS cluster cs-$SID" aws ecs delete-cluster --cluster "cs-$SID"
-  maybe free "ECS task definitions of family cs-$SID" note "ecs list-task-definitions --family-prefix cs-$SID, then ecs deregister-task-definition and ecs delete-task-definitions for each"
-  maybe billable "ECS service cs-$SID" aws ecs delete-service --cluster "cs-$SID" --service "cs-$SID" --force
+  maybe 2 free "ECS cluster cs-$SID" aws ecs delete-cluster --cluster "cs-$SID"
+  maybe 2 free "ECS task definitions of family cs-$SID" note "ecs list-task-definitions --family-prefix cs-$SID, then ecs deregister-task-definition and ecs delete-task-definitions for each"
+  maybe 1 billable "ECS service cs-$SID" aws ecs delete-service --cluster "cs-$SID" --service "cs-$SID" --force
   if try fargate-x86 ecs_role && try fargate-x86 aws ecs create-cluster --cluster-name "cs-$SID" --tags "key=costhound-smoke,value=$RUN" > /dev/null; then
     track 2 free "ECS cluster cs-$SID" retrydel 12 10 aws ecs delete-cluster --cluster "cs-$SID" -- \
       q ecs describe-clusters --clusters "cs-$SID" --query "clusters[?status!='INACTIVE'].clusterName"
@@ -1218,7 +1495,7 @@ PY
     own_snapshot "$SA"
     aws ec2 wait snapshot-completed --snapshot-ids "$SA"
     aws ec2 delete-volume --volume-id "$VA"
-    maybe billable "AMI cs-$SID" note "ec2 deregister-image --image-id <the ImageId that ec2 describe-images --owners self --filters Name=name,Values=cs-$SID shows>"
+    maybe 1 billable "AMI cs-$SID" note "ec2 deregister-image --image-id <the ImageId that ec2 describe-images --owners self --filters Name=name,Values=cs-$SID shows>"
     if IMG=$(try unused-ami q ec2 register-image --name "cs-$SID" --root-device-name /dev/xvda \
       --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SA,DeleteOnTermination=true}" \
       --architecture x86_64 --virtualization-type hvm --ena-support --tag-specifications "ResourceType=image,Tags=[$TAGS]" --query ImageId); then
@@ -1289,8 +1566,8 @@ CACHE="" API=""
 start_data() {
   local i md=()
   log "data (started early): Redis 6.2 node, API Gateway stage with a 0.5 GB cache, 120 custom metrics"
-  maybe billable "ElastiCache cluster cs-$SID" aws elasticache delete-cache-cluster --cache-cluster-id "cs-$SID"
-  maybe billable "API Gateway REST API cs-$SID" note "apigateway delete-rest-api --rest-api-id <the id that apigateway get-rest-apis shows for cs-$SID>"
+  maybe 1 billable "ElastiCache cluster cs-$SID" aws elasticache delete-cache-cluster --cache-cluster-id "cs-$SID"
+  maybe 1 billable "API Gateway REST API cs-$SID" note "apigateway delete-rest-api --rest-api-id <the id that apigateway get-rest-apis shows for cs-$SID>"
   if [ -z "$VPC" ]; then
     noplant elasticache-extended-support,elasticache-redis-to-valkey,idle-elasticache "no default VPC in $R"
   elif try elasticache-extended-support,elasticache-redis-to-valkey,idle-elasticache aws elasticache create-cache-cluster \
@@ -1322,15 +1599,15 @@ start_data() {
   if try custom-metrics aws cloudwatch put-metric-data --namespace "CostHoundSmoke/$SID" --metric-data "${md[@]:0:60}" &&
     try custom-metrics aws cloudwatch put-metric-data --namespace "CostHoundSmoke/$SID" --metric-data "${md[@]:60:60}"; then
     expect u1 custom-metrics "CostHoundSmoke/$SID"
-    NOTES+=("120 custom metrics in CostHoundSmoke/$SID: CloudWatch has no delete; they bill only for the hour they were put and expire after 15 months")
+    freenote "120 custom metrics in CostHoundSmoke/$SID: CloudWatch has no delete; they bill only for the hour they were put and expire after 15 months"
   fi
 }
 
 stage_data() {
   local B TB RAND BR BRA VB E1 E2 MT K LGI
   log "data: secret nobody reads, empty ECR repository"
-  maybe billable "secret cs-$SID" aws secretsmanager delete-secret --secret-id "cs-$SID" --force-delete-without-recovery
-  maybe free "ECR repository cs-$SID" aws ecr delete-repository --repository-name "cs-$SID" --force
+  maybe 1 billable "secret cs-$SID" aws secretsmanager delete-secret --secret-id "cs-$SID" --force-delete-without-recovery
+  maybe 1 free "ECR repository cs-$SID" aws ecr delete-repository --repository-name "cs-$SID" --force
   if try unused-secret aws secretsmanager create-secret --name "cs-$SID" --secret-string costhound-smoke --tags "Key=costhound-smoke,Value=$RUN" > /dev/null; then
     track 1 billable "secret cs-$SID" aws secretsmanager delete-secret --secret-id "cs-$SID" --force-delete-without-recovery -- \
       q secretsmanager describe-secret --secret-id "cs-$SID" --query '[@][?DeletedDate==null].Name'
@@ -1346,7 +1623,7 @@ stage_data() {
   RAND=$(rand 3)
   B=costhound-smoke-$SID-$RAND
   # Tagged only after its create: the proof also asks by name.
-  maybe billable "S3 bucket $B" del_bucket "$B" -- q s3api list-buckets --query "Buckets[?Name=='$B'].Name"
+  maybe 2 billable "S3 bucket $B" del_bucket "$B" -- q s3api list-buckets --query "Buckets[?Name=='$B'].Name"
   if try s3-abort-mpu,s3-versions-no-expiry mkbucket "$B"; then
     track 2 billable "S3 bucket $B" retrydel 3 20 del_bucket "$B" -- q s3api list-buckets --query "Buckets[?Name=='$B'].Name"
     aws s3api put-bucket-tagging --bucket "$B" --tagging "TagSet=[{Key=costhound-smoke,Value=$RUN}]"
@@ -1358,7 +1635,7 @@ stage_data() {
   log "data: three provisioned DynamoDB tables: idle; used at 11 write units; used, Standard-IA, at 45 write units"
   # ddb_table <name> <checks> <read units> <write units> <class> <use: 0|1>
   ddb_table() {
-    maybe billable "DynamoDB table $1" aws dynamodb delete-table --table-name "$1"
+    maybe 1 billable "DynamoDB table $1" aws dynamodb delete-table --table-name "$1"
     try "$2" aws dynamodb create-table --table-name "$1" --attribute-definitions AttributeName=k,AttributeType=S \
       --key-schema AttributeName=k,KeyType=HASH --provisioned-throughput "ReadCapacityUnits=$3,WriteCapacityUnits=$4" \
       --table-class "$5" --tags "Key=costhound-smoke,Value=$RUN" > /dev/null || return 1
@@ -1388,8 +1665,8 @@ stage_data() {
 
   log "data: AWS Backup recovery point of a 1 GiB volume that is then deleted"
   BR=cs-$SID-backup
-  maybe free "IAM role $BR" del_role "$BR" -- q iam get-role --role-name "$BR" --query Role.RoleName
-  maybe billable "AWS Backup vault cs-$SID" del_vault "cs-$SID"
+  maybe 4 free "IAM role $BR" del_role "$BR" -- q iam get-role --role-name "$BR" --query Role.RoleName
+  maybe 2 billable "AWS Backup vault cs-$SID" del_vault "cs-$SID"
   if BRA=$(try backup-orphans make_role "$BR" backup.amazonaws.com); then
     own_role "$BR"
     aws iam attach-role-policy --role-name "$BR" --policy-arn arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup
@@ -1410,7 +1687,7 @@ stage_data() {
   fi
 
   log "data: two EFS file systems at 1 MiB/s provisioned, one with no mount target, one with a mount target and no client"
-  maybe billable "EFS file system with creation token cs-$SID-a" note "efs delete-file-system --file-system-id <the FileSystemId that efs describe-file-systems --creation-token cs-$SID-a shows>"
+  maybe 2 billable "EFS file system with creation token cs-$SID-a" note "efs delete-file-system --file-system-id <the FileSystemId that efs describe-file-systems --creation-token cs-$SID-a shows>"
   if E1=$(try efs-no-mount-targets q efs create-file-system --creation-token "cs-$SID-a" --throughput-mode provisioned \
     --provisioned-throughput-in-mibps 1 --tags "Key=costhound-smoke,Value=$RUN" "Key=Name,Value=cs-$SID-a" --query FileSystemId); then
     track 2 billable "EFS file system $E1" retrydel 20 15 aws efs delete-file-system --file-system-id "$E1" -- \
@@ -1419,7 +1696,7 @@ stage_data() {
     expect u1 efs-no-mount-targets "$E1"
   fi
   [ -n "$VPC" ] || noplant idle-efs "no default VPC in $R"
-  [ -z "$VPC" ] || maybe billable "EFS file system with creation token cs-$SID-b" note "efs delete-mount-target for its mount target, then efs delete-file-system --file-system-id <the FileSystemId that efs describe-file-systems --creation-token cs-$SID-b shows>"
+  [ -z "$VPC" ] || maybe 2 billable "EFS file system with creation token cs-$SID-b" note "efs delete-mount-target for its mount target, then efs delete-file-system --file-system-id <the FileSystemId that efs describe-file-systems --creation-token cs-$SID-b shows>"
   if [ -n "$VPC" ] && E2=$(try idle-efs q efs create-file-system --creation-token "cs-$SID-b" --throughput-mode provisioned \
     --provisioned-throughput-in-mibps 1 --tags "Key=costhound-smoke,Value=$RUN" "Key=Name,Value=cs-$SID-b" --query FileSystemId); then
     track 2 billable "EFS file system $E2" retrydel 20 15 aws efs delete-file-system --file-system-id "$E2" -- \
@@ -1439,16 +1716,16 @@ stage_data() {
     # A key can't be deleted at once: it waits at least 7 days, and AWS doesn't bill a key pending deletion.
     track 1 billable "KMS key $K (not yet scheduled for deletion)" aws kms schedule-key-deletion --key-id "$K" --pending-window-in-days 7 -- \
       q kms describe-key --key-id "$K" --query "[KeyMetadata][?KeyState!='PendingDeletion'].KeyId"
-    NOTES+=("KMS key $K is pending deletion for 7 days; AWS doesn't bill keys scheduled for deletion")
+    freenote "KMS key $K is pending deletion for 7 days; AWS doesn't bill keys scheduled for deletion"
     aws kms disable-key --key-id "$K"
     expect u1 disabled-kms-key "$K"
   fi
 
   log "data: two single-Region trails logging the same management events"
   TB=costhound-smoke-$SID-$RAND-trail
-  maybe billable "S3 bucket $TB (trail logs)" del_bucket "$TB" -- q s3api list-buckets --query "Buckets[?Name=='$TB'].Name"
-  maybe billable "CloudTrail trail cs-$SID-a" aws cloudtrail delete-trail --name "cs-$SID-a"
-  maybe billable "CloudTrail trail cs-$SID-b" aws cloudtrail delete-trail --name "cs-$SID-b"
+  maybe 2 billable "S3 bucket $TB (trail logs)" del_bucket "$TB" -- q s3api list-buckets --query "Buckets[?Name=='$TB'].Name"
+  maybe 1 billable "CloudTrail trail cs-$SID-a" aws cloudtrail delete-trail --name "cs-$SID-a"
+  maybe 1 billable "CloudTrail trail cs-$SID-b" aws cloudtrail delete-trail --name "cs-$SID-b"
   if try cloudtrail-duplicate mkbucket "$TB"; then
     track 2 billable "S3 bucket $TB (trail logs)" retrydel 3 20 del_bucket "$TB" -- q s3api list-buckets --query "Buckets[?Name=='$TB'].Name"
     aws s3api put-bucket-tagging --bucket "$TB" --tagging "TagSet=[{Key=costhound-smoke,Value=$RUN}]"
@@ -1469,7 +1746,7 @@ stage_data() {
 
   log "data: log group with a few events (log-ingest)"
   LGI=/costhound-smoke/$RUN/ingest
-  maybe billable "log group $LGI" aws logs delete-log-group --log-group-name "$LGI"
+  maybe 2 billable "log group $LGI" aws logs delete-log-group --log-group-name "$LGI"
   if try log-ingest aws logs create-log-group --log-group-name "$LGI" --tags "costhound-smoke=$RUN"; then
     own_loggroup "$LGI"
     aws logs create-log-stream --log-group-name "$LGI" --log-stream-name smoke
@@ -1480,9 +1757,9 @@ stage_data() {
 
   log "data: Lightsail static IP and an 8 GB disk, both attached to nothing"
   # A static IP can't carry tags, and the tag index doesn't see Lightsail: the proof asks by name.
-  maybe billable "Lightsail static IP cs-$SID-ip" aws lightsail release-static-ip --static-ip-name "cs-$SID-ip" -- \
+  maybe 1 billable "Lightsail static IP cs-$SID-ip" aws lightsail release-static-ip --static-ip-name "cs-$SID-ip" -- \
     q lightsail get-static-ip --static-ip-name "cs-$SID-ip" --query staticIp.name
-  maybe billable "Lightsail disk cs-$SID-disk" aws lightsail delete-disk --disk-name "cs-$SID-disk" -- \
+  maybe 1 billable "Lightsail disk cs-$SID-disk" aws lightsail delete-disk --disk-name "cs-$SID-disk" -- \
     q lightsail get-disk --disk-name "cs-$SID-disk" --query disk.name
   if try lightsail-waste aws lightsail allocate-static-ip --static-ip-name "cs-$SID-ip" > /dev/null; then
     track 1 billable "Lightsail static IP cs-$SID-ip" aws lightsail release-static-ip --static-ip-name "cs-$SID-ip" -- \
@@ -1549,9 +1826,9 @@ start_rds() {
   RDS_PW=$pw
   local d
   for d in pg orph maz rr; do
-    maybe billable "RDS instance cs-$SID-$d" aws rds delete-db-instance --db-instance-identifier "cs-$SID-$d" --skip-final-snapshot --delete-automated-backups
+    maybe "$([ "$d" = pg ] && echo 2 || echo 1)" billable "RDS instance cs-$SID-$d" aws rds delete-db-instance --db-instance-identifier "cs-$SID-$d" --skip-final-snapshot --delete-automated-backups
   done
-  maybe billable "RDS snapshot cs-$SID-orph-snap" aws rds delete-db-snapshot --db-snapshot-identifier "cs-$SID-orph-snap"
+  maybe 2 billable "RDS snapshot cs-$SID-orph-snap" aws rds delete-db-snapshot --db-snapshot-identifier "cs-$SID-orph-snap"
   PGV=$(q rds describe-db-engine-versions --engine postgres --engine-version 14 --default-only --query 'DBEngineVersions[0].EngineVersion')
   if try rds-graviton,rds-extended-support,idle-rds-replica aws rds create-db-instance --db-instance-identifier "cs-$SID-pg" \
     --engine postgres --engine-version "$PGV" --db-instance-class db.t3.micro --allocated-storage 20 --storage-type gp2 \
@@ -1633,8 +1910,8 @@ start_eks() {
   local ER ERA EVPC ES1 ES2
   log "eks (started early): cluster with no nodes, in its own VPC"
   ER=cs-$SID-eks
-  maybe free "IAM role $ER" del_role "$ER" -- q iam get-role --role-name "$ER" --query Role.RoleName
-  maybe billable "EKS cluster cs-$SID" aws eks delete-cluster --name "cs-$SID"
+  maybe 4 free "IAM role $ER" del_role "$ER" -- q iam get-role --role-name "$ER" --query Role.RoleName
+  maybe 1 billable "EKS cluster cs-$SID" aws eks delete-cluster --name "cs-$SID"
   if ! ERA=$(try empty-eks-cluster make_role "$ER" eks.amazonaws.com); then return 0; fi
   own_role "$ER"
   aws iam attach-role-policy --role-name "$ER" --policy-arn arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
@@ -1671,7 +1948,7 @@ finish_eks() {
 DOMAIN=""
 start_search() {
   log "search (started early): OpenSearch 2.3 domain on one t3.small.search"
-  maybe billable "OpenSearch domain cs-$SID" aws opensearch delete-domain --domain-name "cs-$SID"
+  maybe 1 billable "OpenSearch domain cs-$SID" aws opensearch delete-domain --domain-name "cs-$SID"
   if try opensearch-extended-support,idle-opensearch aws opensearch create-domain --domain-name "cs-$SID" --engine-version OpenSearch_2.3 \
     --cluster-config InstanceType=t3.small.search,InstanceCount=1 --ebs-options EBSEnabled=true,VolumeType=gp2,VolumeSize=10 \
     --tag-list "Key=costhound-smoke,Value=$RUN" > /dev/null; then
@@ -1696,6 +1973,7 @@ scan() { # scan <u0|u1>
   "$BIN" -profile "$PROFILE" -regions "$R" -json -no-history -no-cost-explorer -usage-days "${1#u}" \
     -snapshot-age 0 -stopped-days 0 -secret-days 0 -min-log-gib 0 -min-ingest-gib 0 -min-usd 0 \
     ${LIC[@]+"${LIC[@]}"} > "$out" 2> "$out.err" || true
+  expired "$(cat "$out.err")" || true
 }
 # evaluate <scan> <last try 0|1>: 0 every planted resource seen, 3 only soft
 # ones missing, 1 a hard one missing, 2 the report is for another account.
