@@ -64,8 +64,20 @@ q() { aws "$@" --output text; }
 STOP="" CLEANED="" CLEAN_FAIL=""
 chk() { [ -z "$STOP" ] || [ -n "$CLEANED" ] || exit "$STOP"; }
 # mk <command...>: a create runs to its end even on Ctrl-C, TERM or a closed
-# terminal, so what it made is tracked and deleted.
-mk() ( trap '' INT TERM HUP; "$@" )
+# terminal, so what it made is tracked and deleted. Inside $( ) bash resets the
+# traps above to the default, and a TERM or HUP to the process group would kill
+# that shell while the create finishes, so the ID it prints would be lost: there
+# mk (and try) first make that shell ignore them too. The main shell keeps its
+# traps, and stops at the next chk.
+# It also notes when the last create ended, for the proof (see prove_clean).
+MADEFILE=/dev/null
+mk() {
+  local rc=0
+  [ "$BASH_SUBSHELL" -eq 0 ] || trap '' INT TERM HUP
+  (trap '' INT TERM HUP; "$@") || rc=$?
+  date +%s > "$MADEFILE"
+  return $rc
+}
 log() { chk; printf '\n== [%dm] %s\n' $((SECONDS / 60)) "$*"; }
 say() { printf '   %s\n' "$*" >&2; }
 
@@ -123,7 +135,8 @@ mkdir -p .e2e
 EXPECTS=.e2e/real-expect.txt SKIPS=.e2e/real-skips.txt RESULTS=.e2e/real-results.txt FIXRES=.e2e/real-fix.txt CLEANLOG=.e2e/real-cleanup.log
 # The paper trail: every resource this run tracked, and every one it was about
 # to create by name. If the script is killed outright, delete what it lists.
-UNDOFILE=.e2e/real-undo-$RUN.txt
+UNDOFILE=.e2e/real-undo-$RUN.txt MADEFILE=.e2e/real-lastmade.txt
+rm -f "$MADEFILE"
 {
   echo "# run $RUN in $R: what it created (created:) or was about to create (may exist:), with the delete command."
   echo "# Tagged ones: aws --profile $PROFILE --region $R resourcegroupstaggingapi get-resources --tag-filters Key=costhound-smoke,Values=$RUN"
@@ -148,20 +161,37 @@ soft() { chk; echo "$1|$2|$3|$4" >> "$EXPECTS"; }
 # SKIPPED with AWS's reason; any other error marks them SKIPPED (ERROR), and
 # the run fails. Either way nothing half-made is kept: each resource is
 # tracked for cleanup the moment it exists.
-refused() {
+# shut_out: the account can't use this service or call here at all.
+shut_out() {
   case "$1" in
     # The account's plan says no, whatever the error code.
     *"not eligible"* | *"Free Tier"* | *"free tier"* | *"Free plan"* | *"free plan"* | *"paid plan"* | *"account plan"*) return 0 ;;
     # A bad request is the script's mistake: an error, never a skip.
     *ValidationException* | *InvalidParameter* | *"Invalid type for parameter"* | *"Unknown parameter"* | *"Parameter validation"* | \
       *MalformedPolicy* | *InvalidInput* | *SerializationException* | *InvalidRequest*) return 1 ;;
-    *AccessDenied* | *UnauthorizedOperation* | *"not authorized"* | *"explicit deny"* | *OptInRequired* | *SubscriptionRequired* | \
-      *LimitExceeded* | *QuotaExceeded* | *"quota exceeded"* | *UnsupportedOperation* | *"in your requested Availability Zone"* | \
-      *"not available in this region"* | *"not supported in this region"* | *"is not enabled"*) return 0 ;;
+    # The Free plan refuses a paid-only service, and the account's guardrails
+    # refuse other regions, with a service control policy (an AccessDenied or
+    # UnauthorizedOperation that says so). Any other denial (a missing IAM
+    # permission, a role the script passed wrong) is an error.
+    *"service control polic"*) return 0 ;;
+    *AccessDenied* | *UnauthorizedOperation* | *"not authorized"* | *"explicit deny"*) return 1 ;;
+    *OptInRequired* | *SubscriptionRequired* | *"not available in this region"* | *"not supported in this region"* | *"is not enabled"*) return 0 ;;
+  esac
+  return 1
+}
+# refused: the plan, a quota or the region says no; anything else is an error.
+refused() {
+  shut_out "$1" && return 0
+  case "$1" in
+    *ValidationException* | *InvalidParameter* | *"Invalid type for parameter"* | *"Unknown parameter"* | *"Parameter validation"* | \
+      *MalformedPolicy* | *InvalidInput* | *SerializationException* | *InvalidRequest* | \
+      *AccessDenied* | *UnauthorizedOperation* | *"not authorized"* | *"explicit deny"*) return 1 ;;
+    *LimitExceeded* | *QuotaExceeded* | *"quota exceeded"* | *UnsupportedOperation* | *"in your requested Availability Zone"*) return 0 ;;
   esac
   return 1
 }
 try() { # try <checks> <command...>: the command's stdout passes through
+  [ "$BASH_SUBSHELL" -eq 0 ] || trap '' INT TERM HUP # inside $( ): see mk
   local checks=$1 err out rc=0
   shift
   chk
@@ -468,7 +498,7 @@ tag_index_left() {
       --tag-filters "Key=costhound-smoke,Values=$RUN" --query 'ResourceTagMappingList[].ResourceARN' --output text 2>&1 < /dev/null) || rc=$?
     if [ $rc -ne 0 ]; then
       out=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)
-      if [ "$reg" != "$R" ] && refused "$out"; then
+      if [ "$reg" != "$R" ] && shut_out "$out"; then
         echo "tag index in $reg refused (the Route 53 checks by name cover it): $out" >> "$CLEANLOG"
       else
         printf 'COULD NOT CHECK the tag index in %s: %s\n' "$reg" "$out" >&2
@@ -479,12 +509,25 @@ tag_index_left() {
     printf '%s\n' "$out" | tr -s '[:blank:]' '\n' | grep -v '^None$' | grep . >> "$arns" || true
   done
   python3 - "$1" "$arns" << 'PY'
-import re, sys
+import re, shlex, sys
 cli = {"elb": "elasticloadbalancing", "elbv2": "elasticloadbalancing", "s3api": "s3", "efs": "elasticfilesystem", "opensearch": "es"}
+# Only the exact IDs and names a tracked or by-name probe asks about count:
+# the values of its flags (not --query, --scope and the like) and the names a
+# --query compares with ==. Never a word of a label.
+skip = {"--query", "--output", "--scope", "--max-items", "--status", "--region", "--profile",
+        "--filters", "--filter", "--owners", "--owner-ids", "--policy-arn"}
 known = set()
 for l in open(sys.argv[1]):
-    svc, _, tok = l.rstrip("\n").partition("\t")
-    known.add((cli.get(svc, svc), tok))
+    svc, _, cmd = l.rstrip("\n").partition("\t")
+    svc = cli.get(svc, svc)
+    try:
+        w = shlex.split(cmd)
+    except ValueError:
+        w = cmd.split()
+    vals = [w[i + 1] for i in range(len(w) - 1) if re.fullmatch(r"--[a-z0-9-]+", w[i]) and w[i] not in skip
+            and not w[i + 1].startswith(("-", "<")) and w[i + 1] != "aws"]
+    vals += [v.rstrip(".") for v in re.findall(r"==\s*'([^']+)'", " ".join(w))]
+    known |= {(svc, v) for v in vals if len(v) > 2}
 swept = {"instance", "volume", "snapshot", "elastic-ip", "natgateway", "vpc-endpoint", "image"}
 for arn in sorted({l.strip() for l in open(sys.argv[2]) if l.strip()}):
     p = arn.split(":", 5)
@@ -513,7 +556,7 @@ PY
 # A check that fails proves nothing: it is reported as COULD NOT CHECK, never
 # read as clean.
 prove_clean() {
-  local e cls label h p out rc bill=0 unk=0 seen=" " known w lw t left tries
+  local e cls label h p out rc bill=0 unk=0 seen=" " known w left tries fresh
   local -A ran=()
   cl ""
   cl "== [$((SECONDS / 60))m] proof: asking AWS whether anything from $RUN is still there"
@@ -521,8 +564,7 @@ prove_clean() {
   for e in ${PROBES[@]+"${PROBES[@]}"} ${NPROBES[@]+"${NPROBES[@]}"}; do
     IFS=$'\t' read -r cls label h p <<< "$e"
     read -r -a w <<< "$p"
-    read -r -a lw <<< "$label"
-    for t in "${lw[@]}" "${w[@]}"; do printf '%s\t%s\n' "${w[1]:-}" "$t"; done >> "$known"
+    printf '%s\t%s\n' "${w[1]:-}" "$p" >> "$known"
   done
   for e in ${PROBES[@]+"${PROBES[@]}"}; do
     IFS=$'\t' read -r cls label h p <<< "$e"
@@ -568,7 +610,7 @@ prove_clean() {
         ;;
       2)
         # The account can't even read this kind of resource: the run can't have made one.
-        if refused "$out"; then
+        if shut_out "$out"; then
           echo "check by name refused, so nothing was made: $label: $out" >> "$CLEANLOG"
           continue
         fi
@@ -606,11 +648,21 @@ AMI|ec2 deregister-image --image-id|ec2 describe-images --owners self --filters 
 EOF
   # Everything else with the run's tag. The index can lag a delete by a
   # minute or two, so an ARN must still be there on a second and third ask.
+  # It can lag a create too: when the last create ended less than 2 minutes
+  # ago (a stopped run), an empty first answer is asked again once it is older.
+  fresh=$(($(date +%s) - $(cat "$MADEFILE" 2> /dev/null || echo 0)))
   for tries in 1 2 3; do
     rc=0
     left=$(tag_index_left "$known" 2>> "$CLEANLOG") || rc=$?
-    [ -n "$left" ] && [ "$tries" -lt 3 ] || break
-    sleep "${SMOKE_TAG_WAIT:-60}"
+    [ "$tries" -lt 3 ] || break
+    if [ -n "$left" ]; then
+      sleep "${SMOKE_TAG_WAIT:-60}"
+    elif [ "$tries" -eq 1 ] && [ "$fresh" -lt 120 ]; then
+      echo "the last create ended $fresh s ago: asking the tag index again in $((120 - fresh)) s" >> "$CLEANLOG"
+      sleep "${SMOKE_TAG_WAIT:-$((120 - fresh))}"
+    else
+      break
+    fi
   done
   if [ $rc -eq 2 ]; then
     unk=$((unk + 1))
@@ -1110,34 +1162,56 @@ invoke() { # invoke <function> <times>: asynchronous calls, eight at a time
 }
 # lambda_until <function> <metric> <at least> <since, epoch s> <minutes>: polls
 # the function's CloudWatch sum (every SMOKE_POLL seconds, 30 by default)
-# until it reaches the number.
+# until it reaches the number. It leaves the last sum in LAMBDA_N, and in
+# LAMBDA_ERR what CloudWatch said when the last ask failed.
+LAMBDA_N=0 LAMBDA_ERR=""
 lambda_until() {
-  local n=0 end=$((SECONDS + $5 * 60))
+  local n=0 end=$((SECONDS + $5 * 60)) err
+  err=$(mktemp)
   while :; do
     chk
+    LAMBDA_ERR=""
     n=$(q cloudwatch get-metric-statistics --namespace AWS/Lambda --metric-name "$2" --dimensions "Name=FunctionName,Value=$1" \
-      --start-time "$4" --end-time "$(($(date +%s) + 60))" --period 60 --statistics Sum --query 'sum(Datapoints[].Sum)' 2> /dev/null) || n=0
+      --start-time "$4" --end-time "$(($(date +%s) + 60))" --period 60 --statistics Sum --query 'sum(Datapoints[].Sum)' 2> "$err") ||
+      { LAMBDA_ERR=$(tr '\n' ' ' < "$err" | cut -c1-300); n=0; }
     n=${n%%.*}
     case "$n" in '' | *[!0-9]*) n=0 ;; esac
+    LAMBDA_N=$n
     if [ "$n" -ge "$3" ]; then
+      rm -f "$err"
       say "$1: $n $2 so far"
       return 0
     fi
     [ "$SECONDS" -lt "$end" ] || break
     sleep "${SMOKE_POLL:-30}"
   done
-  echo "$1: only $n $2 after $5 minutes (needs $3); the account runs only a few Lambda calls at once" >&2
+  rm -f "$err"
+  if [ -n "$LAMBDA_ERR" ]; then
+    echo "$1: CloudWatch didn't answer: $LAMBDA_ERR" >&2
+  else
+    echo "$1: only $n $2 after $5 minutes (needs $3); the account runs only a few Lambda calls at once" >&2
+  fi
   return 1
 }
 LAMBDA_F2="" LAMBDA_T=0
 finish_compute() {
-  local left
+  local left conc
   [ -n "$LAMBDA_F2" ] || return 0
   left=$((40 - ($(date +%s) - LAMBDA_T) / 60))
   [ "$left" -gt 1 ] || left=1
-  log "compute: waiting until $LAMBDA_F2 has failed 120 times (five calls at a time; at most $left more minutes)"
-  if try lambda-errors lambda_until "$LAMBDA_F2" Errors 120 $((LAMBDA_T - 120)) "$left"; then
+  conc=$(q lambda get-account-settings --query AccountLimit.ConcurrentExecutions 2> /dev/null) || conc="?"
+  log "compute: waiting until $LAMBDA_F2 has failed 120 times ($conc calls at a time; at most $left more minutes)"
+  if lambda_until "$LAMBDA_F2" Errors 120 $((LAMBDA_T - 120)) "$left" 2> /dev/null; then
     expect u1 lambda-errors "$LAMBDA_F2"
+  elif [ -n "$LAMBDA_ERR" ]; then
+    # CloudWatch itself refused or failed: that is not the account's pace.
+    echo "error|lambda-errors|CloudWatch: $LAMBDA_ERR" >> "$SKIPS"
+    say "SKIPPED (ERROR, fails the run): lambda-errors: CloudWatch: $LAMBDA_ERR"
+  else
+    # The account's few concurrent calls, and AWS backing off throttled
+    # asynchronous calls for up to 5 minutes, set the pace: a shortfall at the
+    # cap is the account's limit, not a costhound failure.
+    noplant lambda-errors "account Lambda concurrency $conc: only $LAMBDA_N of 120 errors in 40 min"
   fi
 }
 
