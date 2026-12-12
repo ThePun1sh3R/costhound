@@ -57,6 +57,9 @@ func TestRoleTemplateMatchesPolicy(t *testing.T) {
 		if a == "apigateway:GET" {
 			continue // API Gateway's one read action: scoped to REST APIs and stages (TestAPIGatewayReadIsScopedToStages)
 		}
+		if a == "bedrock-agentcore:GatewayListResourcesForWebACL" {
+			continue // a List action (Service Authorization Reference): AgentCore Gateways that use a web ACL
+		}
 		if !strings.Contains(a, ":Describe") && !strings.Contains(a, ":List") && !strings.Contains(a, ":Get") && !strings.Contains(a, ":BatchGet") {
 			t.Errorf("%s is not a read-only action", a)
 		}
