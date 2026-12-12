@@ -17,6 +17,9 @@
 # Which checks each stage proves, and why the others can't be proven on a real
 # account: docs/aws-real-coverage.md. Build first: make build.
 set -euo pipefail
+# A closed stdout (a pipe whose reader quit) must not kill the script before
+# its cleanup: writes then just fail.
+trap '' PIPE
 cd "$(dirname "$0")/.."
 
 usage() { sed -n '/^# Usage:/,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
@@ -55,18 +58,39 @@ unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOK
 export AWS_PROFILE=$PROFILE AWS_REGION=$R AWS_DEFAULT_REGION=$R AWS_PAGER=""
 aws() { command aws --profile "$PROFILE" --region "$R" "$@"; }
 q() { aws "$@" --output text; }
-log() { printf '\n== [%dm] %s\n' $((SECONDS / 60)) "$*"; }
+# Ctrl-C, TERM and a closed terminal (HUP) only set STOP; the run stops at the
+# next safe point (chk), so a resource that was just created is tracked before
+# the cleanup starts. In the cleanup chk does nothing: it runs to the end.
+STOP="" CLEANED="" CLEAN_FAIL=""
+chk() { [ -z "$STOP" ] || [ -n "$CLEANED" ] || exit "$STOP"; }
+# mk <command...>: a create runs to its end even on Ctrl-C, TERM or a closed
+# terminal, so what it made is tracked and deleted.
+mk() ( trap '' INT TERM HUP; "$@" )
+log() { chk; printf '\n== [%dm] %s\n' $((SECONDS / 60)) "$*"; }
 say() { printf '   %s\n' "$*" >&2; }
 
 # stage | $/hour while it is up | one-off $ | minutes when run alone | what it plants
 # (AWS list prices in eu-north-1; the Free plan's credits pay them.)
 STAGE_TABLE='core|0.09|0|20|stopped t3.micro, a t2.micro try, 1 GiB disk, snapshot, Elastic IP, log group, ALB, NAT gateway; the fix bundle when the signing key is here
 network|0.17|0|35|own VPC: STS (3 zones), KMS and S3 interface endpoints, private NAT gateway, 2 internal Classic LBs, a t3.micro, 2 flow logs; WAF web ACL; Route 53 health check and hosted zone
-compute|0.07|0.30|35|t3.micro with gp2 root, io1 and gp3 data disks, detailed monitoring; Auto Scaling group of one t3.micro; 2 Lambda functions called 310 times; Fargate task; AMI
+compute|0.07|0.30|55|t3.micro with gp2 root, io1 and gp3 data disks, detailed monitoring; Auto Scaling group of one t3.micro; 2 Lambda functions called 310 times (at a concurrency of 5 the failing one runs about 20 minutes); Fargate task; AMI
 data|0.12|0.05|40|secret, ECR repo, 2 buckets, 3 DynamoDB tables, AWS Backup of a deleted disk, 2 EFS, disabled KMS key, 2 trails, API cache, 120 custom metrics, Redis node, Lightsail IP and disk
 rds|0.10|0|60|PostgreSQL 14 db.t3.micro and a read replica, a db.t4g.micro snapshot then deleted, Multi-AZ db.t4g.micro
 eks|0.10|0|35|EKS cluster with no nodes in its own VPC
 search|0.09|0|55|OpenSearch 2.3 domain on one t3.small.search'
+
+# stage | checks it must find | soft checks (CloudWatch may be late). The
+# summary counts these: SMOKE PASS needs every must-find of the chosen stages.
+STAGE_CHECKS='core|stopped-instance unattached-ebs old-snapshots idle-ip log-retention idle-load-balancer nat-no-s3-endpoint nat-no-routes|
+network|paid-s3-endpoint idle-classic-lb flow-logs-duplicate waf-unused-web-acl r53-unused-health-check empty-hosted-zone|endpoint-extra-zones idle-endpoint idle-nat quiet-classic-lb
+compute|ec2-graviton gp2-to-gp3 public-ipv4-in-use ec2-detailed-monitoring piops-to-gp3 spot-candidate-nonprod lambda-timeouts lambda-errors lambda-x86 fargate-x86 unused-ami|idle-ec2 idle-attached-ebs
+data|custom-metrics unused-secret ecr-cleanup s3-abort-mpu s3-versions-no-expiry dynamodb-no-autoscaling backup-orphans efs-no-mount-targets disabled-kms-key cloudtrail-duplicate log-ingest lightsail-waste api-cache-unused elasticache-extended-support elasticache-redis-to-valkey|idle-dynamodb dynamodb-table-class idle-efs idle-elasticache
+rds|rds-graviton rds-extended-support rds-orphan-snapshot rds-multiaz-nonprod|idle-rds idle-rds-replica
+eks|empty-eks-cluster|
+search|opensearch-extended-support|idle-opensearch'
+stage_list() { # every check a stage plants, comma-separated
+  awk -F'|' -v s="$1" '$1 == s { gsub(/ /, ",", $2); gsub(/ /, ",", $3); print $2 ($3 == "" ? "" : "," $3) }' <<< "$STAGE_CHECKS"
+}
 
 print_plan() {
   log "plan: stages $STAGES in $R"
@@ -74,9 +98,9 @@ print_plan() {
     BEGIN { printf "   %-8s %7s %8s %5s  %s\n", "stage", "$/hour", "one-off", "min", "what it plants" }
     index(sel, "," $1 ",") { printf "   %-8s %7.2f %8.2f %5d  %s\n", $1, $2, $3, $4, $5; r += $2; o += $3; if ($4 > m) m = $4; n++ }
     END {
-      t = m + 3 * (n - 1)
+      t = m + 5 * (n - 1)
       printf "\n   estimate: about %d minutes and about $%.2f at list price;", t, r * t / 60 + o
-      printf " at most about $%.2f if every wait and retry runs to its limit\n", r * t * 1.8 / 60 + o
+      printf " typical worst case about $%.2f (every wait runs long)\n", r * t * 1.8 / 60 + o
     }' <<< "$STAGE_TABLE"
   echo "   Slow stages (rds, eks, search) are created first and waited for last, so they overlap."
   echo "   A hosted zone deleted within 12 hours is free; the Lambda calls usually fit in the Lambda free tier."
@@ -97,20 +121,27 @@ fi
 
 mkdir -p .e2e
 EXPECTS=.e2e/real-expect.txt SKIPS=.e2e/real-skips.txt RESULTS=.e2e/real-results.txt FIXRES=.e2e/real-fix.txt CLEANLOG=.e2e/real-cleanup.log
+# The paper trail: every resource this run tracked, and every one it was about
+# to create by name. If the script is killed outright, delete what it lists.
+UNDOFILE=.e2e/real-undo-$RUN.txt
+{
+  echo "# run $RUN in $R: what it created (created:) or was about to create (may exist:), with the delete command."
+  echo "# Tagged ones: aws --profile $PROFILE --region $R resourcegroupstaggingapi get-resources --tag-filters Key=costhound-smoke,Values=$RUN"
+} > "$UNDOFILE"
 : > "$EXPECTS"
 : > "$SKIPS"
 : > "$RESULTS"
 : > "$FIXRES"
 : > "$CLEANLOG"
-rm -f .e2e/real-seen-u0.txt .e2e/real-seen-u1.txt
+rm -f .e2e/real-seen-u0.txt .e2e/real-seen-u1.txt .e2e/real-report-u0.json .e2e/real-report-u1.json
 # expect <u0|u1> <check[,another]> <needle>: that scan must show it.
 # soft <scan> <check> <needle> <why>: reported as NOT SEEN, not failed, when
 # CloudWatch hasn't published what the check needs yet.
 # u0 scans with -usage-days 0 (the idle checks judge minutes-old resources),
 # u1 with -usage-days 1 (fresh resources are too young for the idle checks,
 # so the checks they would take over are judged).
-expect() { echo "$1|$2|$3|" >> "$EXPECTS"; }
-soft() { echo "$1|$2|$3|$4" >> "$EXPECTS"; }
+expect() { chk; echo "$1|$2|$3|" >> "$EXPECTS"; }
+soft() { chk; echo "$1|$2|$3|$4" >> "$EXPECTS"; }
 
 # ---- create steps that the account may refuse
 # A refusal by the account's plan, a quota or the region marks the checks
@@ -119,17 +150,27 @@ soft() { echo "$1|$2|$3|$4" >> "$EXPECTS"; }
 # tracked for cleanup the moment it exists.
 refused() {
   case "$1" in
-    *AccessDenied* | *UnauthorizedOperation* | *"not authorized"* | *"explicit deny"* | *OptInRequired* | \
-      *SubscriptionRequired* | *"not eligible"* | *"Free Tier"* | *"free tier"* | *"Free plan"* | *"free plan"* | \
-      *"not supported"* | *Unsupported* | *"not available"* | *LimitExceeded* | *QuotaExceeded* | *"is not enabled"*) return 0 ;;
+    # The account's plan says no, whatever the error code.
+    *"not eligible"* | *"Free Tier"* | *"free tier"* | *"Free plan"* | *"free plan"* | *"paid plan"* | *"account plan"*) return 0 ;;
+    # A bad request is the script's mistake: an error, never a skip.
+    *ValidationException* | *InvalidParameter* | *"Invalid type for parameter"* | *"Unknown parameter"* | *"Parameter validation"* | \
+      *MalformedPolicy* | *InvalidInput* | *SerializationException* | *InvalidRequest*) return 1 ;;
+    *AccessDenied* | *UnauthorizedOperation* | *"not authorized"* | *"explicit deny"* | *OptInRequired* | *SubscriptionRequired* | \
+      *LimitExceeded* | *QuotaExceeded* | *"quota exceeded"* | *UnsupportedOperation* | *"in your requested Availability Zone"* | \
+      *"not available in this region"* | *"not supported in this region"* | *"is not enabled"*) return 0 ;;
   esac
   return 1
 }
 try() { # try <checks> <command...>: the command's stdout passes through
   local checks=$1 err out rc=0
   shift
+  chk
   err=$(mktemp)
-  "$@" 2> "$err" || rc=$?
+  case " $* " in
+    *" create-"* | *" run-instances "* | *" allocate-"* | *" register-image "* | *" start-backup-job "* | \
+      *" mkbucket "* | *" make_role "* | *" flowlog "*) mk "$@" 2> "$err" || rc=$? ;;
+    *) "$@" 2> "$err" || rc=$? ;;
+  esac
   if [ $rc -eq 0 ]; then rm -f "$err"; return 0; fi
   out=$(tr '\n' ' ' < "$err" | cut -c1-400)
   rm -f "$err"
@@ -143,13 +184,33 @@ try() { # try <checks> <command...>: the command's stdout passes through
   return 1
 }
 noplant() { echo "plan|$1|$2" >> "$SKIPS"; say "SKIPPED: $1: $2"; }
-retry() { # retry <tries> <seconds> <command...>
-  local n=$1 s=$2 i
+exists_err() {
+  case "$1" in *AlreadyExists* | *"already exist"* | *"Already exist"* | *ResourceInUse* | *ResourceConflict*) return 0 ;; esac
+  return 1
+}
+# retry <tries> <seconds> <lookup...> -- <create...>: retries a create while
+# IAM spreads a new role. When a later try hears "already exists", an earlier
+# one went through and only its answer was lost: the lookup finds the resource
+# by its run name and prints what the create would have printed.
+retry() {
+  local n=$1 s=$2 i err look=()
   shift 2
+  while [ "$1" != -- ]; do look+=("$1"); shift; done
+  shift
+  err=$(mktemp)
   for ((i = 1; i <= n; i++)); do
-    "$@" && return 0
-    [ "$i" -lt "$n" ] && sleep "$s"
+    chk
+    if "$@" 2> "$err"; then rm -f "$err"; return 0; fi
+    if [ "$i" -gt 1 ] && exists_err "$(cat "$err")"; then
+      rm -f "$err"
+      echo "# a create's answer was lost and a retry heard \"already exists\": found by its name with: ${look[*]}" >> "$UNDOFILE"
+      "${look[@]}"
+      return
+    fi
+    if [ "$i" -lt "$n" ]; then sleep "$s"; fi
   done
+  cat "$err" >&2
+  rm -f "$err"
   return 1
 }
 is_gone() {
@@ -172,6 +233,7 @@ waitfor() { # waitfor <minutes> <answer> <command...>: polls every 15 s
   end=$((SECONDS + mins * 60))
   shift 2
   while [ "$SECONDS" -lt "$end" ]; do
+    chk
     if got=$("$@" 2>&1); then
       [ "$got" = "$want" ] && return 0
       case "$got" in *[Ff]ailed* | *FAILED* | *ABORTED* | *incompatible*) echo "$*: $got" >&2; return 1 ;; esac
@@ -191,7 +253,7 @@ waitfor() { # waitfor <minutes> <answer> <command...>: polls every 15 s
 # used (2), subnets and VPCs (3), IAM roles (4). A wait (1w, 2w, 3w) belongs
 # to the delete added just before it, and is skipped when that delete failed:
 # the proof then reports the resource at once instead of after the wait.
-UNDO=() PROBES=() NOTES=() LASTDEL=0 FAILED=" "
+UNDO=() PROBES=() NPROBES=() NOTES=() LASTDEL=0 FAILED=" "
 qcmd() { printf '%q ' "$@"; }
 undo() {
   local ph=$1
@@ -209,12 +271,29 @@ after() { # after <delete's index> <wait...>
   "$@"
 }
 track() {
-  local ph=$1 cls=$2 label=$3 del=()
+  local ph=$1 cls=$2 label=$3 del=() h
   shift 3
   while [ $# -gt 0 ] && [ "$1" != -- ]; do del+=("$1"); shift; done
   shift
   undo "$ph" "${del[@]}"
-  PROBES+=("$cls"$'\t'"$label"$'\t'"$(hint "${del[@]}")"$'\t'"$(qcmd "$@")")
+  h=$(hint "${del[@]}")
+  printf 'created: %s\t%s\n' "$label" "$h" >> "$UNDOFILE"
+  PROBES+=("$cls"$'\t'"$label"$'\t'"$h"$'\t'"$(qcmd "$@")")
+}
+# maybe <billable|free> <label> <delete command...> [-- <probe...>]: written to
+# the paper trail BEFORE a create whose name is known, so a run killed between
+# the create and its track still names it. With a probe, the proof also asks
+# AWS by name, for what the tag index can't show: S3 buckets and Route 53
+# (tagged only after their create), Lightsail, IAM.
+maybe() {
+  local cls=$1 label=$2 del=() h
+  shift 2
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do del+=("$1"); shift; done
+  h=$(hint "${del[@]}")
+  printf 'may exist: %s\t%s\n' "$label" "$h" >> "$UNDOFILE"
+  [ $# -gt 0 ] || return 0
+  shift
+  NPROBES+=("$cls"$'\t'"$label"$'\t'"$h"$'\t'"$(qcmd "$@")")
 }
 # shellcheck disable=SC2016 # del_waf's $(...) is for the person who pastes it
 hint() { # the delete command as a person pastes it
@@ -227,6 +306,7 @@ hint() { # the delete command as a person pastes it
     del_waf) printf '%s wafv2 delete-web-acl --scope REGIONAL --name %s --id %s --lock-token "$(%s wafv2 get-web-acl --scope REGIONAL --name %s --id %s --query LockToken --output text)"' "$a" "$2" "$3" "$a" "$2" "$3" ;;
     del_vault) printf '%s backup delete-recovery-point for each point in vault %s, then %s backup delete-backup-vault --backup-vault-name %s' "$a" "$2" "$a" "$2" ;;
     del_taskdef) printf '%s ecs deregister-task-definition --task-definition %s; %s ecs delete-task-definitions --task-definitions %s' "$a" "$2" "$a" "$2" ;;
+    note) printf '%s %s' "$a" "$2" ;; # note <the rest of the command, as text>
     *) qcmd "$@" ;;
   esac
 }
@@ -269,7 +349,7 @@ del_role() {
 del_bucket() { # every object version and delete marker, then the bucket
   local k v
   while IFS=$'\t' read -r k v; do
-    [ -n "$k" ] && [ "$k" != None ] && aws s3api delete-object --bucket "$1" --key "$k" --version-id "$v" > /dev/null
+    [ -n "$k" ] && [ "$k" != None ] && aws s3api delete-object --bucket "$1" --key "$k" --version-id "$v" < /dev/null > /dev/null
   done < <(q s3api list-object-versions --bucket "$1" --query '[Versions[], DeleteMarkers[]][][].[Key, VersionId]')
   aws s3api delete-bucket --bucket "$1"
 }
@@ -285,6 +365,11 @@ del_vault() {
   done
   retrydel 30 10 aws backup delete-backup-vault --backup-vault-name "$1"
 }
+stop_backup_job() { # a job that has finished can't be stopped, and needn't be
+  local st
+  st=$(q backup describe-backup-job --backup-job-id "$1" --query State) || return 1
+  case "$st" in CREATED | PENDING | RUNNING) aws backup stop-backup-job --backup-job-id "$1" ;; esac
+}
 del_taskdef() {
   aws ecs deregister-task-definition --task-definition "$1" > /dev/null
   aws ecs delete-task-definitions --task-definitions "$1" > /dev/null
@@ -293,6 +378,7 @@ own_instance() {
   track 1 billable "instance $1" aws ec2 terminate-instances --instance-ids "$1" -- \
     q ec2 describe-instances --instance-ids "$1" --query "Reservations[].Instances[?State.Name!='terminated'].InstanceId"
   undo 1w aws ec2 wait instance-terminated --instance-ids "$1"
+  chk
 }
 own_volume() {
   track 2 billable "EBS volume $1" retrydel 12 10 aws ec2 delete-volume --volume-id "$1" -- \
@@ -341,51 +427,154 @@ make_role() { # make_role <name> <service principal>: prints the role ARN
 }
 rand() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 
-CLEANED="" CLEAN_FAIL=""
+# cl <line>: the cleanup's output goes to its log first, then to the screen
+# when anyone still reads it (a closed pipe or terminal can't stop it).
+cl() { printf '%s\n' "$*" >> "$CLEANLOG"; printf '%s\n' "$*" 2> /dev/null || true; }
 cleanup() {
   [ -z "$CLEANED" ] || return 0
   CLEANED=1
-  trap 'echo "   cleanup is still running: let it finish" >&2' INT TERM
+  # Nothing may stop the deletes half-way: Ctrl-C, TERM and a closed terminal
+  # are ignored until the proof is done, and the aws calls inherit that.
+  trap '' INT TERM HUP
   set +e
-  log "cleanup: deleting everything run $RUN created (commands and answers in $CLEANLOG)"
+  cl ""
+  cl "== [$((SECONDS / 60))m] cleanup: deleting everything run $RUN created; Ctrl-C can't stop it (commands and answers: $CLEANLOG)"
   local ph i e
   for ph in 1 1w 2 2w 3 3w 4; do
     for ((i = ${#UNDO[@]} - 1; i >= 0; i--)); do
       e=${UNDO[i]}
       [ "${e%% *}" = "$ph" ] || continue
       echo "+ ${e#* }" >> "$CLEANLOG"
-      if ! eval "${e#* }" >> "$CLEANLOG" 2>&1; then
+      if ! eval "${e#* }" < /dev/null >> "$CLEANLOG" 2>&1; then
         FAILED+="$i "
-        say "a cleanup step failed (the proof below says whether anything is left): ${e#* }"
+        cl "   a cleanup step failed (the proof below says whether anything is left): ${e#* }"
       fi
     done
   done
   prove_clean
 }
-# Asks AWS about every resource the run made: a check that fails proves
-# nothing, so it is reported as COULD NOT CHECK, never read as clean.
+# tag_index_left <known file>: every ARN the tag index holds for this run, here
+# and in us-east-1 (Route 53 lives there), that no tracked resource accounts
+# for. EC2's own sweep judges instances, disks, snapshots, IPs, NAT gateways,
+# endpoints and AMIs by state; Lightsail is probed by name. Returns 2 when the
+# run's region could not be asked.
+tag_index_left() {
+  local reg out rc arns ret=0
+  arns=$(mktemp)
+  for reg in "$R" us-east-1; do
+    if [ "$reg" = us-east-1 ] && [ "$R" = us-east-1 ]; then continue; fi
+    rc=0
+    out=$(command aws --profile "$PROFILE" --region "$reg" resourcegroupstaggingapi get-resources \
+      --tag-filters "Key=costhound-smoke,Values=$RUN" --query 'ResourceTagMappingList[].ResourceARN' --output text 2>&1 < /dev/null) || rc=$?
+    if [ $rc -ne 0 ]; then
+      out=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)
+      if [ "$reg" != "$R" ] && refused "$out"; then
+        echo "tag index in $reg refused (the Route 53 checks by name cover it): $out" >> "$CLEANLOG"
+      else
+        printf 'COULD NOT CHECK the tag index in %s: %s\n' "$reg" "$out" >&2
+        ret=2
+      fi
+      continue
+    fi
+    printf '%s\n' "$out" | tr -s '[:blank:]' '\n' | grep -v '^None$' | grep . >> "$arns" || true
+  done
+  python3 - "$1" "$arns" << 'PY'
+import re, sys
+cli = {"elb": "elasticloadbalancing", "elbv2": "elasticloadbalancing", "s3api": "s3", "efs": "elasticfilesystem", "opensearch": "es"}
+known = set()
+for l in open(sys.argv[1]):
+    svc, _, tok = l.rstrip("\n").partition("\t")
+    known.add((cli.get(svc, svc), tok))
+swept = {"instance", "volume", "snapshot", "elastic-ip", "natgateway", "vpc-endpoint", "image"}
+for arn in sorted({l.strip() for l in open(sys.argv[2]) if l.strip()}):
+    p = arn.split(":", 5)
+    if len(p) < 6:
+        print(arn)
+        continue
+    svc, res = p[2], p[5]
+    if svc == "lightsail" or svc == "ec2" and re.split(r"[/:]", res)[0] in swept:
+        continue
+    cands = {arn, res}
+    m = re.match(r"/?[^/:]*[/:](.*)", res)
+    if m:
+        rest = m.group(1)
+        cands |= {rest, re.sub(r":\*$", "", rest)} | set(re.split(r"[/:]", rest))
+    if svc == "secretsmanager":
+        cands.add(re.sub(r"-[A-Za-z0-9]{6}$", "", res.split(":")[-1]))
+    if not any((svc, c) in known for c in cands if c):
+        print(arn)
+PY
+  rm -f "$arns"
+  return $ret
+}
+# Asks AWS about everything the run made, three ways: each tracked resource by
+# its ID; by name what the tag index can't show (IAM, Lightsail, and Route 53
+# and S3 before their tags are on); and everything that carries the run's tag.
+# A check that fails proves nothing: it is reported as COULD NOT CHECK, never
+# read as clean.
 prove_clean() {
-  local e cls label h p out rc bill=0 unk=0 seen=" "
-  log "proof: asking AWS whether anything from $RUN is still there"
+  local e cls label h p out rc bill=0 unk=0 seen=" " known w lw t left tries
+  local -A ran=()
+  cl ""
+  cl "== [$((SECONDS / 60))m] proof: asking AWS whether anything from $RUN is still there"
+  known=$(mktemp)
+  for e in ${PROBES[@]+"${PROBES[@]}"} ${NPROBES[@]+"${NPROBES[@]}"}; do
+    IFS=$'\t' read -r cls label h p <<< "$e"
+    read -r -a w <<< "$p"
+    read -r -a lw <<< "$label"
+    for t in "${lw[@]}" "${w[@]}"; do printf '%s\t%s\n' "${w[1]:-}" "$t"; done >> "$known"
+  done
   for e in ${PROBES[@]+"${PROBES[@]}"}; do
     IFS=$'\t' read -r cls label h p <<< "$e"
+    ran[$p]=1
     rc=0
-    out=$(eval "still_there $p") || rc=$?
+    out=$(eval "still_there $p" < /dev/null) || rc=$?
     case $rc in
       0)
         seen+="$out "
         if [ "$cls" = billable ]; then
           bill=$((bill + 1))
-          echo "LEFT BEHIND (billable): $label ($out). Delete it with:"
+          cl "LEFT BEHIND (billable): $label ($out). Delete it with:"
         else
-          echo "left behind (free, costs nothing): $label ($out). Delete it with:"
+          cl "left behind (free, costs nothing): $label ($out). Delete it with:"
         fi
-        echo "    $h"
+        cl "    $h"
         ;;
       2)
         unk=$((unk + 1))
-        echo "COULD NOT CHECK: $label: $out. If it is still there, delete it with:"
-        echo "    $h"
+        cl "COULD NOT CHECK: $label: $out. If it is still there, delete it with:"
+        cl "    $h"
+        ;;
+    esac
+  done
+  # By name: what a create may have made while its answer was lost.
+  for e in ${NPROBES[@]+"${NPROBES[@]}"}; do
+    IFS=$'\t' read -r cls label h p <<< "$e"
+    [ -z "${ran[$p]:-}" ] || continue
+    ran[$p]=1
+    rc=0
+    out=$(eval "still_there $p" < /dev/null) || rc=$?
+    case $rc in
+      0)
+        case "$seen" in *" $out "*) continue ;; esac
+        seen+="$out "
+        if [ "$cls" = billable ]; then
+          bill=$((bill + 1))
+          cl "LEFT BEHIND (billable, never tracked): $label ($out). Delete it with:"
+        else
+          cl "left behind (free, never tracked): $label ($out). Delete it with:"
+        fi
+        cl "    $h"
+        ;;
+      2)
+        # The account can't even read this kind of resource: the run can't have made one.
+        if refused "$out"; then
+          echo "check by name refused, so nothing was made: $label: $out" >> "$CLEANLOG"
+          continue
+        fi
+        unk=$((unk + 1))
+        cl "COULD NOT CHECK: $label: $out. If it is there, delete it with:"
+        cl "    $h"
         ;;
     esac
   done
@@ -393,20 +582,20 @@ prove_clean() {
   local f="Name=tag:costhound-smoke,Values=$RUN" what cmd id
   while IFS='|' read -r what cmd p; do
     rc=0
-    out=$(eval "still_there q $p") || rc=$?
+    out=$(eval "still_there q $p" < /dev/null) || rc=$?
     if [ $rc -eq 2 ]; then
       unk=$((unk + 1))
-      echo "COULD NOT CHECK the tagged $what: $out"
+      cl "COULD NOT CHECK the tagged $what: $out"
       continue
     fi
     [ $rc -eq 0 ] || continue
     for id in $out; do
       case "$seen" in *" $id "*) continue ;; esac
       bill=$((bill + 1))
-      echo "LEFT BEHIND (billable): $what $id. Delete it with:"
-      echo "    aws --profile $PROFILE --region $R $cmd $id"
+      cl "LEFT BEHIND (billable): $what $id. Delete it with:"
+      cl "    aws --profile $PROFILE --region $R $cmd $id"
     done
-  done <<EOF
+  done << EOF
 instance|ec2 terminate-instances --instance-ids|ec2 describe-instances --filters "$f" Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId'
 volume|ec2 delete-volume --volume-id|ec2 describe-volumes --filters "$f" --query 'Volumes[].VolumeId'
 snapshot|ec2 delete-snapshot --snapshot-id|ec2 describe-snapshots --owner-ids self --filters "$f" --query 'Snapshots[].SnapshotId'
@@ -415,12 +604,40 @@ NAT gateway|ec2 delete-nat-gateway --nat-gateway-id|ec2 describe-nat-gateways --
 VPC endpoint|ec2 delete-vpc-endpoints --vpc-endpoint-ids|ec2 describe-vpc-endpoints --filters "$f" Name=vpc-endpoint-state,Values=pending,available --query 'VpcEndpoints[].VpcEndpointId'
 AMI|ec2 deregister-image --image-id|ec2 describe-images --owners self --filters "$f" --query 'Images[].ImageId'
 EOF
-  for e in ${NOTES[@]+"${NOTES[@]}"}; do echo "free leftover (costs nothing): $e"; done
+  # Everything else with the run's tag. The index can lag a delete by a
+  # minute or two, so an ARN must still be there on a second and third ask.
+  for tries in 1 2 3; do
+    rc=0
+    left=$(tag_index_left "$known" 2>> "$CLEANLOG") || rc=$?
+    [ -n "$left" ] && [ "$tries" -lt 3 ] || break
+    sleep "${SMOKE_TAG_WAIT:-60}"
+  done
+  if [ $rc -eq 2 ]; then
+    unk=$((unk + 1))
+    cl "COULD NOT CHECK the tag index in $R: see $CLEANLOG"
+  fi
+  for e in $left; do
+    bill=$((bill + 1))
+    cl "LEFT BEHIND (tagged $RUN, never tracked): $e. Delete it in its service; $UNDOFILE names what the run made."
+  done
+  rm -f "$known"
+  # Free things AWS makes on first use and keeps; they cost nothing.
+  local slr=""
+  if has core || has network; then slr+=" AWSServiceRoleForElasticLoadBalancing"; fi
+  if has compute; then slr+=" AWSServiceRoleForAutoScaling AWSServiceRoleForECS"; fi
+  if has data; then slr+=" AWSServiceRoleForElastiCache AWSServiceRoleForAmazonElasticFileSystem"; fi
+  if has rds; then slr+=" AWSServiceRoleForRDS"; fi
+  if has eks; then slr+=" AWSServiceRoleForAmazonEKS"; fi
+  if has search; then slr+=" AWSServiceRoleForAmazonOpenSearchService"; fi
+  [ -z "$slr" ] || NOTES+=("service-linked roles AWS makes on first use, when the account had none yet:$slr")
+  if has rds; then NOTES+=("the DB subnet group named default for the default VPC, if RDS made it for this run"); fi
+  if has data; then NOTES+=("the cache subnet group named default, if ElastiCache made it for this run"); fi
+  for e in ${NOTES[@]+"${NOTES[@]}"}; do cl "free leftover (costs nothing): $e"; done
   if [ $bill -eq 0 ] && [ $unk -eq 0 ]; then
-    echo "clean: AWS reports nothing billable left from $RUN"
+    cl "clean: AWS reports nothing billable left from $RUN"
   else
     CLEAN_FAIL=1
-    echo "NOT CLEAN: $bill billable leftover(s), $unk could not be checked (commands above)"
+    cl "NOT CLEAN: $bill billable leftover(s), $unk could not be checked (commands above; what the run made or was about to make: $UNDOFILE)"
   fi
 }
 on_exit() {
@@ -456,9 +673,10 @@ if [ -f "$SIGNKEY" ]; then
   PLAN_WANT=team
 fi
 
+trap 'STOP=130' INT
+trap 'STOP=143' TERM
+trap 'STOP=129' HUP
 trap on_exit EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 log "account $ACCOUNT, region $R, run $RUN, stages $STAGES"
 
 # ---- core: the original seven, plus nat-no-routes and the fix bundle
@@ -476,8 +694,10 @@ stage_core() {
     expect u1 stopped-instance "$I"
   fi
 
-  log "core: running old-generation t2.micro with a gp2 disk (skipped where the plan or region has no t2)"
-  if I2=$(try old-instance-type,gp2-to-gp3 q ec2 run-instances --image-id "$AMI" --instance-type t2.micro \
+  log "core: running old-generation t2.micro with a gp2 disk (where the region offers t2)"
+  if [ -z "$(q ec2 describe-instance-type-offerings --location-type region --filters Name=instance-type,Values=t2.micro --query 'InstanceTypeOfferings[].InstanceType')" ]; then
+    noplant old-instance-type,gp2-to-gp3 "$R doesn't offer t2.micro"
+  elif I2=$(try old-instance-type,gp2-to-gp3 q ec2 run-instances --image-id "$AMI" --instance-type t2.micro \
     --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeType=gp2,VolumeSize=8,DeleteOnTermination=true}' \
     --tag-specifications "ResourceType=instance,Tags=[$TAGS]" "ResourceType=volume,Tags=[$TAGS]" --query 'Instances[0].InstanceId'); then
     own_instance "$I2"
@@ -498,7 +718,7 @@ stage_core() {
     --tag-specifications "ResourceType=volume,Tags=[$TAGS]" --query VolumeId); then
     own_volume "$V2"
     aws ec2 wait volume-available --volume-ids "$V2"
-    S=$(q ec2 create-snapshot --volume-id "$V2" --tag-specifications "ResourceType=snapshot,Tags=[$TAGS]" --query SnapshotId)
+    S=$(mk q ec2 create-snapshot --volume-id "$V2" --tag-specifications "ResourceType=snapshot,Tags=[$TAGS]" --query SnapshotId)
     own_snapshot "$S"
     aws ec2 wait snapshot-completed --snapshot-ids "$S"
     aws ec2 delete-volume --volume-id "$V2"
@@ -513,6 +733,7 @@ stage_core() {
 
   log "core: log group that never expires"
   LG=/costhound-smoke/$RUN
+  maybe billable "log group $LG" aws logs delete-log-group --log-group-name "$LG"
   if try log-retention aws logs create-log-group --log-group-name "$LG" --tags "costhound-smoke=$RUN"; then
     own_loggroup "$LG"
     expect u1 log-retention "$LG"
@@ -523,12 +744,14 @@ stage_core() {
     return 0
   fi
   log "core: load balancer with an empty target group"
+  maybe billable "load balancer cs-$SID" note "elbv2 delete-load-balancer --load-balancer-arn <the ARN that elbv2 describe-load-balancers --names cs-$SID shows>"
+  maybe free "target group cs-tg-$SID" note "elbv2 delete-target-group --target-group-arn <the ARN that elbv2 describe-target-groups --names cs-tg-$SID shows>"
   if CORE_LB=$(try idle-load-balancer q elbv2 create-load-balancer --name "cs-$SID" --subnets "$SUB1" "$SUB2" \
     --tags "Key=costhound-smoke,Value=$RUN" --query 'LoadBalancers[0].LoadBalancerArn'); then
     track 1 billable "load balancer cs-$SID" aws elbv2 delete-load-balancer --load-balancer-arn "$CORE_LB" -- \
       q elbv2 describe-load-balancers --load-balancer-arns "$CORE_LB" --query 'LoadBalancers[].LoadBalancerName'
     undo 1w aws elbv2 wait load-balancers-deleted --load-balancer-arns "$CORE_LB"
-    TG=$(q elbv2 create-target-group --name "cs-tg-$SID" --protocol HTTP --port 80 --vpc-id "$VPC" \
+    TG=$(mk q elbv2 create-target-group --name "cs-tg-$SID" --protocol HTTP --port 80 --vpc-id "$VPC" \
       --tags "Key=costhound-smoke,Value=$RUN" --query 'TargetGroups[0].TargetGroupArn')
     # Right after the load balancer is gone AWS can still call the target group in use.
     track 2 free "target group cs-tg-$SID" retrydel 12 5 aws elbv2 delete-target-group --target-group-arn "$TG" -- \
@@ -557,24 +780,42 @@ stage_core() {
   soft u1 cost-hub "" "account state: shows only while the account is not enrolled in Cost Optimization Hub"
 }
 
+# flowlog <VPC|Subnet> <resource ID> <log group> <role ARN>: prints the flow
+# log's ID. AWS answers a bad request (a role IAM hasn't spread yet) with an
+# Unsuccessful entry and no error: here that is an error, so retry tries again.
+flowlog() {
+  local out id code msg
+  out=$(q ec2 create-flow-logs --resource-type "$1" --resource-ids "$2" --traffic-type ALL \
+    --log-destination-type cloud-watch-logs --log-group-name "$3" --deliver-logs-permission-arn "$4" \
+    --tag-specifications "ResourceType=vpc-flow-log,Tags=[$TAGS]" \
+    --query '[FlowLogIds[0], Unsuccessful[0].Error.Code, Unsuccessful[0].Error.Message]') || return 1
+  IFS=$'\t' read -r id code msg <<< "$out"
+  if [ -n "$id" ] && [ "$id" != None ]; then
+    printf '%s\n' "$id"
+    return 0
+  fi
+  echo "create-flow-logs made no flow log for $2: $code: $msg" >&2
+  return 1
+}
+
 # ---- network: its own VPC, so endpoint-extra-zones sees one busy zone
 stage_network() {
   local NVPC NSA NSB NSC NSG FLR FLA NI EP N RT LG1 LG2 FL1 FL2 WAF HC ZONE ESUBS
   log "network: own VPC (no internet gateway) with three subnets"
-  if ! NVPC=$(try network-stage q ec2 create-vpc --cidr-block 10.98.0.0/16 \
+  if ! NVPC=$(try "$(stage_list network)" q ec2 create-vpc --cidr-block 10.98.0.0/16 \
     --tag-specifications "ResourceType=vpc,Tags=[$TAGS,{Key=Name,Value=cs-$SID-net}]" --query Vpc.VpcId); then
     return 0
   fi
   own_vpc "$NVPC"
   aws ec2 wait vpc-available --vpc-ids "$NVPC"
   aws ec2 modify-vpc-attribute --vpc-id "$NVPC" --enable-dns-hostnames '{"Value":true}'
-  NSA=$(q ec2 create-subnet --vpc-id "$NVPC" --cidr-block 10.98.1.0/24 --availability-zone "$ZA" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
+  NSA=$(mk q ec2 create-subnet --vpc-id "$NVPC" --cidr-block 10.98.1.0/24 --availability-zone "$ZA" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
   own_subnet "$NSA"
-  NSB=$(q ec2 create-subnet --vpc-id "$NVPC" --cidr-block 10.98.2.0/24 --availability-zone "$ZB" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
+  NSB=$(mk q ec2 create-subnet --vpc-id "$NVPC" --cidr-block 10.98.2.0/24 --availability-zone "$ZB" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
   own_subnet "$NSB"
   ESUBS=("$NSA" "$NSB")
   if [ -n "$ZC" ]; then # two zones are enough: the endpoint is then extra in one
-    NSC=$(q ec2 create-subnet --vpc-id "$NVPC" --cidr-block 10.98.3.0/24 --availability-zone "$ZC" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
+    NSC=$(mk q ec2 create-subnet --vpc-id "$NVPC" --cidr-block 10.98.3.0/24 --availability-zone "$ZC" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
     own_subnet "$NSC"
     ESUBS+=("$NSC")
   fi
@@ -582,6 +823,7 @@ stage_network() {
 
   # Created first so IAM has spread it before the flow logs use it.
   FLR=cs-$SID-flowlogs
+  maybe free "IAM role $FLR" del_role "$FLR" -- q iam get-role --role-name "$FLR" --query Role.RoleName
   if FLA=$(try flow-logs-duplicate make_role "$FLR" vpc-flow-logs.amazonaws.com); then
     own_role "$FLR"
     aws iam put-role-policy --role-name "$FLR" --policy-name write-logs --policy-document \
@@ -623,7 +865,7 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
   if N=$(try idle-nat q ec2 create-nat-gateway --subnet-id "$NSA" --connectivity-type private \
     --tag-specifications "ResourceType=natgateway,Tags=[$TAGS]" --query 'NatGateway.NatGatewayId'); then
     own_nat "$N"
-    RT=$(q ec2 create-route-table --vpc-id "$NVPC" --tag-specifications "ResourceType=route-table,Tags=[$TAGS]" --query RouteTable.RouteTableId)
+    RT=$(mk q ec2 create-route-table --vpc-id "$NVPC" --tag-specifications "ResourceType=route-table,Tags=[$TAGS]" --query RouteTable.RouteTableId)
     track 3 free "route table $RT" retrydel 12 10 aws ec2 delete-route-table --route-table-id "$RT" -- \
       q ec2 describe-route-tables --route-table-ids "$RT" --query 'RouteTables[].RouteTableId'
     if try idle-nat aws ec2 wait nat-gateway-available --nat-gateway-ids "$N"; then
@@ -633,6 +875,8 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
   fi
 
   log "network: two internal Classic Load Balancers, one empty, one with a healthy instance"
+  maybe billable "Classic Load Balancer cs-$SID-e" aws elb delete-load-balancer --load-balancer-name "cs-$SID-e"
+  [ -z "$NI" ] || maybe billable "Classic Load Balancer cs-$SID-q" aws elb delete-load-balancer --load-balancer-name "cs-$SID-q"
   if try idle-classic-lb aws elb create-load-balancer --load-balancer-name "cs-$SID-e" --scheme internal \
     --listeners Protocol=HTTP,LoadBalancerPort=80,InstanceProtocol=HTTP,InstancePort=80 \
     --subnets "$NSA" --security-groups "$NSG" --tags "Key=costhound-smoke,Value=$RUN" > /dev/null; then
@@ -657,26 +901,26 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
   if [ -n "$FLA" ]; then
     log "network: a VPC flow log and a flow log on one of its subnets"
     LG1=/costhound-smoke/$RUN/flow-vpc LG2=/costhound-smoke/$RUN/flow-subnet
-    aws logs create-log-group --log-group-name "$LG1" --tags "costhound-smoke=$RUN"
+    mk aws logs create-log-group --log-group-name "$LG1" --tags "costhound-smoke=$RUN"
     own_loggroup "$LG1"
-    aws logs create-log-group --log-group-name "$LG2" --tags "costhound-smoke=$RUN"
+    mk aws logs create-log-group --log-group-name "$LG2" --tags "costhound-smoke=$RUN"
     own_loggroup "$LG2"
-    if FL1=$(try flow-logs-duplicate retry 6 10 q ec2 create-flow-logs --resource-type VPC --resource-ids "$NVPC" --traffic-type ALL \
-      --log-destination-type cloud-watch-logs --log-group-name "$LG1" --deliver-logs-permission-arn "$FLA" \
-      --tag-specifications "ResourceType=vpc-flow-log,Tags=[$TAGS]" --query 'FlowLogIds[0]') && [ "$FL1" != None ]; then
+    # Retried while IAM spreads the role; a lost answer is found by its target.
+    if FL1=$(try flow-logs-duplicate retry 6 10 q ec2 describe-flow-logs --filter "Name=resource-id,Values=$NVPC" --query 'FlowLogs[0].FlowLogId' -- \
+      flowlog VPC "$NVPC" "$LG1" "$FLA"); then
       track 1 billable "flow log $FL1" aws ec2 delete-flow-logs --flow-log-ids "$FL1" -- \
         q ec2 describe-flow-logs --flow-log-ids "$FL1" --query 'FlowLogs[].FlowLogId'
-      if FL2=$(try flow-logs-duplicate q ec2 create-flow-logs --resource-type Subnet --resource-ids "$NSA" --traffic-type ALL \
-        --log-destination-type cloud-watch-logs --log-group-name "$LG2" --deliver-logs-permission-arn "$FLA" \
-        --tag-specifications "ResourceType=vpc-flow-log,Tags=[$TAGS]" --query 'FlowLogIds[0]') && [ "$FL2" != None ]; then
+      if FL2=$(try flow-logs-duplicate retry 6 10 q ec2 describe-flow-logs --filter "Name=resource-id,Values=$NSA" --query 'FlowLogs[0].FlowLogId' -- \
+        flowlog Subnet "$NSA" "$LG2" "$FLA"); then
         track 1 billable "flow log $FL2" aws ec2 delete-flow-logs --flow-log-ids "$FL2" -- \
           q ec2 describe-flow-logs --flow-log-ids "$FL2" --query 'FlowLogs[].FlowLogId'
         expect u1 flow-logs-duplicate "$FL2"
-      elif [ "${FL2:-}" = None ]; then noplant flow-logs-duplicate "create-flow-logs returned no ID for the subnet"; fi
-    elif [ "${FL1:-}" = None ]; then noplant flow-logs-duplicate "create-flow-logs returned no ID for the VPC"; fi
+      fi
+    fi
   fi
 
   log "network: regional WAF web ACL attached to nothing"
+  maybe billable "WAF web ACL cs-$SID" note "wafv2 delete-web-acl --scope REGIONAL --name cs-$SID --id <its Id> --lock-token <its LockToken> (wafv2 list-web-acls --scope REGIONAL shows both)"
   if WAF=$(try waf-unused-web-acl q wafv2 create-web-acl --name "cs-$SID" --scope REGIONAL --default-action 'Allow={}' \
     --visibility-config "SampledRequestsEnabled=false,CloudWatchMetricsEnabled=false,MetricName=cs$SID" \
     --tags "Key=costhound-smoke,Value=$RUN" --query Summary.Id); then
@@ -686,6 +930,10 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
 
   log "network: Route 53 health check nothing uses, and a hosted zone with only NS and SOA"
   # A calculated check bills as an AWS-endpoint check: the first 50 are free.
+  # Both are tagged only after their create, so the proof also asks by name.
+  maybe billable "Route 53 health check with caller reference cs-$SID-hc" \
+    note "route53 delete-health-check --health-check-id <the Id that route53 list-health-checks shows for caller reference cs-$SID-hc>" -- \
+    q route53 list-health-checks --query "HealthChecks[?CallerReference=='cs-$SID-hc'].Id"
   if HC=$(try r53-unused-health-check q route53 create-health-check --caller-reference "cs-$SID-hc" \
     --health-check-config '{"Type":"CALCULATED","HealthThreshold":0,"ChildHealthChecks":[]}' --query HealthCheck.Id); then
     track 1 billable "Route 53 health check $HC" aws route53 delete-health-check --health-check-id "$HC" -- \
@@ -694,6 +942,9 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
     expect u1 r53-unused-health-check "$HC"
   fi
   # Free when it is deleted within 12 hours. Nobody owns this name, so nothing queries it.
+  maybe billable "Route 53 hosted zone costhound-smoke-$SID.com" \
+    note "route53 delete-hosted-zone --id <the Id that route53 list-hosted-zones-by-name --dns-name costhound-smoke-$SID.com shows>" -- \
+    q route53 list-hosted-zones-by-name --dns-name "costhound-smoke-$SID.com" --max-items 1 --query "HostedZones[?Name=='costhound-smoke-$SID.com.'].Id"
   if ZONE=$(try empty-hosted-zone q route53 create-hosted-zone --name "costhound-smoke-$SID.com" --caller-reference "cs-$SID-zone" \
     --hosted-zone-config Comment=costhound-smoke --query HostedZone.Id); then
     ZONE=${ZONE#/hostedzone/}
@@ -708,11 +959,11 @@ while true; do curl -s -o /dev/null https://sts.$R.amazonaws.com/; sleep 5; done
 stage_compute() {
   local I1 AZ RV GV IO LT LR LRA ZIP F1 F2 TD VA SA IMG
   if [ -z "$VPC" ]; then
-    noplant "compute-stage" "no default VPC in $R"
+    noplant "$(stage_list compute)" "no default VPC in $R"
     return 0
   fi
   log "compute: running t3.micro, gp2 root, gp3 and io1 data disks, detailed monitoring, public IPv4"
-  if I1=$(try ec2-graviton,gp2-to-gp3,public-ipv4-in-use,idle-ec2 q ec2 run-instances --image-id "$AMI" --instance-type t3.micro --subnet-id "$SUB1" \
+  if I1=$(try ec2-graviton,gp2-to-gp3,public-ipv4-in-use,idle-ec2,ec2-detailed-monitoring,piops-to-gp3,idle-attached-ebs q ec2 run-instances --image-id "$AMI" --instance-type t3.micro --subnet-id "$SUB1" \
     --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeType=gp2,VolumeSize=8,DeleteOnTermination=true}' \
     'DeviceName=/dev/sdg,Ebs={VolumeType=gp3,VolumeSize=1,DeleteOnTermination=true}' \
     --tag-specifications "ResourceType=instance,Tags=[$TAGS]" "ResourceType=volume,Tags=[$TAGS]" --query 'Instances[0].InstanceId'); then
@@ -741,6 +992,8 @@ stage_compute() {
   fi
 
   log "compute: Auto Scaling group of one on-demand t3.micro tagged env=dev"
+  maybe free "launch template cs-$SID" aws ec2 delete-launch-template --launch-template-name "cs-$SID"
+  maybe billable "Auto Scaling group cs-$SID" aws autoscaling delete-auto-scaling-group --auto-scaling-group-name "cs-$SID" --force-delete
   if LT=$(try spot-candidate-nonprod q ec2 create-launch-template --launch-template-name "cs-$SID" \
     --tag-specifications "ResourceType=launch-template,Tags=[$TAGS]" --query LaunchTemplate.LaunchTemplateId \
     --launch-template-data "{\"ImageId\":\"$AMI\",\"InstanceType\":\"t3.micro\",\"TagSpecifications\":[{\"ResourceType\":\"volume\",\"Tags\":[{\"Key\":\"costhound-smoke\",\"Value\":\"$RUN\"}]}]}"); then
@@ -761,6 +1014,7 @@ stage_compute() {
 
   log "compute: two x86 Lambda functions, one timing out and one failing, called asynchronously"
   LR=cs-$SID-lambda
+  maybe free "IAM role $LR" del_role "$LR" -- q iam get-role --role-name "$LR" --query Role.RoleName
   # No policy at all: the functions can't create log groups, so nothing is left in CloudWatch Logs.
   if LRA=$(try lambda-x86,lambda-errors,lambda-timeouts make_role "$LR" lambda.amazonaws.com); then
     own_role "$LR"
@@ -774,33 +1028,49 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     z.writestr("smoke.py", src)
 PY
     F1=cs-$SID-timeout F2=cs-$SID-errors
-    if try lambda-x86,lambda-timeouts retry 6 10 aws lambda create-function --function-name "$F1" --runtime python3.12 --architectures x86_64 \
+    maybe free "Lambda function $F1" aws lambda delete-function --function-name "$F1"
+    if try lambda-x86,lambda-timeouts retry 6 10 q lambda get-function --function-name "$F1" --query Configuration.FunctionName -- \
+      aws lambda create-function --function-name "$F1" --runtime python3.12 --architectures x86_64 \
       --role "$LRA" --handler smoke.slow --timeout 1 --memory-size 128 --zip-file "fileb://$ZIP" --tags "costhound-smoke=$RUN" > /dev/null; then
       track 1 free "Lambda function $F1" aws lambda delete-function --function-name "$F1" -- \
         q lambda get-function --function-name "$F1" --query Configuration.FunctionName
       aws lambda wait function-active-v2 --function-name "$F1"
       aws lambda put-function-event-invoke-config --function-name "$F1" --maximum-retry-attempts 0 > /dev/null
-      if try lambda-timeouts invoke "$F1" 110; then expect u1 lambda-timeouts "$F1"; fi
       expect u1 lambda-x86 "$F1"
+      # The account runs only a few calls at once (5 on a new one), and both
+      # functions share them: the 110 short calls finish before the long ones start.
+      LAMBDA_T=$(date +%s)
+      if try lambda-timeouts invoke "$F1" 110 &&
+        try lambda-timeouts lambda_until "$F1" Invocations 100 $((LAMBDA_T - 120)) 15; then
+        expect u1 lambda-timeouts "$F1"
+      fi
     fi
     # 200 calls x 30 s x 3008 MB is about 17,600 GB-seconds in a day: about $9 a
-    # month projected (the check's floor is $5), about $0.29 once, in the free tier.
-    if try lambda-x86,lambda-errors retry 6 10 aws lambda create-function --function-name "$F2" --runtime python3.12 --architectures x86_64 \
+    # month projected (the check's floor is $5, about 113 failed calls), about
+    # $0.30 once, in the free tier. Five at a time they take about 20 minutes:
+    # finish_compute waits for them while the other stages run.
+    maybe free "Lambda function $F2" aws lambda delete-function --function-name "$F2"
+    if try lambda-x86,lambda-errors retry 6 10 q lambda get-function --function-name "$F2" --query Configuration.FunctionName -- \
+      aws lambda create-function --function-name "$F2" --runtime python3.12 --architectures x86_64 \
       --role "$LRA" --handler smoke.fail --timeout 120 --memory-size 3008 --zip-file "fileb://$ZIP" --tags "costhound-smoke=$RUN" > /dev/null; then
       track 1 free "Lambda function $F2" aws lambda delete-function --function-name "$F2" -- \
         q lambda get-function --function-name "$F2" --query Configuration.FunctionName
       aws lambda wait function-active-v2 --function-name "$F2"
       aws lambda put-function-event-invoke-config --function-name "$F2" --maximum-retry-attempts 0 > /dev/null
-      if try lambda-errors invoke "$F2" 200; then expect u1 lambda-errors "$F2"; fi
       expect u1 lambda-x86 "$F2"
+      LAMBDA_T=$(date +%s)
+      if try lambda-errors invoke "$F2" 200; then LAMBDA_F2=$F2; fi
     fi
   fi
 
   log "compute: Fargate service, one x86 task (256 CPU, 512 MB) that sleeps"
+  maybe free "ECS cluster cs-$SID" aws ecs delete-cluster --cluster "cs-$SID"
+  maybe free "ECS task definitions of family cs-$SID" note "ecs list-task-definitions --family-prefix cs-$SID, then ecs deregister-task-definition and ecs delete-task-definitions for each"
+  maybe billable "ECS service cs-$SID" aws ecs delete-service --cluster "cs-$SID" --service "cs-$SID" --force
   if try fargate-x86 aws ecs create-cluster --cluster-name "cs-$SID" --tags "key=costhound-smoke,value=$RUN" > /dev/null; then
     track 2 free "ECS cluster cs-$SID" retrydel 12 10 aws ecs delete-cluster --cluster "cs-$SID" -- \
       q ecs describe-clusters --clusters "cs-$SID" --query "clusters[?status!='INACTIVE'].clusterName"
-    TD=$(q ecs register-task-definition --family "cs-$SID" --network-mode awsvpc --requires-compatibilities FARGATE --cpu 256 --memory 512 \
+    TD=$(mk q ecs register-task-definition --family "cs-$SID" --network-mode awsvpc --requires-compatibilities FARGATE --cpu 256 --memory 512 \
       --container-definitions '[{"name":"sleep","image":"public.ecr.aws/docker/library/busybox:latest","command":["sleep","3600"],"essential":true}]' \
       --tags "key=costhound-smoke,value=$RUN" --query taskDefinition.taskDefinitionArn)
     track 2 free "ECS task definition $TD" del_taskdef "$TD" -- \
@@ -822,10 +1092,11 @@ PY
     --tag-specifications "ResourceType=volume,Tags=[$TAGS]" --query VolumeId); then
     own_volume "$VA"
     aws ec2 wait volume-available --volume-ids "$VA"
-    SA=$(q ec2 create-snapshot --volume-id "$VA" --tag-specifications "ResourceType=snapshot,Tags=[$TAGS]" --query SnapshotId)
+    SA=$(mk q ec2 create-snapshot --volume-id "$VA" --tag-specifications "ResourceType=snapshot,Tags=[$TAGS]" --query SnapshotId)
     own_snapshot "$SA"
     aws ec2 wait snapshot-completed --snapshot-ids "$SA"
     aws ec2 delete-volume --volume-id "$VA"
+    maybe billable "AMI cs-$SID" note "ec2 deregister-image --image-id <the ImageId that ec2 describe-images --owners self --filters Name=name,Values=cs-$SID shows>"
     if IMG=$(try unused-ami q ec2 register-image --name "cs-$SID" --root-device-name /dev/xvda \
       --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SA,DeleteOnTermination=true}" \
       --architecture x86_64 --virtualization-type hvm --ena-support --tag-specifications "ResourceType=image,Tags=[$TAGS]" --query ImageId); then
@@ -837,12 +1108,46 @@ PY
 invoke() { # invoke <function> <times>: asynchronous calls, eight at a time
   seq "$2" | xargs -P 8 -I{} aws --profile "$PROFILE" --region "$R" lambda invoke --function-name "$1" --invocation-type Event /dev/null > /dev/null
 }
+# lambda_until <function> <metric> <at least> <since, epoch s> <minutes>: polls
+# the function's CloudWatch sum (every SMOKE_POLL seconds, 30 by default)
+# until it reaches the number.
+lambda_until() {
+  local n=0 end=$((SECONDS + $5 * 60))
+  while :; do
+    chk
+    n=$(q cloudwatch get-metric-statistics --namespace AWS/Lambda --metric-name "$2" --dimensions "Name=FunctionName,Value=$1" \
+      --start-time "$4" --end-time "$(($(date +%s) + 60))" --period 60 --statistics Sum --query 'sum(Datapoints[].Sum)' 2> /dev/null) || n=0
+    n=${n%%.*}
+    case "$n" in '' | *[!0-9]*) n=0 ;; esac
+    if [ "$n" -ge "$3" ]; then
+      say "$1: $n $2 so far"
+      return 0
+    fi
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep "${SMOKE_POLL:-30}"
+  done
+  echo "$1: only $n $2 after $5 minutes (needs $3); the account runs only a few Lambda calls at once" >&2
+  return 1
+}
+LAMBDA_F2="" LAMBDA_T=0
+finish_compute() {
+  local left
+  [ -n "$LAMBDA_F2" ] || return 0
+  left=$((40 - ($(date +%s) - LAMBDA_T) / 60))
+  [ "$left" -gt 1 ] || left=1
+  log "compute: waiting until $LAMBDA_F2 has failed 120 times (five calls at a time; at most $left more minutes)"
+  if try lambda-errors lambda_until "$LAMBDA_F2" Errors 120 $((LAMBDA_T - 120)) "$left"; then
+    expect u1 lambda-errors "$LAMBDA_F2"
+  fi
+}
 
 # ---- data: the slow parts start first and are waited for in finish_data
 CACHE="" API=""
 start_data() {
   local i md=()
   log "data (started early): Redis 6.2 node, API Gateway stage with a 0.5 GB cache, 120 custom metrics"
+  maybe billable "ElastiCache cluster cs-$SID" aws elasticache delete-cache-cluster --cache-cluster-id "cs-$SID"
+  maybe billable "API Gateway REST API cs-$SID" note "apigateway delete-rest-api --rest-api-id <the id that apigateway get-rest-apis shows for cs-$SID>"
   if [ -z "$VPC" ]; then
     noplant elasticache-extended-support,elasticache-redis-to-valkey,idle-elasticache "no default VPC in $R"
   elif try elasticache-extended-support,elasticache-redis-to-valkey,idle-elasticache aws elasticache create-cache-cluster \
@@ -881,6 +1186,8 @@ start_data() {
 stage_data() {
   local B TB RAND BR BRA VB JOB E1 E2 MT K LGI
   log "data: secret nobody reads, empty ECR repository"
+  maybe billable "secret cs-$SID" aws secretsmanager delete-secret --secret-id "cs-$SID" --force-delete-without-recovery
+  maybe free "ECR repository cs-$SID" aws ecr delete-repository --repository-name "cs-$SID" --force
   if try unused-secret aws secretsmanager create-secret --name "cs-$SID" --secret-string costhound-smoke --tags "Key=costhound-smoke,Value=$RUN" > /dev/null; then
     track 1 billable "secret cs-$SID" aws secretsmanager delete-secret --secret-id "cs-$SID" --force-delete-without-recovery -- \
       q secretsmanager describe-secret --secret-id "cs-$SID" --query '[@][?DeletedDate==null].Name'
@@ -895,6 +1202,8 @@ stage_data() {
   log "data: versioned bucket with no lifecycle rules"
   RAND=$(rand 3)
   B=costhound-smoke-$SID-$RAND
+  # Tagged only after its create: the proof also asks by name.
+  maybe billable "S3 bucket $B" del_bucket "$B" -- q s3api list-buckets --query "Buckets[?Name=='$B'].Name"
   if try s3-abort-mpu,s3-versions-no-expiry mkbucket "$B"; then
     track 2 billable "S3 bucket $B" retrydel 3 20 del_bucket "$B" -- q s3api list-buckets --query "Buckets[?Name=='$B'].Name"
     aws s3api put-bucket-tagging --bucket "$B" --tagging "TagSet=[{Key=costhound-smoke,Value=$RUN}]"
@@ -906,6 +1215,7 @@ stage_data() {
   log "data: three provisioned DynamoDB tables: idle; used at 11 write units; used, Standard-IA, at 45 write units"
   # ddb_table <name> <checks> <read units> <write units> <class> <use: 0|1>
   ddb_table() {
+    maybe billable "DynamoDB table $1" aws dynamodb delete-table --table-name "$1"
     try "$2" aws dynamodb create-table --table-name "$1" --attribute-definitions AttributeName=k,AttributeType=S \
       --key-schema AttributeName=k,KeyType=HASH --provisioned-throughput "ReadCapacityUnits=$3,WriteCapacityUnits=$4" \
       --table-class "$5" --tags "Key=costhound-smoke,Value=$RUN" > /dev/null || return 1
@@ -935,18 +1245,21 @@ stage_data() {
 
   log "data: AWS Backup recovery point of a 1 GiB volume that is then deleted"
   BR=cs-$SID-backup
+  maybe free "IAM role $BR" del_role "$BR" -- q iam get-role --role-name "$BR" --query Role.RoleName
+  maybe billable "AWS Backup vault cs-$SID" del_vault "cs-$SID"
   if BRA=$(try backup-orphans make_role "$BR" backup.amazonaws.com); then
     own_role "$BR"
     aws iam attach-role-policy --role-name "$BR" --policy-arn arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup
     if try backup-orphans aws backup create-backup-vault --backup-vault-name "cs-$SID" --backup-vault-tags "costhound-smoke=$RUN" > /dev/null; then
       track 2 billable "AWS Backup vault cs-$SID and its recovery points" del_vault "cs-$SID" -- \
         q backup describe-backup-vault --backup-vault-name "cs-$SID" --query BackupVaultName
-      VB=$(q ec2 create-volume --availability-zone "$AZ1" --size 1 --volume-type gp3 --tag-specifications "ResourceType=volume,Tags=[$TAGS]" --query VolumeId)
+      VB=$(mk q ec2 create-volume --availability-zone "$AZ1" --size 1 --volume-type gp3 --tag-specifications "ResourceType=volume,Tags=[$TAGS]" --query VolumeId)
       own_volume "$VB"
       aws ec2 wait volume-available --volume-ids "$VB"
-      if JOB=$(try backup-orphans retry 6 10 q backup start-backup-job --backup-vault-name "cs-$SID" --iam-role-arn "$BRA" \
+      if JOB=$(try backup-orphans retry 6 10 q backup list-backup-jobs --by-resource-arn "arn:aws:ec2:$R:$ACCOUNT:volume/$VB" --query 'BackupJobs[0].BackupJobId' -- \
+        q backup start-backup-job --backup-vault-name "cs-$SID" --iam-role-arn "$BRA" \
         --resource-arn "arn:aws:ec2:$R:$ACCOUNT:volume/$VB" --recovery-point-tags "costhound-smoke=$RUN" --query BackupJobId); then
-        undo 1 aws backup stop-backup-job --backup-job-id "$JOB"
+        undo 1 stop_backup_job "$JOB"
         if try backup-orphans waitfor 30 COMPLETED q backup describe-backup-job --backup-job-id "$JOB" --query State; then
           aws ec2 delete-volume --volume-id "$VB"
           aws ec2 wait volume-deleted --volume-ids "$VB"
@@ -957,6 +1270,7 @@ stage_data() {
   fi
 
   log "data: two EFS file systems at 1 MiB/s provisioned, one with no mount target, one with a mount target and no client"
+  maybe billable "EFS file system with creation token cs-$SID-a" note "efs delete-file-system --file-system-id <the FileSystemId that efs describe-file-systems --creation-token cs-$SID-a shows>"
   if E1=$(try efs-no-mount-targets q efs create-file-system --creation-token "cs-$SID-a" --throughput-mode provisioned \
     --provisioned-throughput-in-mibps 1 --tags "Key=costhound-smoke,Value=$RUN" "Key=Name,Value=cs-$SID-a" --query FileSystemId); then
     track 2 billable "EFS file system $E1" retrydel 20 15 aws efs delete-file-system --file-system-id "$E1" -- \
@@ -964,6 +1278,8 @@ stage_data() {
     undo 2w waitgone 5 q efs describe-file-systems --file-system-id "$E1" --query 'FileSystems[].FileSystemId'
     expect u1 efs-no-mount-targets "$E1"
   fi
+  [ -n "$VPC" ] || noplant idle-efs "no default VPC in $R"
+  [ -z "$VPC" ] || maybe billable "EFS file system with creation token cs-$SID-b" note "efs delete-mount-target for its mount target, then efs delete-file-system --file-system-id <the FileSystemId that efs describe-file-systems --creation-token cs-$SID-b shows>"
   if [ -n "$VPC" ] && E2=$(try idle-efs q efs create-file-system --creation-token "cs-$SID-b" --throughput-mode provisioned \
     --provisioned-throughput-in-mibps 1 --tags "Key=costhound-smoke,Value=$RUN" "Key=Name,Value=cs-$SID-b" --query FileSystemId); then
     track 2 billable "EFS file system $E2" retrydel 20 15 aws efs delete-file-system --file-system-id "$E2" -- \
@@ -990,6 +1306,9 @@ stage_data() {
 
   log "data: two single-Region trails logging the same management events"
   TB=costhound-smoke-$SID-$RAND-trail
+  maybe billable "S3 bucket $TB (trail logs)" del_bucket "$TB" -- q s3api list-buckets --query "Buckets[?Name=='$TB'].Name"
+  maybe billable "CloudTrail trail cs-$SID-a" aws cloudtrail delete-trail --name "cs-$SID-a"
+  maybe billable "CloudTrail trail cs-$SID-b" aws cloudtrail delete-trail --name "cs-$SID-b"
   if try cloudtrail-duplicate mkbucket "$TB"; then
     track 2 billable "S3 bucket $TB (trail logs)" retrydel 3 20 del_bucket "$TB" -- q s3api list-buckets --query "Buckets[?Name=='$TB'].Name"
     aws s3api put-bucket-tagging --bucket "$TB" --tagging "TagSet=[{Key=costhound-smoke,Value=$RUN}]"
@@ -1010,6 +1329,7 @@ stage_data() {
 
   log "data: log group with a few events (log-ingest)"
   LGI=/costhound-smoke/$RUN/ingest
+  maybe billable "log group $LGI" aws logs delete-log-group --log-group-name "$LGI"
   if try log-ingest aws logs create-log-group --log-group-name "$LGI" --tags "costhound-smoke=$RUN"; then
     own_loggroup "$LGI"
     aws logs create-log-stream --log-group-name "$LGI" --log-stream-name smoke
@@ -1019,6 +1339,11 @@ stage_data() {
   fi
 
   log "data: Lightsail static IP and an 8 GB disk, both attached to nothing"
+  # A static IP can't carry tags, and the tag index doesn't see Lightsail: the proof asks by name.
+  maybe billable "Lightsail static IP cs-$SID-ip" aws lightsail release-static-ip --static-ip-name "cs-$SID-ip" -- \
+    q lightsail get-static-ip --static-ip-name "cs-$SID-ip" --query staticIp.name
+  maybe billable "Lightsail disk cs-$SID-disk" aws lightsail delete-disk --disk-name "cs-$SID-disk" -- \
+    q lightsail get-disk --disk-name "cs-$SID-disk" --query disk.name
   if try lightsail-waste aws lightsail allocate-static-ip --static-ip-name "cs-$SID-ip" > /dev/null; then
     track 1 billable "Lightsail static IP cs-$SID-ip" aws lightsail release-static-ip --static-ip-name "cs-$SID-ip" -- \
       q lightsail get-static-ip --static-ip-name "cs-$SID-ip" --query staticIp.name
@@ -1067,11 +1392,16 @@ PG="" ORPH="" MAZ="" PGV=""
 start_rds() {
   local pw
   if [ -z "$VPC" ]; then
-    noplant rds-stage "no default VPC in $R"
+    noplant "$(stage_list rds)" "no default VPC in $R"
     return 0
   fi
   log "rds (started early): PostgreSQL 14 on db.t3.micro, a db.t4g.micro to snapshot, a Multi-AZ db.t4g.micro tagged env=dev"
   pw=$(rand 12)
+  local d
+  for d in pg orph maz rr; do
+    maybe billable "RDS instance cs-$SID-$d" aws rds delete-db-instance --db-instance-identifier "cs-$SID-$d" --skip-final-snapshot --delete-automated-backups
+  done
+  maybe billable "RDS snapshot cs-$SID-orph-snap" aws rds delete-db-snapshot --db-snapshot-identifier "cs-$SID-orph-snap"
   PGV=$(q rds describe-db-engine-versions --engine postgres --engine-version 14 --default-only --query 'DBEngineVersions[0].EngineVersion')
   if try rds-graviton,rds-extended-support,idle-rds-replica aws rds create-db-instance --db-instance-identifier "cs-$SID-pg" \
     --engine postgres --engine-version "$PGV" --db-instance-class db.t3.micro --allocated-storage 20 --storage-type gp2 \
@@ -1142,6 +1472,8 @@ start_eks() {
   local ER ERA EVPC ES1 ES2
   log "eks (started early): cluster with no nodes, in its own VPC"
   ER=cs-$SID-eks
+  maybe free "IAM role $ER" del_role "$ER" -- q iam get-role --role-name "$ER" --query Role.RoleName
+  maybe billable "EKS cluster cs-$SID" aws eks delete-cluster --name "cs-$SID"
   if ! ERA=$(try empty-eks-cluster make_role "$ER" eks.amazonaws.com); then return 0; fi
   own_role "$ER"
   aws iam attach-role-policy --role-name "$ER" --policy-arn arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
@@ -1151,13 +1483,13 @@ start_eks() {
   fi
   own_vpc "$EVPC"
   aws ec2 wait vpc-available --vpc-ids "$EVPC"
-  ES1=$(q ec2 create-subnet --vpc-id "$EVPC" --cidr-block 10.99.1.0/24 --availability-zone "$ZA" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
+  ES1=$(mk q ec2 create-subnet --vpc-id "$EVPC" --cidr-block 10.99.1.0/24 --availability-zone "$ZA" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
   own_subnet "$ES1"
-  ES2=$(q ec2 create-subnet --vpc-id "$EVPC" --cidr-block 10.99.2.0/24 --availability-zone "$ZB" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
+  ES2=$(mk q ec2 create-subnet --vpc-id "$EVPC" --cidr-block 10.99.2.0/24 --availability-zone "$ZB" --tag-specifications "ResourceType=subnet,Tags=[$TAGS]" --query Subnet.SubnetId)
   own_subnet "$ES2"
   # The default Kubernetes version is in standard support ($0.10 an hour); the
   # STANDARD upgrade policy keeps a forgotten cluster out of extended support.
-  if try empty-eks-cluster retry 6 10 aws eks create-cluster --name "cs-$SID" --role-arn "$ERA" \
+  if try empty-eks-cluster retry 6 10 q eks describe-cluster --name "cs-$SID" --query cluster.name -- aws eks create-cluster --name "cs-$SID" --role-arn "$ERA" \
     --resources-vpc-config "subnetIds=$ES1,$ES2" --upgrade-policy supportType=STANDARD --tags "costhound-smoke=$RUN" > /dev/null; then
     EKS=cs-$SID
     # A cluster still being created can't be deleted yet: the retries wait for it.
@@ -1178,6 +1510,7 @@ finish_eks() {
 DOMAIN=""
 start_search() {
   log "search (started early): OpenSearch 2.3 domain on one t3.small.search"
+  maybe billable "OpenSearch domain cs-$SID" aws opensearch delete-domain --domain-name "cs-$SID"
   if try opensearch-extended-support,idle-opensearch aws opensearch create-domain --domain-name "cs-$SID" --engine-version OpenSearch_2.3 \
     --cluster-config InstanceType=t3.small.search,InstanceCount=1 --ebs-options EBSEnabled=true,VolumeType=gp2,VolumeSize=10 \
     --tag-list "Key=costhound-smoke,Value=$RUN" > /dev/null; then
@@ -1212,24 +1545,36 @@ import json, os, re, sys
 exp, scan, path, account, plan, last, results, seenf = sys.argv[1:9]
 rows = [l.rstrip("\n").split("|", 3) for l in open(exp) if l.strip()]
 rows = [r for r in rows if r[0] == scan]
+before = set(open(seenf).read().splitlines()) if os.path.exists(seenf) else set()
+def no_report(why):
+    # On the last try every row an earlier try didn't see is missing, so a
+    # scan that never gave a usable report can't end in a pass.
+    print(f"   scan {scan}: {why}")
+    if last == "1":
+        with open(results, "a") as out:
+            for _, c, n, w in rows:
+                if c + "|" + n in before:
+                    out.write(f"{scan}|found|{c}|{n}|\n")
+                else:
+                    out.write(f"{scan}|missing|{c}|{n}|{why}\n")
+    sys.exit(1)
 try:
     rep = json.load(open(path))
+    if not isinstance(rep, dict):
+        raise ValueError("not a JSON object")
 except (OSError, ValueError) as e:
-    print(f"   scan {scan}: no JSON report ({e}); stderr is in {path}.err")
-    sys.exit(1)
+    no_report(f"no usable JSON report ({e}); costhound's stderr is in {path}.err")
 if rep.get("account") != account:
     print(f"   scan {scan}: the report is for account {rep.get('account')!r}, not {account}: stopping")
     sys.exit(2)
 if plan and rep.get("plan") != plan:
-    print(f"   scan {scan}: the report's plan is {rep.get('plan')!r}, not {plan}")
-    sys.exit(1)
+    no_report(f"the report's plan is {rep.get('plan')!r}, not {plan}")
 found = [(f.get("check"), json.dumps(f)) for f in rep.get("findings") or []]
 def seen_now(checks, needle):
     cs = checks.split(",")
     # The needle must stand alone: cs-1-e is not cs-1-e2, /a/b is not /a/b/c.
     pat = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(needle) + r"(?![A-Za-z0-9_/-])") if needle else None
     return any(c in cs and (pat is None or pat.search(t)) for c, t in found)
-before = set(open(seenf).read().splitlines()) if os.path.exists(seenf) else set()
 ok, hard, soft = [], [], []
 for _, checks, needle, why in rows:
     key = checks + "|" + needle
@@ -1259,6 +1604,7 @@ scan_loop() { # scan_loop <u0|u1> <tries>
   local s=$1 tries=$2 n=1 rc
   [ -n "$(grep "^$s|" "$EXPECTS" || true)" ] || return 0
   while :; do
+    chk
     log "scan $s (-usage-days ${s#u}), try $n of $tries"
     scan "$s"
     rc=0
@@ -1278,21 +1624,28 @@ scan_loop() { # scan_loop <u0|u1> <tries>
 fix_bundle() {
   local IDS RESULTS_FIX=() BAD=() d code s
   log "fix bundle: plan and apply the fixes for this run's disk, IP and load balancer"
+  [ -s .e2e/real-report-u0.json ] || scan u0
   IDS=$(python3 - "$CORE_V" "$CORE_EIP" "$CORE_LB" << 'PY'
 import json, sys
 vol, eip, lb = sys.argv[1:4]
-r = json.load(open(".e2e/real-report-u0.json"))
+try:
+    r = json.load(open(".e2e/real-report-u0.json"))
+except (OSError, ValueError):
+    sys.exit(0)
 want = {("unattached-ebs", vol), ("idle-ip", eip), ("idle-load-balancer", lb)}
 key = {"unattached-ebs": "volume", "idle-ip": "allocation", "idle-load-balancer": "lb_arn"}
-print(",".join(f["id"] for f in r["findings"] if (f["check"], (f.get("facts") or {}).get(key.get(f["check"], "-"))) in want))
+print(",".join(f["id"] for f in r.get("findings") or [] if (f["check"], (f.get("facts") or {}).get(key.get(f["check"], "-"))) in want))
 PY
-  )
+  ) || IDS=""
   if [ -z "$IDS" ]; then
     echo "FAIL (fix bundle): the u0 report has no finding for this run's disk, IP or load balancer" >> "$FIXRES"
     return 0
   fi
   rm -rf .e2e/smoke-fixes
-  "$BIN" plan -from .e2e/real-report-u0.json -out .e2e/smoke-fixes -only "$IDS" "${LIC[@]}" > .e2e/smoke-plan.txt
+  if ! "$BIN" plan -from .e2e/real-report-u0.json -out .e2e/smoke-fixes -only "$IDS" "${LIC[@]}" > .e2e/smoke-plan.txt 2>&1; then
+    echo "FAIL (fix bundle): costhound plan failed: $(tail -1 .e2e/smoke-plan.txt)" >> "$FIXRES"
+    return 0
+  fi
   for d in .e2e/smoke-fixes/*/*/; do
     [ -x "$d/apply.sh" ] || continue
     code=0
@@ -1315,35 +1668,80 @@ PY
 }
 
 summary() {
-  python3 - "$RESULTS" "$SKIPS" "$FIXRES" << 'PY'
+  python3 - "$RESULTS" "$SKIPS" "$FIXRES" "$EXPECTS" "$STAGES" "$STAGE_CHECKS" << 'PY'
 import sys
-res = [l.rstrip("\n").split("|", 4) for l in open(sys.argv[1]) if l.strip()]
-skips = [l.rstrip("\n").split("|", 2) for l in open(sys.argv[2]) if l.strip()]
-fix = [l.strip() for l in open(sys.argv[3]) if l.strip()]
+resf, skipf, fixf, expf, stages, table = sys.argv[1:7]
+rd = lambda f, n: [l.rstrip("\n").split("|", n) for l in open(f) if l.strip()]
+res, skips, exp = rd(resf, 4), rd(skipf, 2), rd(expf, 3)
+fix = [l.strip() for l in open(fixf) if l.strip()]
+must = []
+for line in table.splitlines():
+    st, m, _ = line.split("|")
+    if st in stages.split(","):
+        must += [c for c in m.split() if c not in must]
+status = {(r[0], r[2], r[3]): r[1] for r in res}
 found = [r for r in res if r[1] == "found"]
 missing = [r for r in res if r[1] == "missing"]
 notseen = [r for r in res if r[1] == "notseen"]
-errors = [s for s in skips if s[0] == "error"]
+unchecked = [e for e in exp if (e[0], e[1], e[2]) not in status]
+errors = [k for k in skips if k[0] == "error"]
+plan_skips = [k for k in skips if k[0] != "error"]
+def skipped_as(c, kinds):
+    return any(c in k[1].split(",") for k in kinds)
+def planted(c, hard):
+    return [e for e in exp if c in e[1].split(",") and (not e[3]) == hard]
+proven, skipped, unplanted = [], [], []
+for c in must:
+    rows = planted(c, True)
+    if rows:
+        if all(status.get((e[0], e[1], e[2])) == "found" for e in rows):
+            proven.append(c)
+    elif skipped_as(c, errors):
+        pass  # listed with the errors
+    elif skipped_as(c, plan_skips):
+        skipped.append(c)
+    else:
+        unplanted.append(c)
+# Every check a plan, quota or region refusal kept from being proven, must-finds or not.
+found_checks = {c for r in found for c in r[2].split(",")}
+skipped_all = sorted({c for k in plan_skips for c in k[1].split(",")} - found_checks - set(proven))
 for k, c, why in skips:
     print(("SKIPPED (ERROR)" if k == "error" else "SKIPPED (plan, quota or region)") + f": {c}: {why}")
 for s, _, c, n, why in notseen:
     print(f"NOT SEEN (soft, {s}): {c} {n}: {why}")
-for s, _, c, n, _ in missing:
-    print(f"MISSING ({s}): {c} {n}")
+for s, _, c, n, why in missing:
+    print(f"MISSING ({s}): {c} {n}" + (f": {why}" if why else ""))
+for e in unchecked:
+    print(f"UNCHECKED ({e[0]}): {e[1]} {e[2]}: planted, but no scan result was recorded for it")
+for c in unplanted:
+    print(f"NOT PLANTED: {c}: its stage ran, but nothing planted it and nothing said why")
 for f in fix:
     print("SMOKE " + f)
-checks = sorted({c for _, _, c, _, _ in found})
-bad = missing or errors or any(f.startswith("FAIL") for f in fix)
-print(("SMOKE FAIL" if bad else "SMOKE PASS") +
-      f": {len(found)} planted resources found ({len(checks)} checks), {len(missing)} missing, "
-      f"{len(notseen)} soft not seen yet, {len(skips) - len(errors)} skipped by the account, {len(errors)} errors")
+checks = sorted({r[2] for r in found})
+bad = missing or errors or unchecked or unplanted or not found or any(f.startswith("FAIL") for f in fix)
+counts = (f"{len(found)} planted resources found ({len(checks)} checks), {len(missing)} missing, "
+          f"{len(notseen)} soft not seen yet, {len(plan_skips)} skipped by the account, {len(errors)} errors")
+if bad:
+    print("SMOKE FAIL" + ("" if found else " (no planted resource was found)") +
+          f": {len(proven)} of {len(must)} must-finds proven; {counts}")
+elif skipped_all or notseen:
+    print(f"SMOKE PASS (partial: {len(proven)} of {len(must)} must-finds proven, {len(skipped_all)} skipped): {counts}")
+    if skipped:
+        print("   must-finds skipped (reasons above): " + ", ".join(skipped))
+    if set(skipped_all) - set(skipped):
+        print("   other checks skipped: " + ", ".join(c for c in skipped_all if c not in skipped))
+    if notseen:
+        print("   soft checks not seen yet: " + ", ".join(sorted({r[2] for r in notseen})))
+else:
+    print(f"SMOKE PASS: {len(proven)} of {len(must)} must-finds proven; {counts}")
 sys.exit(1 if bad else 0)
 PY
 }
 
 # ---- the run: slow resources first, waited for last
 for step in start_rds start_eks start_search start_data stage_core stage_network stage_compute stage_data \
-  finish_data finish_rds finish_eks finish_search; do
+  finish_data finish_rds finish_eks finish_search finish_compute; do
+  chk
   if has "${step#*_}"; then "$step"; fi
 done
 
