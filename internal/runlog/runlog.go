@@ -244,11 +244,24 @@ func outcome(err error) string {
 	if errors.As(err, &api) {
 		c := api.ErrorCode()
 		switch {
-		case strings.Contains(c, "AccessDenied"), strings.Contains(c, "Unauthorized"), c == "AuthFailure", c == "OptInRequired":
+		case IsDeniedCode(c):
 			return "denied"
-		case strings.Contains(c, "Throttl"), c == "RequestLimitExceeded", c == "TooManyRequestsException", c == "SlowDown":
+		case IsThrottledCode(c):
 			return "throttled"
 		}
 	}
 	return "error"
+}
+
+// IsDeniedCode reports an AWS error code that means "not allowed here": no
+// permission, or a region or service the account has not turned on. The CI
+// gates read the same list, so a denied call is one thing everywhere.
+func IsDeniedCode(c string) bool {
+	return strings.Contains(c, "AccessDenied") || strings.Contains(c, "Unauthorized") || c == "AuthFailure" || c == "OptInRequired"
+}
+
+// IsThrottledCode reports an AWS error code that means the call was
+// throttled. The CI gates read the same list.
+func IsThrottledCode(c string) bool {
+	return strings.Contains(c, "Throttl") || c == "RequestLimitExceeded" || c == "TooManyRequestsException" || c == "SlowDown"
 }

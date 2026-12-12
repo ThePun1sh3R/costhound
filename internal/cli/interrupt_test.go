@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -346,8 +347,22 @@ func (s *awsScanStub) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `<Error><Code>NoSuchLifecycleConfiguration</Code><Message>none</Message><BucketName>`+bucket+`</BucketName></Error>`)
 	default:
-		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-		_ = json.NewEncoder(w).Encode(map[string]any{})
+		// An empty answer in the caller's protocol, so the read succeeds with
+		// nothing in it: a read that can't be parsed is a failed read, and
+		// the CI gates refuse a scan with one.
+		form, _ := url.ParseQuery(string(body))
+		switch action := form.Get("Action"); {
+		case r.Header.Get("Smithy-Protocol") == "rpc-v2-cbor":
+			w.Header().Set("Smithy-Protocol", "rpc-v2-cbor")
+			w.Header().Set("Content-Type", "application/cbor")
+			_, _ = w.Write([]byte{0xa0}) // an empty CBOR map
+		case action != "":
+			w.Header().Set("Content-Type", "text/xml")
+			_, _ = io.WriteString(w, "<"+action+"Response><"+action+"Result></"+action+"Result></"+action+"Response>")
+		default:
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
 	}
 }
 

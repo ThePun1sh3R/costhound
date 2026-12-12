@@ -16,9 +16,16 @@ The [costhound GitHub Action](github-action.md) does the install, checksum check
 
 Unset gates and no webhook → exit 0. A Pro or free key ignores the Team flags (prints a note, still exits 0).
 
-With any gate set, costhound exits **1** when an AWS, Azure or GCP scan hit `-timeout`, after an AWS region, check, account-level read or `-creators` lookup stops at an internal error, or when an Azure or GCP scan is incomplete due to unread or failed sources. A scan cut by Ctrl-C or SIGTERM exits 130 (143 after SIGTERM), gates or not.
+With any gate set, costhound exits **1** when an AWS, Azure or GCP scan hit `-timeout`, after an AWS region, check, account-level read or `-creators` lookup stops at an internal error, when an AWS read failed (below), or when an Azure or GCP scan is incomplete due to unread or failed sources. A scan cut by Ctrl-C or SIGTERM exits 130 (143 after SIGTERM), gates or not.
 
-`-fail-on-new` needs a previous run in `-history-dir`. With no previous run (or `-no-history`), Azure/GCP print why and fail nothing; AWS only fails when a diff exists and new waste is > 0. If the history cache is missed (evicted or first run), `-fail-on-new` has nothing to compare with and will not catch new waste — keep `.costhound-runs` warm with a daily schedule (workflows below), or store it on a branch/artifact yourself.
+AWS failed reads: a gate that would pass exits **1** instead when a read for a whole region or the whole account was lost, because the waste it would have found is missing. stderr says `CI gate skipped: N read(s) failed (throttled/network/credentials); see "Couldn't check"`.
+
+- Counts: throttling (`Throttling`, `ThrottlingException`, `RequestLimitExceeded`, `TooManyRequestsException`, `SlowDown`), a network error (no AWS answer or one that can't be read: DNS, timeout, connection reset, a region access check that ran out of time), and credentials that expired or went invalid mid-scan (`ExpiredToken`, `ExpiredTokenException`, `RequestExpired`, `InvalidClientTokenId`, `InvalidAccessKeyId`, `InvalidToken`, `UnrecognizedClientException`).
+- Doesn't count: access denied (also an HTTP 401 or 403 with no AWS error code), a region or service that needs an opt-in or a subscription (`OptInRequired`, `AuthFailure`), a service that is off, and a failed read of one resource. The gate judges what was read, as before.
+- An error code costhound doesn't know doesn't count either. So a new harmless AWS code can't fail every nightly; the price is that a new kind of real failure passes until costhound knows it.
+- A gate that already fails on what was read still exits **3**: the failed read only replaces a pass.
+
+`-fail-on-new` needs a previous run in `-history-dir`. With no previous run (or `-no-history`), all three clouds say so on stderr and fail nothing. If the history cache is missed (evicted or first run), `-fail-on-new` has nothing to compare with and will not catch new waste — keep `.costhound-runs` warm with a daily schedule (workflows below), or store it on a branch/artifact yourself.
 
 ## Outputs and history
 
