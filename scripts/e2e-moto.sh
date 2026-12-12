@@ -4016,6 +4016,8 @@ known = {"cloudwatch:GetMetricData", "cloudwatch:ListMetrics", "cost-optimizatio
 other = [x for x in r["skipped"] if x["what"] not in known]
 if other:
     bad.append(f"unexpected skips: {other}")
+# The CI gate cases below judge their failed reads against this same list.
+json.dump(sorted(known), open(".e2e/moto-gaps.json", "w"))
 calls = r.get("run", {}).get("calls", [])
 read_ok = {c["operation"] for c in calls if c["outcome"] == "ok"}
 for op in ("ListServers", "DescribeServer", "ListResolverEndpoints", "DescribeReplicationInstances", "DescribeReplicationTasks", "DescribeFileSystems"):
@@ -4173,6 +4175,12 @@ PY
 
   # Team automation: the summary goes to a local fake webhook, and the CI gate
   # must exit 3 when the waste is over the limit.
+  #
+  # A gate that would pass exits 1 when a read was lost (docs/ci.md). moto
+  # answers the operations it doesn't have with a 500 or a body the SDK can't
+  # read, which is a lost read, so no gate can exit 0 here. A case that wants
+  # a pass goes through gate_passes below: it adds -json to the run and takes
+  # exit 1 only when every lost read is a moto gap the team part listed.
   HOOKPORT=$((PORT + 1))
   python3 - "$HOOKPORT" > .e2e/hook.json <<'PY' &
 import http.server, sys
@@ -4193,7 +4201,7 @@ PY
   GATE2=$?
   # -fail-scope: the state in .e2e/tf manages only the orders table (unpriced, owned), so a
   # Terraform-scoped gate passes and one scoped outside it fails; without state it's refused.
-  "$BIN" -regions $R -license "$KEY" -no-history -tf-state .e2e/tf -fail-scope terraform -fail-over 1 -fail-on-unowned 1 -min-usd 0 > /dev/null 2> .e2e/gate-tf.err
+  "$BIN" -regions $R -license "$KEY" -no-history -tf-state .e2e/tf -fail-scope terraform -fail-over 1 -fail-on-unowned 1 -min-usd 0 -json > .e2e/gate-tf.json 2> .e2e/gate-tf.err
   GATE3=$?
   "$BIN" -regions $R -license "$KEY" -no-history -tf-state .e2e/tf -fail-scope outside -fail-over 1 -min-usd 0 > /dev/null 2> .e2e/gate-out.err
   GATE4=$?
@@ -4202,10 +4210,56 @@ PY
   set -e
   wait $HOOK 2> /dev/null || true
   python3 - "$GATE" "$GATE2" "$GATE3" "$GATE4" "$GATE5" <<'PY'
-import json, sys
+import json, re, sys
 gate, gate2, gate3, gate4, gate5 = (int(a) for a in sys.argv[1:6])
 msg = json.load(open(".e2e/hook.json"))["text"]
 bad = []
+moto_gaps = set(json.load(open(".e2e/moto-gaps.json")))
+gate_note = ""
+
+def gate_passes(code, err_path, json_path):
+    """For a gate case that wants a pass. Returns "" when the gates passed on
+    everything that was read, else what is wrong.
+
+    Exit 0 counts only when no read was lost. Exit 1 counts only with the
+    "CI gate skipped: N read(s) failed" line, which costhound prints after
+    every gate passed on what was read (a gate over its limit exits 3 first),
+    and only when every skipped read of that same run is a known moto gap.
+    When moto lost a read, exit 0 is a failure: the gate must refuse to pass.
+    """
+    global gate_note
+    err = open(err_path).read()
+    try:
+        rep = json.load(open(json_path))
+    except ValueError as e:
+        return f"exit {code}, no JSON report to judge the failed reads with ({e}): {err[-500:]}"
+    skips = rep.get("skipped") or []
+    unknown = sorted({s["what"] for s in skips if s["what"] not in moto_gaps})
+    if unknown:
+        return f"exit {code}, reads failed that are not known moto gaps: {unknown}: {err[-500:]}"
+    if rep.get("incomplete") or any(a.get("error") for a in rep.get("accounts") or []):
+        return f"exit {code}, the scan is incomplete or an account failed: {err[-500:]}"
+    # Region- or account-wide reads moto answered with a 500 and no AWS error
+    # code, after the SDK's retries: the gate counts each of them for sure.
+    lost = [s for s in skips if not s.get("resource") and "StatusCode: 500" in s["error"] and "api error " not in s["error"]]
+    wide = [s for s in skips if not s.get("resource")]
+    m = re.search(r"CI gate skipped: (\d+) read\(s\) failed \(throttled/network/credentials\): (.*?); see ", err)
+    if code == 0:
+        if lost or m:
+            return f"exit 0 with {len(lost)} read(s) lost to a moto 500: the gate must exit 1 and say so: {err[-500:]}"
+        return ""
+    if code != 1 or not m:
+        return f"exit {code}, want 0 (or 1 with 'CI gate skipped: N read(s) failed' for moto gaps only): {err[-500:]}"
+    n = int(m.group(1))
+    names = re.sub(r" and \d+ more$", "", m.group(2)).split(", ")
+    named = [re.sub(r" in account \d+$| in \S+$| \(account-wide\)$", "", x) for x in names]
+    if [x for x in named if x not in moto_gaps]:
+        return f"exit 1, the gate names failed reads that are not known moto gaps: {names}"
+    if not len(lost) <= n <= len(wide) or n < 1:
+        return f"exit 1, the gate counts {n} failed read(s), but the report has {len(lost)} lost to a 500 among {len(wide)} skipped: {err[-500:]}"
+    gate_note = f"; the passing gate exited 1 with 'CI gate skipped' for {n} failed read(s), all known moto gaps"
+    return ""
+
 if gate != 3:
     bad.append(f"-fail-over exit code {gate}, want 3")
 if "Estimated waste" not in msg or "123456789012" not in msg:
@@ -4214,15 +4268,17 @@ if "Unowned:" not in msg or "By owner: " not in msg or "data-eng" not in msg:  #
     bad.append(f"the webhook message must lead with unowned waste and owners: {msg!r}")
 if gate2 != 3 or "no owner tag is over the -fail-on-unowned limit" not in open(".e2e/gate-unowned.err").read():
     bad.append(f"-fail-on-unowned exit code {gate2}, want 3: {open('.e2e/gate-unowned.err').read()[-500:]}")
-if gate3 != 0:
-    bad.append(f"-fail-scope terraform: only the unpriced, owned orders table is managed, exit {gate3}, want 0: {open('.e2e/gate-tf.err').read()[-500:]}")
+# Wants a pass: the gates pass on what was read, and moto's gaps turn that into exit 1.
+why = gate_passes(gate3, ".e2e/gate-tf.err", ".e2e/gate-tf.json")
+if why:
+    bad.append(f"-fail-scope terraform: only the unpriced, owned orders table is managed, so the gates must pass: {why}")
 if gate4 != 3 or "outside the Terraform state given" not in open(".e2e/gate-out.err").read():
     bad.append(f"-fail-scope outside: exit {gate4}, want 3: {open('.e2e/gate-out.err').read()[-500:]}")
 if gate5 != 2 or "needs -tf-state" not in open(".e2e/gate-notf.err").read():
     bad.append(f"-fail-scope without -tf-state: exit {gate5}, want 2: {open('.e2e/gate-notf.err').read()[-300:]}")
 if bad:
     print("E2E FAIL (team automation):\n  " + "\n  ".join(bad)); sys.exit(1)
-print("E2E PASS (team automation): summary with owners posted to the webhook, CI gates (-fail-over, -fail-on-unowned) exited 3, -fail-scope kept them to Terraform or outside it")
+print("E2E PASS (team automation): summary with owners posted to the webhook, CI gates (-fail-over, -fail-on-unowned) exited 3, -fail-scope kept them to Terraform or outside it" + gate_note)
 PY
 
   # Organization scan: a member account with its own waste, reached through
