@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
@@ -71,7 +72,10 @@ type Log struct {
 	n       map[Call]int    // Count unset in the key
 	allowed map[string]bool // opt-in reads this run's flags allow
 	regions map[AccountRegion]RegionActivity
-	expired func() // called when a call fails because the login expired
+	expired func() // called once a call's failure confirms the login expired
+	// expiredSince is when a call last failed because the login expired,
+	// not yet confirmed by a later call (zero: none pending).
+	expiredSince time.Time
 }
 
 // New starts a run record with a random ID.
@@ -105,23 +109,45 @@ func (l *Log) handle(ctx context.Context, in middleware.InitializeInput, next mi
 		l.add(ctx, c)
 		return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("costhound refused to call %s %s: %s", c.Service, c.Operation, why)
 	}
+	start := time.Now()
 	out, md, err := next.HandleInitialize(ctx, in)
 	c.Outcome = outcome(err)
 	l.add(ctx, c)
-	if err != nil && IsExpiredCredentials(err) {
-		l.mu.Lock()
-		expired := l.expired
-		l.mu.Unlock()
-		if expired != nil {
-			expired()
-		}
+	if expired := l.checkLogin(start, err); expired != nil {
+		expired()
 	}
 	return out, md, err
 }
 
-// OnExpiredCredentials calls f each time a call fails because the AWS
-// login expired (see IsExpiredCredentials), so the scan can stop at the
-// first one instead of sending every read that is left to fail the same way.
+// checkLogin returns the expired-login hook when the failure of a call
+// that started at start confirms that the login expired: the call failed
+// as expired (IsExpiredCredentials) and started after an earlier call
+// failed that way, with no call in between that AWS answered otherwise.
+// One such failure is not enough: a login that renews itself (an assumed
+// role, SSO, aws login, credential_process) can have a read signed just
+// before its expiry reach AWS just after it, and the next read then works
+// with the renewed login. A login that really expired fails the next read
+// too, renewal included, so the scan still stops within a few calls.
+func (l *Log) checkLogin(start time.Time, err error) func() {
+	expired := IsExpiredCredentials(err)
+	var api smithy.APIError
+	answered := err == nil || (!expired && errors.As(err, &api)) // AWS took the login
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch {
+	case expired && l.expiredSince.IsZero():
+		l.expiredSince = time.Now()
+	case expired && start.After(l.expiredSince):
+		return l.expired
+	case answered && !l.expiredSince.IsZero() && start.After(l.expiredSince):
+		l.expiredSince = time.Time{} // the login was renewed
+	}
+	return nil
+}
+
+// OnExpiredCredentials calls f each time a call's failure confirms that the
+// AWS login expired (see checkLogin), so the scan can stop then instead of
+// sending every read that is left to fail the same way.
 func (l *Log) OnExpiredCredentials(f func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

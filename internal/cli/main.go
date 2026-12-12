@@ -263,6 +263,7 @@ func runDefault(args []string) int {
 		opts = append(opts, config.WithSharedConfigProfile(*profile))
 	}
 	cfg, err := loadAWSConfig(ctx, opts...)
+	cfg, err := config.LoadDefaultConfig(ctx, awsLoadOptions(*profile)...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, configHelp(err))
 		return 1
@@ -367,11 +368,11 @@ func runDefault(args []string) int {
 		rep, err = scanAccount(ctx, cfg, account, st)
 	}
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "costhound: %v\n", err)
 		if at, expired := loginExpired(ctx); expired {
-			fmt.Fprintln(os.Stderr, expiredLoginLine(at.Sub(started).Round(time.Second), loginProfile(*profile)))
+			fmt.Fprintln(os.Stderr, expiredLoginLine(at.Sub(started).Round(time.Second), *profile))
 			return 1
 		}
-		fmt.Fprintf(os.Stderr, "costhound: %v\n", err)
 		return exitAfter(ctx, 1)
 	}
 	// -pro-preview fixed the free report's mark inside scanAccount, before
@@ -417,7 +418,7 @@ func runDefault(args []string) int {
 		fmt.Fprintf(os.Stderr, "costhound: %s during the -creators lookups: findings and totals are complete, creators are not, so the report is marked incomplete%s\n", stoppedEarly(ctx), saved)
 	default:
 	if at, expired := loginExpired(ctx); rep.FreeIncomplete && expired {
-		fmt.Fprintln(os.Stderr, expiredLoginLine(at.Sub(started).Round(time.Second), loginProfile(*profile)))
+		fmt.Fprintln(os.Stderr, expiredLoginLine(at.Sub(started).Round(time.Second), *profile))
 	} else if rep.FreeIncomplete {
 		after := timeout.String()
 		if interrupted(ctx) {

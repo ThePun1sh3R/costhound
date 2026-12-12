@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/ssocreds"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -46,9 +52,9 @@ func TestExpiredCredentialsCodes(t *testing.T) {
 		"ExpiredTokenException (ec2:instance)":                   true,
 		"context canceled":                                       false,
 		"operation error S3: ListBuckets, https response error StatusCode: 0, RequestID: , HostID: , canceled, context canceled": false,
-		"NotExpiredTokenCount metric missing":                                                                                    false,
-		"Your certificate has expired":                                                                                           false,
-		"":                                                                                                                       false,
+		"NotExpiredTokenCount metric missing": false,
+		"Your certificate has expired":        false,
+		"":                                    false,
 	} {
 		if got := ExpiredCredentialsText(text); got != want {
 			t.Errorf("ExpiredCredentialsText(%q) = %v, want %v", text, got, want)
@@ -83,8 +89,9 @@ func (stsExpired) AssumeRole(context.Context, *sts.AssumeRoleInput, ...func(*sts
 
 // The AWS SDK's own credential providers, as a scan's clients use them
 // (behind the credentials cache): the error each returns once the login has
-// expired reaches the run log as expired, and the hook fires once per call.
-// A denied or invalid-key answer doesn't fire it.
+// expired reaches the run log as expired, and the second such call confirms
+// it (the hook fires then, not on the first). A denied or invalid-key answer
+// doesn't fire it.
 func TestExpiredLoginFromTheSDKProviders(t *testing.T) {
 	const account, role, start = "111122223333", "costhound", "https://example.awsapps.com/start"
 	legacy := ssocreds.New(nil, account, role, start, func(o *ssocreds.Options) { o.CachedTokenFilepath = ssoCache(t, false) })
@@ -103,7 +110,7 @@ func TestExpiredLoginFromTheSDKProviders(t *testing.T) {
 	})
 	for name, provider := range map[string]aws.CredentialsProvider{
 		"SSO, legacy profile": legacy, "SSO session": session, "aws login": login, "SSO refresh refused": grant,
-		"assumed role":        stscreds.NewAssumeRoleProvider(stsExpired{}, "arn:aws:iam::111122223333:role/costhound"),
+		"assumed role": stscreds.NewAssumeRoleProvider(stsExpired{}, "arn:aws:iam::111122223333:role/costhound"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := New()
@@ -112,14 +119,17 @@ func TestExpiredLoginFromTheSDKProviders(t *testing.T) {
 			h := &fakeHTTP{status: 200, body: `<DescribeVolumesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeSet/></DescribeVolumesResponse>`}
 			cfg := aws.Config{Region: "eu-west-1", HTTPClient: h, RetryMaxAttempts: 1, Credentials: aws.NewCredentialsCache(provider)}
 			l.Attach(&cfg)
-			_, err := ec2.NewFromConfig(cfg).DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{})
-			if err == nil || len(h.seen) != 0 {
-				t.Fatalf("the read was sent or worked (%v)", err)
+			c := ec2.NewFromConfig(cfg)
+			for want := range 2 {
+				_, err := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{})
+				if err == nil || len(h.seen) != 0 {
+					t.Fatalf("the read was sent or worked (%v)", err)
+				}
+				if !IsExpiredCredentials(err) || fired != want {
+					t.Fatalf("read %d: expired %v, hook fired %d times: %v", want+1, IsExpiredCredentials(err), fired, err)
+				}
 			}
-			t.Log(err)
-			if !IsExpiredCredentials(err) || fired != 1 {
-				t.Fatalf("expired %v, hook fired %d times: %v", IsExpiredCredentials(err), fired, err)
-			}
+			_, err := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{})
 			var api smithy.APIError
 			if !errors.As(err, &api) && !ExpiredCredentialsText(err.Error()) {
 				t.Fatalf("the report's text of it doesn't read as expired: %v", err)
@@ -127,8 +137,8 @@ func TestExpiredLoginFromTheSDKProviders(t *testing.T) {
 		})
 	}
 
-	// AWS's own answers: an expired session token fires the hook; a denial,
-	// a key it doesn't know and a skewed clock don't.
+	// AWS's own answers: an expired session token twice fires the hook; a
+	// denial, a key it doesn't know and a skewed clock don't.
 	for body, want := range map[string]int{
 		`<Response><Errors><Error><Code>ExpiredToken</Code><Message>expired</Message></Error></Errors><RequestID>1</RequestID></Response>`:         1,
 		`<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>no</Message></Error></Errors><RequestID>1</RequestID></Response>`:     0,
@@ -139,8 +149,127 @@ func TestExpiredLoginFromTheSDKProviders(t *testing.T) {
 		l := New()
 		fired := 0
 		l.OnExpiredCredentials(func() { fired++ })
-		if _, err := client(l, &fakeHTTP{status: 400, body: body}).DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{}); err == nil || fired != want {
-			t.Errorf("%s: hook fired %d times, want %d (%v)", body, fired, want, err)
+		c := client(l, &fakeHTTP{status: 400, body: body})
+		for range 2 {
+			if _, err := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{}); err == nil {
+				t.Fatalf("%s: the read worked", body)
+			}
 		}
+		if fired != want {
+			t.Errorf("%s: hook fired %d times, want %d", body, fired, want)
+		}
+	}
+}
+
+// tokenJudge is AWS judging session tokens: a token it has marked expired is
+// refused with ExpiredToken; when timed, a token is refused once the local
+// clock passes its expiry, a latency after the read was signed.
+type tokenJudge struct {
+	mu      sync.Mutex
+	latency time.Duration
+	expires map[string]time.Time
+	dead    map[string]bool
+	sent    int
+}
+
+func (j *tokenJudge) Do(r *http.Request) (*http.Response, error) {
+	time.Sleep(j.latency)
+	tok := r.Header.Get("X-Amz-Security-Token")
+	j.mu.Lock()
+	j.sent++
+	exp, timed := j.expires[tok]
+	refused := j.dead[tok] || timed && time.Now().After(exp)
+	j.mu.Unlock()
+	status, body := 200, `<DescribeVolumesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeSet/></DescribeVolumesResponse>`
+	if refused {
+		status, body = 400, `<Response><Errors><Error><Code>ExpiredToken</Code><Message>The security token included in the request is expired</Message></Error></Errors><RequestID>1</RequestID></Response>`
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"text/xml"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func (j *tokenJudge) kill(tok string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.dead[tok] = true
+}
+
+// judged is an EC2 client on j whose run log counts the hook's calls.
+func judged(j *tokenJudge, creds aws.CredentialsProvider) (*ec2.Client, *int) {
+	l := New()
+	fired := new(int)
+	l.OnExpiredCredentials(func() { *fired++ })
+	cfg := aws.Config{Region: "eu-west-1", HTTPClient: j, RetryMaxAttempts: 8, Credentials: creds}
+	l.Attach(&cfg)
+	return ec2.NewFromConfig(cfg), fired
+}
+
+// A login that renews itself, at its renewal: a read signed just before the
+// credentials expire reaches AWS just after it and is refused as expired,
+// and the next read works with the renewed credentials. That is not an
+// expired login: the hook never fires, every time it happens.
+func TestRenewalBoundaryIsNotAnExpiredLogin(t *testing.T) {
+	// Timed, as the AWS SDK's credentials cache renews: a short lifetime and
+	// a latency; read 2 is signed just before the expiry.
+	j := &tokenJudge{latency: 100 * time.Millisecond, expires: map[string]time.Time{}, dead: map[string]bool{}}
+	gen := 0
+	c, fired := judged(j, aws.NewCredentialsCache(aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+		gen++
+		tok, exp := fmt.Sprintf("token-%d", gen), time.Now().Add(250*time.Millisecond)
+		j.mu.Lock()
+		j.expires[tok] = exp
+		j.mu.Unlock()
+		return aws.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret", SessionToken: tok, CanExpire: true, Expires: exp}, nil
+	})))
+	_, err1 := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{})
+	time.Sleep(100 * time.Millisecond)
+	_, err2 := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{})
+	_, err3 := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{})
+	if *fired != 0 || err1 != nil || err3 != nil {
+		t.Fatalf("hook fired %d times; reads: %v / %v / %v", *fired, err1, err2, err3)
+	}
+
+	// The same, without the clock: the provider hands out the token AWS
+	// has just stopped taking once, then the renewed one; twice over, so a
+	// renewal clears the earlier refusal.
+	j = &tokenJudge{expires: map[string]time.Time{}, dead: map[string]bool{}}
+	tok := "token-1"
+	c, fired = judged(j, aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+		return aws.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret", SessionToken: tok}, nil
+	}))
+	read := func() error {
+		_, err := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{})
+		return err
+	}
+	for _, next := range []string{"token-2", "token-3"} {
+		if err := read(); err != nil {
+			t.Fatal(err)
+		}
+		j.kill(tok)
+		if err := read(); !IsExpiredCredentials(err) {
+			t.Fatalf("the boundary read wasn't refused as expired: %v", err)
+		}
+		tok = next
+	}
+	if err := read(); err != nil || *fired != 0 {
+		t.Fatalf("hook fired %d times (%v)", *fired, err)
+	}
+}
+
+// A login that really expired (a session token that can't renew) fails the
+// next read too: the hook fires on that second read, and every later one.
+func TestExpiredLoginFiresOnTheNextRead(t *testing.T) {
+	j := &tokenJudge{expires: map[string]time.Time{}, dead: map[string]bool{}}
+	c, fired := judged(j, credentials.NewStaticCredentialsProvider("AKIDEXAMPLE", "secret", "token-1"))
+	if _, err := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{}); err != nil {
+		t.Fatal(err)
+	}
+	j.kill("token-1")
+	for want := range 3 {
+		if _, err := c.DescribeVolumes(context.Background(), &ec2.DescribeVolumesInput{}); !IsExpiredCredentials(err) || *fired != want {
+			t.Fatalf("read %d: hook fired %d times, want %d (%v)", want+2, *fired, want, err)
+		}
+	}
+	if j.sent != 4 {
+		t.Fatalf("%d reads sent", j.sent)
 	}
 }

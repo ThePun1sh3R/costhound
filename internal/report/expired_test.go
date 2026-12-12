@@ -24,8 +24,8 @@ func TestDisplayReasonThrottledSDKText(t *testing.T) {
 	}
 	for text, want := range map[string]string{
 		"Throttling": "Throttling", // the bare code, as before
-		"operation error EC2: DescribeVolumes, https response error StatusCode: 0, RequestID: , request send failed": "network error",
-		"operation error EC2: DescribeVolumes, https response error StatusCode: 500, RequestID: 1, api error InternalError: x":    "network error",
+		"operation error EC2: DescribeVolumes, https response error StatusCode: 0, RequestID: , request send failed":           "network error",
+		"operation error EC2: DescribeVolumes, https response error StatusCode: 500, RequestID: 1, api error InternalError: x": "network error",
 	} {
 		if got := displayReason(text); got != want {
 			t.Errorf("displayReason(%q) = %q, want %q", text, got, want)

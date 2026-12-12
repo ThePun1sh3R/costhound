@@ -272,9 +272,14 @@ func (r *Report) skipsToList() []inventory.Skip {
 	if r.Incomplete != CutCredentials {
 		return skips
 	}
-	return slices.DeleteFunc(slices.Clone(skips), func(s inventory.Skip) bool {
-		return strings.Contains(s.Error, context.Canceled.Error())
-	})
+	return slices.DeleteFunc(slices.Clone(skips), r.stopCancelled)
+}
+
+// stopCancelled reports whether s is a read that the stop cancelled after
+// the AWS login expired: part of the cut the banner names, not a skip of
+// its own.
+func (r *Report) stopCancelled(s inventory.Skip) bool {
+	return r.Incomplete == CutCredentials && strings.Contains(s.Error, context.Canceled.Error())
 }
 
 // blockedSet maps exact blocked region ids ("eu-west-1" or "account/eu-west-1").
@@ -467,7 +472,7 @@ func whereLabel(rs []string, scanned []string) string {
 	return strings.Join(list, ", ")
 }
 
-// PresentableSkips groups skips for the human "Couldn't check" section:
+// PresentableSkips groups skips for the AWS report's human "Couldn't check" section:
 // shortens reasons, collapses region-only message differences, and folds
 // per-resource notes of the same check into one row. Every skip whose
 // account+region is in the blocked set is hidden (blocked regions absorb all
