@@ -120,12 +120,12 @@ costhound gcp -check -projects <project-id> -json
 
 With one project, that project is the quota project. Pass `-quota-project` or set `$GOOGLE_CLOUD_QUOTA_PROJECT` to override; with two or more projects one of those is required.
 
-Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run. A NOTE names any project your key does not cover.
+Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role or command to run; a Google 400 (Google refused the request as invalid) is a FIX that no role fixes, so it never asks for a grant. A NOTE names any project your key does not cover. Composer, Vertex AI and Dataproc are probed in us-central1 first, then other UP regions (up to 8), passing over regions that don't offer the service.
 
 | Status | Meaning | Example |
 |---|---|---|
 | OK | Ready | `OK   login: default gcloud folder` · `OK   credentials: ADC type authorized_user (your own user login)` · `OK   quota-project: my-quota` · `OK   compute on my-proj: enabled and readable` |
-| NOTE | Not blocking | `NOTE storage on my-proj: Cloud Storage API is not enabled, so not scanned` · `NOTE recommender on my-proj: Recommender API is not enabled on my-proj, so Google's own recommendations (gcp-recommender) aren't read — gcloud services enable recommender.googleapis.com --project my-proj` · `NOTE catalog key: $COSTHOUND_GCP_CATALOG_KEY not set (snapshot prices will be used)` |
+| NOTE | Not blocking | `NOTE storage on my-proj: Cloud Storage API is not enabled, so not scanned` · `NOTE composer on my-proj: not offered in any of the 8 UP regions tried (the scan still reads every UP region)` · `NOTE recommender on my-proj: Recommender API is not enabled on my-proj, so Google's own recommendations (gcp-recommender) aren't read — gcloud services enable recommender.googleapis.com --project my-proj` · `NOTE catalog key: $COSTHOUND_GCP_CATALOG_KEY not set (snapshot prices will be used)` |
 | FIX | Must fix before a scan | `FIX  credentials: Application Default Credentials not found — gcloud auth application-default login` · `FIX  project my-proj: Cloud Resource Manager API is not enabled on my-proj — gcloud services enable cloudresourcemanager.googleapis.com --project my-proj` · `FIX  project my-proj: Google HTTP 403 — grant roles/viewer on project my-proj (or check the project ID)` · `FIX  recommender on my-proj: … — grant roles/recommender.viewer on project my-proj` · `FIX  monitoring on my-proj: Cloud Monitoring API is not enabled on my-proj, so the checks that read usage metrics (…) can't be judged — gcloud services enable monitoring.googleapis.com --project my-proj` · `FIX  quota-project: not set — set -quota-project or $GOOGLE_CLOUD_QUOTA_PROJECT` |
 
 A service-account ADC is FIX without a Team key. Sign in as yourself with `gcloud auth application-default login`.
