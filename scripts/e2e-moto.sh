@@ -4239,14 +4239,19 @@ def gate_passes(code, err_path, json_path):
         return f"exit {code}, reads failed that are not known moto gaps: {unknown}: {err[-500:]}"
     if rep.get("incomplete") or any(a.get("error") for a in rep.get("accounts") or []):
         return f"exit {code}, the scan is incomplete or an account failed: {err[-500:]}"
-    # Region- or account-wide reads moto answered with a 500 and no AWS error
-    # code, after the SDK's retries: the gate counts each of them for sure.
-    lost = [s for s in skips if not s.get("resource") and "StatusCode: 500" in s["error"] and "api error " not in s["error"]]
-    wide = [s for s in skips if not s.get("resource")]
+    # The reads the gate counts (report.GateFailedReads): region- or
+    # account-wide, not an owner/creator lookup, and an SDK failure with no
+    # AWS error code that isn't a 401/403 refusal (moto's 500s, 404s and
+    # bodies the SDK can't decode, after its retries).
+    enrichment = {"cloudtrail:LookupEvents", "tag:GetResources", "tag:GetResources (us-west-2)",
+                  "emr-serverless:ListTagsForResource", "neptune-graph:ListTagsForResource"}
+    lost = [s for s in skips if not s.get("resource") and s["what"] not in enrichment
+            and ("https response error" in s["error"] or "operation error " in s["error"])
+            and "api error " not in s["error"] and not re.search(r"StatusCode: 40[13]\b", s["error"])]
     m = re.search(r"CI gate skipped: (\d+) read\(s\) failed \(throttled/network/credentials\): (.*?); see ", err)
     if code == 0:
         if lost or m:
-            return f"exit 0 with {len(lost)} read(s) lost to a moto 500: the gate must exit 1 and say so: {err[-500:]}"
+            return f"exit 0 with {len(lost)} read(s) moto lost: the gate must exit 1 and say so: {err[-500:]}"
         return ""
     if code != 1 or not m:
         return f"exit {code}, want 0 (or 1 with 'CI gate skipped: N read(s) failed' for moto gaps only): {err[-500:]}"
@@ -4255,8 +4260,8 @@ def gate_passes(code, err_path, json_path):
     named = [re.sub(r" in account \d+$| in \S+$| \(account-wide\)$", "", x) for x in names]
     if [x for x in named if x not in moto_gaps]:
         return f"exit 1, the gate names failed reads that are not known moto gaps: {names}"
-    if not len(lost) <= n <= len(wide) or n < 1:
-        return f"exit 1, the gate counts {n} failed read(s), but the report has {len(lost)} lost to a 500 among {len(wide)} skipped: {err[-500:]}"
+    if n != len(lost) or n < 1:
+        return f"exit 1, the gate counts {n} failed read(s), but the report has {len(lost)} the gate should count: {err[-500:]}"
     gate_note = f"; the passing gate exited 1 with 'CI gate skipped' for {n} failed read(s), all known moto gaps"
     return ""
 
