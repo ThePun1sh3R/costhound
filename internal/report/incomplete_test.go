@@ -9,11 +9,12 @@ import (
 
 func TestIncompleteBanner(t *testing.T) {
 	for reason, want := range map[string]string{
-		"":             "",
-		CutTimeout:     "Incomplete scan: stopped by -timeout; the totals cover only what was read.",
-		CutInterrupted: "Incomplete scan: interrupted (Ctrl-C or SIGTERM); the totals cover only what was read.",
-		CutCredentials: "Incomplete scan: the AWS login expired during the scan; the totals cover only what was read.",
-		"other":        "Incomplete scan: the totals cover only what was read.",
+		"":               "",
+		CutTimeout:       "Incomplete scan: stopped by -timeout; the totals cover only what was read.",
+		CutInterrupted:   "Incomplete scan: interrupted (Ctrl-C or SIGTERM); the totals cover only what was read.",
+		CutCredentials:   "Incomplete scan: the AWS login expired during the scan; the totals cover only what was read.",
+		CutUnreadProject: "Incomplete scan: a project could not be read at all; the totals cover only the projects that were read.",
+		"other":          "Incomplete scan: the totals cover only what was read.",
 	} {
 		if got := IncompleteBanner(reason); got != want {
 			t.Errorf("IncompleteBanner(%q) = %q, want %q", reason, got, want)

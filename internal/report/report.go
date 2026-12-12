@@ -203,6 +203,9 @@ const (
 	CutTimeout     = "timeout"     // the -timeout deadline
 	CutInterrupted = "interrupted" // Ctrl-C (SIGINT) or SIGTERM
 	CutCredentials = "credentials" // AWS: the login expired during the scan
+	// GCP: a project's projects.get failed, so nothing in it was read
+	// (the other projects were). Set after the scan, never by a deadline.
+	CutUnreadProject = "unread-project"
 )
 
 // SetIncomplete marks the report as cut short for reason (CutTimeout or
@@ -229,6 +232,8 @@ func IncompleteBanner(reason string) string {
 		return "Incomplete scan: interrupted (Ctrl-C or SIGTERM); the totals cover only what was read."
 	case CutCredentials:
 		return "Incomplete scan: the AWS login expired during the scan; the totals cover only what was read."
+	case CutUnreadProject:
+		return "Incomplete scan: a project could not be read at all; the totals cover only the projects that were read."
 	}
 	return "Incomplete scan: the totals cover only what was read."
 }

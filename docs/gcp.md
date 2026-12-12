@@ -92,6 +92,14 @@ costhound looks for the login in this order: `$GOOGLE_APPLICATION_CREDENTIALS`, 
 
 With one `-projects` value, that project is the quota project. Otherwise pass `-quota-project <project-id>` or set `$GOOGLE_CLOUD_QUOTA_PROJECT`. costhound sends it as `x-goog-user-project` on every call so Google knows which project to count the call against.
 
+**A new project.** Google leaves the Cloud Resource Manager API off in a new project, and costhound's first call reads the project through it. Turn it on in the quota project (with one project, that is the project you scan):
+
+```
+gcloud services enable cloudresourcemanager.googleapis.com --project <quota-project-id>
+```
+
+That is the only API a scan needs to start. Another API that is off in the project you scan just means there is nothing of that kind to scan (a NOTE in `-check`). With a separate quota project, the APIs costhound reads must be on there too: `-check` and the scan name each one that is off with its own `gcloud services enable` line. Turning an API on needs `serviceusage.services.enable` (Owner, Editor or Service Usage Admin); costhound itself never turns anything on.
+
 Team, service account via ADC (for example `$GOOGLE_APPLICATION_CREDENTIALS`, or an attached account on the host):
 
 ```
@@ -118,7 +126,7 @@ Exit 0 when access is ready, or 1 when any line is FIX. Each FIX names the role 
 |---|---|---|
 | OK | Ready | `OK   login: default gcloud folder` · `OK   credentials: ADC type authorized_user (your own user login)` · `OK   quota-project: my-quota` · `OK   compute on my-proj: enabled and readable` |
 | NOTE | Not blocking | `NOTE storage on my-proj: API not enabled (nothing to scan there)` · `NOTE catalog key: $COSTHOUND_GCP_CATALOG_KEY not set (snapshot prices will be used)` |
-| FIX | Must fix before a scan | `FIX  credentials: Application Default Credentials not found — gcloud auth application-default login` · `FIX  project my-proj: … — grant roles/viewer on project my-proj` · `FIX  recommender on my-proj: … — grant roles/recommender.viewer on project my-proj` · `FIX  quota-project: not set — set -quota-project or $GOOGLE_CLOUD_QUOTA_PROJECT` |
+| FIX | Must fix before a scan | `FIX  credentials: Application Default Credentials not found — gcloud auth application-default login` · `FIX  project my-proj: Cloud Resource Manager API is not enabled on my-proj — gcloud services enable cloudresourcemanager.googleapis.com --project my-proj` · `FIX  project my-proj: Google HTTP 403 — grant roles/viewer on project my-proj` · `FIX  recommender on my-proj: … — grant roles/recommender.viewer on project my-proj` · `FIX  quota-project: not set — set -quota-project or $GOOGLE_CLOUD_QUOTA_PROJECT` |
 
 A service-account ADC is FIX without a Team key. Sign in as yourself with `gcloud auth application-default login`.
 
@@ -132,6 +140,8 @@ costhound gcp -projects <project-id> -out fixes
 ```
 
 With one project, that project is the quota project. Pass `-quota-project` or set `$GOOGLE_CLOUD_QUOTA_PROJECT` to override; with two or more projects one of those is required. Separate multiple project IDs with commas. To pass every project you can see, use `-projects $(gcloud projects list --format="value(projectId)" | paste -sd, -)`.
+
+A project costhound can't read at all (its `projects.get` fails) is not scanned, and stderr says why and what to do: `project my-proj wasn't read: Cloud Resource Manager API is not enabled on my-proj — gcloud services enable cloudresourcemanager.googleapis.com --project my-proj`. When no project could be read, costhound stops there with exit 1: no report, nothing saved. When some were read, the report covers those and starts with "Incomplete scan: a project could not be read at all", `-json` has `"incomplete": "unread-project"`, the run is not saved, and a CI gate exits 1.
 
 <details>
 <summary><b>Show every Google Cloud flag</b></summary>
@@ -249,13 +259,16 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 |---|---|
 | `Application Default Credentials not found` / `gcloud auth application-default login` | Run that login; a service-account ADC needs a Team key |
 | `Application Default Credentials not found at … (CLOUDSDK_CONFIG is set)` / `Application Default Credentials at … (CLOUDSDK_CONFIG is set) can't be read or is not a login file` | Run `gcloud auth application-default login` with the same `$CLOUDSDK_CONFIG`, or unset it to use the default gcloud folder |
-| `grant roles/viewer on project …` | Bind Viewer on the project |
+| `grant roles/viewer on project …` | Bind Viewer on the project (a real refusal: an API that is off gets the line below instead) |
+| `… API is not enabled on …` / `gcloud services enable <api> --project …` | Run that command (Owner, Editor or Service Usage Admin on that project), then `-check` again. On a new project this is usually the Cloud Resource Manager API |
+| `your login can't bill API calls to the quota project …` | Grant `roles/serviceusage.serviceUsageConsumer` on the quota project, or pass another one with `-quota-project` |
+| `project … wasn't read` / `nothing was scanned` | The line says why and what to do; fix it and scan again, or drop that project from `-projects` |
 | `grant roles/recommender.viewer on project …` | Bind Recommender Viewer on the project |
 | `quota-project: not set` / `-quota-project is required` | Pass `-quota-project` (a project you can bill API quota to, usually the one you scan) or set `$GOOGLE_CLOUD_QUOTA_PROJECT` |
 | `-projects requires …` | Find project IDs with `gcloud projects list` |
 | `credentials … (not allowed…)` / service accounts need Team | Upgrade, or switch to `gcloud auth application-default login` |
 | `project is not ACTIVE` | Use an ACTIVE project ID |
-| API NOTE, not FIX | API not enabled; nothing to scan there |
+| API NOTE, not FIX | API not enabled in the project you scan; nothing to scan there. Off in a separate quota project is a FIX with its `gcloud services enable` line |
 
 ## What it scans
 

@@ -161,7 +161,14 @@ func verify(args []string, stdout io.Writer) int {
 			}
 		}
 		if head.Incomplete != "" {
-			p("  It is marked incomplete (%q): -timeout or a stop signal cut the scan, so it covers only what was read.\n", head.Incomplete)
+			why := "-timeout or a stop signal cut the scan"
+			switch head.Incomplete {
+			case report.CutCredentials:
+				why = "the login expired during the scan"
+			case report.CutUnreadProject:
+				why = "a project in it could not be read"
+			}
+			p("  It is marked incomplete (%q): %s, so it covers only what was read.\n", head.Incomplete, why)
 		}
 		if head.Redaction != nil {
 			p("  It is a redacted copy; the full report's SHA-256 is %s (the file -redact-full saved).\n", head.Redaction.Commitment)
