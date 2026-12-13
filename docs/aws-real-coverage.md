@@ -54,19 +54,24 @@ Lambda on a Free plan account: a function gets at most 512 MB and the account ru
 
 ## Aged run
 
-`--aged --yes` plants the three checks below, writes `.e2e/real-undo-<run>.txt` and a plant record beside it (`.e2e/real-aged-<run>.txt`), and leaves the resources running. Before day 91, `--check-aged <run>` reports the days left and keeps the plant running, even with `--yes`. Once all three are due, `--check-aged <run> --yes` scans with `-usage-days` set to the plant's whole age, reports which checks fired, then deletes the resources and runs the cleanup proof. Use `--cleanup <run> --yes` to delete the plant at any time without scanning. Without `--yes`, these commands show their plans.
+`--aged --yes` plants the six checks below and leaves them running. It copies `real-undo-<run>.txt` and `real-aged-<run>.txt` from `.e2e/` to `SMOKE_RECORD_DIR` (default `~/.local/share/costhound-smoke`). Both `--check-aged` and `--cleanup` accept a run ID or the corresponding file path. Set the same `SMOKE_RECORD_DIR` on later runs if you override it. The undo and plant records in that directory let you resume from another worktree.
 
-The picked run uses the script's eu-north-1 list-price estimates from 2026-12-12. Its target is about $5 for the 91-day window.
+Run `--check-aged <run> --keep-later --yes` on day 1 (allow about 26 hours for AWS metrics) and day 30. It scans unread due checks in separate windows with `-usage-days 1`, `30` or `91`, depending on what is due. CloudWatch retains 1-minute data for 15 days and 5-minute data for 63 days. The stale-table check reads 90 full UTC days plus today using daily sums. Day 0 only shows what is due later.
+
+On an early pass with `--keep-later`, the script deletes the billable resources it just proved, verifies they are gone and records the completed checks. It keeps the alarm, table and free supporting resources for the next read. On day 91 it reads the remaining checks and runs full cleanup and proof. Omit `--keep-later` to clean up the whole plant after any successful read. A failed read keeps the plant, saves the report JSON and stderr beside the plant record, and prints the cleanup command. Use `--cleanup <run> --yes` to delete without scanning. Omitting `--yes` shows the plan.
 
 ### Picked (planted by `--aged`)
 
 | Check | Due (days) | Stay-up cost | What is planted |
 |---|---|---|---|
-| `idle-provisioned-concurrency` | 1 | ~$0.05/day (128 MB × 1) | Lambda function, published version, provisioned concurrency 1, never invoked |
-| `orphan-alarm` | 30 | ~$0.10/month | standard-resolution CloudWatch alarm on a never-launched InstanceId (INSUFFICIENT_DATA) |
-| `dynamodb-stale-ondemand` | 91 | ~$0 (empty on-demand table) | PAY_PER_REQUEST table, no reads or writes |
+| `quiet-api-cache` | 1 | ~$0.50/day, `TODO-PRICE` | Regional REST API with a 0.5 GB cache, method caching enabled and no requests |
+| `fargate-oversized` | 1 | ~$0.60/day plus ~$0.12/day if public IPv4 is needed, `TODO-PRICE` | One settled 0.5 vCPU/1 GiB task with a small CPU and memory load. Uses a default VPC subnet and assigns a public IPv4 for the public image pull only if the subnet routes out through an internet gateway. |
+| `quiet-load-balancer` | 1 | ~$0.55/day, `TODO-PRICE` | Internal ALB with a listener and exactly one IP target on an unused private address in its own VPC. The check counts registered targets regardless of health. |
+| `idle-provisioned-concurrency` | 1 | ~$0.05/day, `TODO-PRICE` | 128 MB Lambda version, provisioned concurrency 1, never invoked. Planted last and skipped if AWS refuses the allocation because of the account quota. |
+| `orphan-alarm` | 30 | $0 within the 10 free alarms | Standard-resolution CloudWatch alarm on a never-launched InstanceId (INSUFFICIENT_DATA) |
+| `dynamodb-stale-ondemand` | 91 | $0 | Empty PAY_PER_REQUEST table with no reads or writes |
 
-About **$0.05 a day**, about **$4.85** for 91 days (mostly provisioned concurrency; the alarm is ~$0.30 over that window).
+Budget about **$1.85 for the first day** using the estimates above, then **$0** once the four billable resources are removed. Verify the eu-north-1 prices and free alarm capacity before planting.
 
 ### Rejected (still planted-aged in the table below; not in `--aged`)
 
@@ -75,14 +80,12 @@ About **$0.05 a day**, about **$4.85** for 91 days (mostly provisioned concurren
 | `nat-cross-az` | two NAT gateways plus ~8 GB/day (~$5 in two days alone) |
 | `nlb-cross-zone` | NLB hourly fee plus 12–16 GB/day through it |
 | `nat-share-nonprod` | two NAT gateways for days |
-| `quiet-load-balancer` | ALB ~$0.54/day; too much over a 30–91 day wait |
 | `dynamodb-ondemand-steady` | needs steady traffic priced above provisioned |
 | `idle-dynamodb-index` | GSI at ≥$1/month for ~90 days |
 | `dynamodb-autoscaling-floor` | autoscaling minimum ~$10/month above use for 15 days |
 | `aurora-serverless-pause` | Aurora Serverless v2 ACU hourly for 14 days |
 | `idle-ecs-service` | Fargate plus ALB for 16 days |
 | `ecs-cluster-overprovisioned` | three EC2 container instances for 15 days |
-| `fargate-oversized` | Fargate 512/1024 left up through the long window |
 | `elasticache-oversized` | non-burstable node for 31 days |
 | `rds-oversized` | non-burstable class (e.g. db.m5.xlarge); Free-plan instance caps |
 | `rds-piops-to-gp3` | Free plan refuses io1 |
@@ -98,7 +101,6 @@ About **$0.05 a day**, about **$4.85** for 91 days (mostly provisioned concurren
 | `opensearch-oversized` | ~$0.30/hour |
 | `idle-db-cluster` | Aurora writer hourly through the long window |
 | `aurora-storage-config` | Aurora cluster cost for a $20/month change |
-| `quiet-api-cache` | 0.5 GB stage cache ~$0.02/hour |
 | `ebs-provisioned-performance` | needs ≥$5/month of extra IOPS for 15 days |
 | `eks-overrequested` | EKS control plane ~$0.10/hour |
 | `eks-nodegroup-underused` | EKS plus 2+ Free Tier nodes |
@@ -112,11 +114,11 @@ Each estimate covers a separate plant stopped at the end of its own window. Cost
 
 | Check | Days | AWS Free plan | Cost for the window | Suggestion |
 |---|---:|---|---|---|
-| `orphan-alarm` | 30 | Yes, no block listed | ~$0.10 at $0.10/month | Yes, keep the cheap CloudWatch check. |
+| `orphan-alarm` | 30 | Yes | $0 within the 10 free standard-resolution alarms | Picked. |
 | `nat-cross-az` | 2 | Yes, NAT and EC2 are planted | ~$6.22 using two NATs at $0.045/h, two public IPv4s, one t3.micro with a root disk and 16 GB of processing plus one cross-AZ leg. `TODO-PRICE` regional rates. | No, the network traffic and gateways alone consume the budget. |
 | `nlb-cross-zone` | 2 | Unknown for this NLB setup | ~$2.31–$2.35 at $0.0225/h plus $0.006 per GB-equivalent NLCU for 24–32 GB and two t3.micro targets with disks. `TODO-PRICE` NLCU dimensions and regional rates. | No, two healthy targets and steady traffic make it more involved. |
 | `nat-share-nonprod` | 2 | Yes, NAT and EC2 are planted | ~$6.06 using two NATs, two public IPv4s, two t3.micro clients with disks and about 4 GB of processing. `TODO-PRICE` regional rates. | No, two gateways and clients for one check. |
-| `quiet-load-balancer` | 1 | Yes, ALB and EC2 are planted | ~$0.81 for an internal ALB at $0.0225/h plus one private t3.micro at $0.0104/h and an 8 GiB gp3 root disk. `TODO-PRICE` regional compute and LCU usage. | Yes, reuse the ALB setup and attach one quiet target. |
+| `quiet-load-balancer` | 1 | Yes, ALB is planted in the core stage | ~$0.55 for an internal ALB at $0.0225/h. `TODO-PRICE` regional rate and LCU usage. | Picked with a single unused IP target. |
 | `dynamodb-stale-ondemand` | 91 | Yes, DynamoDB is planted | ~$0 for an empty table with no requests, backups or streams. | Yes, keep the check for a long run with almost no marginal cost. |
 | `dynamodb-ondemand-steady` | 91 | Yes, DynamoDB is planted | At least ~$14.96 in excess spend at $5/month. `TODO-PRICE` add the provisioned-equivalent spend and storage for the chosen workload. | No, three months of metered traffic. |
 | `idle-dynamodb-index` | 90 | Unknown for the GSI setup | At least ~$2.96 in index charges at $1/month. `TODO-PRICE` base table and writes. | No, three months and deliberate writes to seed the index. |
@@ -125,7 +127,7 @@ Each estimate covers a separate plant stopped at the end of its own window. Cost
 | `aurora-serverless-pause` | 14 | Unknown for Serverless v2 | ~$20.16 at 0.5 ACU × 336 h × an assumed $0.12/ACU-h. `TODO-PRICE` regional ACU rate, storage and I/O. | No, two weeks at a chargeable minimum. |
 | `idle-ecs-service` | 16 | Yes, Fargate and ALB are planted | ~$13.38 for one 0.25 vCPU/0.5 GiB Fargate task plus an internal ALB using the fallback rates. `TODO-PRICE` regional rates and any LCU or IPv4 charges. | No, the ALB alone costs ~$8.64 over the window. |
 | `ecs-cluster-overprovisioned` | 15 | Yes, EC2 is planted, subject to capacity quota | ~$12.18 for three t3.micro instances with 8 GiB gp3 roots. `TODO-PRICE` regional rates and any public IPv4s. | No, three hosts for two weeks. |
-| `fargate-oversized` | 1 | Yes, Fargate is planted | ~$0.59 for one private Linux x86 task at 0.5 vCPU × $0.04048 and 1 GiB × $0.004445 per hour. `TODO-PRICE` regional rates and image access if a public IP or endpoint is needed. | Yes, use a settled service with a small steady CPU and memory load. |
+| `fargate-oversized` | 1 | Yes, Fargate is planted | ~$0.60 for one Linux x86 task at 0.5 vCPU × $0.04048 and 1 GiB × $0.004445 per hour, plus ~$0.12 if public IPv4 is needed. `TODO-PRICE` regional rates. | Picked with one settled task. |
 | `elasticache-oversized` | 31 | Unknown for a non-burstable node | `TODO-PRICE` 744 × non-burstable node-hour rate, plus traffic. | No, a month of non-burstable node charges. |
 | `rds-oversized` | 2 | No for the proposed `db.m5.xlarge` under the Free-plan instance limits | At least ~$17.09 at $0.356/h for a single-AZ PostgreSQL db.m5.xlarge. `TODO-PRICE` regional instance and storage rates. | No, the proposed instance is outside the plan limits. |
 | `rds-piops-to-gp3` | 2 | No, the doc records io1 refusal | ~$8.17 using $0.016/h for db.t4g.micro plus 100 GiB at $0.125 and 1,000 IOPS at $0.10 each per month. `TODO-PRICE` exact RDS io1 and regional rates. | No, requires io1. |
@@ -141,15 +143,13 @@ Each estimate covers a separate plant stopped at the end of its own window. Cost
 | `opensearch-oversized` | 2 | Unknown for the xlarge node, only t3.small.search is planted | At least ~$14.40 at the doc's $0.30/h, plus any EBS charges. `TODO-PRICE` exact node and storage rates. | No, uses the budget before storage. |
 | `idle-db-cluster` | 1 | Unknown for the Aurora writer class | ~$1.75 if the writer is $0.073/h. `TODO-PRICE` exact Aurora writer rate, storage and background I/O. | No, verify the writer is available on the plan first. |
 | `aurora-storage-config` | 2 | Unknown for the required Aurora setup | `TODO-PRICE` 48 × writer hourly rate plus storage and the I/O needed to reach the $20/month savings threshold. | No, the required I/O or instance cost depends on the workload. |
-| `quiet-api-cache` | 1 | Yes, the data stage plants a 0.5 GB cache | ~$0.48 at $0.02/h for the cache and no client requests. | Yes, enable method caching and leave the stage idle. |
+| `quiet-api-cache` | 1 | Yes, the data stage plants a 0.5 GB cache | ~$0.50 at $0.02/h for the cache and no client requests. `TODO-PRICE` regional rate. | Picked with method caching enabled. |
 | `ebs-provisioned-performance` | 15 | Yes with gp3, which the compute stage plants. io1 is blocked. | ~$6.84 for a t3.micro, two 8 GiB gp3 volumes and 1,000 paid IOPS on the data volume at $0.005/IOPS-month. `TODO-PRICE` regional rates. | No, the small host and extra IOPS still exceed $5 over 15 days. |
 | `eks-overrequested` | 1 | Yes, EKS control plane and Free Tier EC2 types are documented | ~$2.67 for EKS at $0.10/h plus a t3.micro and root disk. `TODO-PRICE` node sizing, Container Insights and regional rates. | No for the first batch, add when a node and Container Insights can be shared. |
 | `eks-nodegroup-underused` | 1 | Yes for the listed Free Tier types, subject to quota | ~$7.04 for EKS plus two m7i-flex.large nodes at $0.09576/h with 8 GiB gp3 roots. `TODO-PRICE` regional rates and Container Insights. | No, two nodes push this above the batch budget. |
 | `idle-rds-proxy` | 2 | Unknown for RDS Proxy, db.t4g.micro is planted | ~$2.21 for a two-vCPU proxy at an assumed $0.015/vCPU-h and a db.t4g.micro at $0.016/h. `TODO-PRICE` regional rates, storage and Secrets Manager. | No, confirm proxy availability and the vCPU minimum first. |
 | `burstable-surplus-credits` | 8 | Unknown for t3.small in Unlimited mode, smaller T3 instances are planted | ~$19.52 for t3.small plus 8 GiB gp3 and continuous full CPU, assuming 1.6 surplus vCPU-h/h at $0.05/vCPU-h. `TODO-PRICE` region and actual load. | No, deliberate surplus credit burn makes it expensive. |
 | `off-hours` | 14–28 | Yes for an EC2 fixture, with a CostHound Team scan | ~$3.79–$7.58 for a private t3.micro with an 8 GiB gp3 root running continuously and generating daily patterned load. `TODO-PRICE` regional and telemetry rates. | No, keep the scheduled Team scenario separate. |
-
-First additions to review are `quiet-api-cache`, `fargate-oversized` and `quiet-load-balancer`, about $1.88 combined for their one-day windows at the reference rates above.
 
 ## Every check
 
@@ -190,7 +190,7 @@ First additions to review are `quiet-api-cache`, `fargate-oversized` and `quiet-
 | `s3-versions-no-expiry` | free | planted-now | data, u1: versioned bucket with no rule that expires old versions | e2e-moto.sh |
 | `r53-unused-health-check` | free | planted-now | network, u1: Route 53 CALCULATED health check with no children, used by no record (calculated checks bill like AWS-endpoint checks: the first 50 are free) | e2e-moto.sh |
 | `empty-hosted-zone` | free | planted-now | network, u1: public hosted zone costhound-smoke-<id>.com with only its NS and SOA records (a zone deleted within 12 hours is not billed) | e2e-moto.sh |
-| `orphan-alarm` | free | planted-aged | 30 days: an alarm in INSUFFICIENT_DATA on a metric nothing publishes ($0.10 a month) | e2e-moto.sh, e2e-pro29p.sh |
+| `orphan-alarm` | free | planted-aged | 30 days: an alarm in INSUFFICIENT_DATA on a metric nothing publishes ($0 within the 10 free alarms) | e2e-moto.sh, e2e-pro29p.sh |
 | `idle-dms-instance` | free | blocked-by-free-plan | DMS is not in the Free plan; it also needs 7 days | e2e-moto.sh |
 | `unused-workspace` | free | blocked-by-free-plan | WorkSpaces is not in the Free plan (and not offered in eu-north-1); it also needs 30 days | e2e-pro29r.sh |
 | `unused-capacity-reservation` | free | blocked-by-free-plan | the Free plan denies ec2:CreateCapacityReservation; it also needs a day | e2e-moto.sh, e2e-pro30a.sh |
@@ -219,7 +219,7 @@ First additions to review are `quiet-api-cache`, `fargate-oversized` and `quiet-
 | `quiet-accelerator` | pro | blocked-by-free-plan | Global Accelerator is not in the Free plan | e2e-pro29w.sh, e2e-pro30a.sh |
 | `lambda-errors` | pro | blocked-by-free-plan | the Free plan caps a function at 512 MB and a new account runs 5 calls at once: crossing the check's $5 floor at 512 MB takes about 20,000 s of failing calls, about 68 minutes, longer than the run waits (40). Where the account runs 20 or more calls at once, compute plants it: a 512 MB x86 function that sleeps 180 s and then fails, called 130 times asynchronously with retries off; the run waits for 112 errors (about $5.10 a month projected; about $0.20 once, inside the Lambda free tier). Otherwise it is reported SKIPPED with the account's concurrency | e2e-pro29j.sh |
 | `lambda-timeouts` | pro | planted-now | compute, u1: 128 MB function with a 1 s timeout that sleeps 3 s, called 110 times; the run waits for 100 calls in CloudWatch (the check needs 100 or more, p90 duration at the timeout) | e2e-pro29j.sh |
-| `idle-provisioned-concurrency` | pro | planted-aged | 1 day: provisioned concurrency of 1 on a 128 MB alias that nobody calls (about $0.05 a day) | e2e-moto.sh, e2e-pro29j.sh |
+| `idle-provisioned-concurrency` | pro | planted-aged | 1 day: provisioned concurrency of 1 on a 128 MB published version that nobody calls (about $0.05 a day, `TODO-PRICE`) | e2e-moto.sh, e2e-pro29j.sh |
 | `aurora-serverless-pause` | pro | planted-aged | 14 days: Aurora Serverless v2 with a 0.5 ACU minimum, idle | e2e-moto.sh, e2e-pro30b.sh, e2e-pro30e.sh |
 | `idle-ecs-service` | pro | planted-aged | 16 days: Fargate service behind an ALB target group with no requests | e2e-bundle.sh, e2e-moto.sh, e2e-pro30e.sh |
 | `ecs-cluster-overprovisioned` | pro | planted-aged | 15 days: three EC2 container instances of one type with little reserved | e2e-pro29l.sh |
