@@ -64,10 +64,10 @@ On an early pass with `--keep-later`, the script deletes the billable resources 
 
 | Check | Due (days) | Stay-up cost | What is planted |
 |---|---|---|---|
-| `quiet-api-cache` | 1 | ~$0.50/day, `TODO-PRICE` | Regional REST API with a 0.5 GB cache, method caching enabled and no requests |
-| `fargate-oversized` | 1 | ~$0.60/day plus ~$0.12/day if public IPv4 is needed, `TODO-PRICE` | One settled 0.5 vCPU/1 GiB task with a small CPU and memory load. Uses a default VPC subnet and assigns a public IPv4 for the public image pull only if the subnet routes out through an internet gateway. |
-| `quiet-load-balancer` | 1 | ~$0.55/day, `TODO-PRICE` | Internal ALB with a listener and exactly one IP target on an unused private address in its own VPC. The check counts registered targets regardless of health. |
-| `idle-provisioned-concurrency` | 1 | ~$0.05/day, `TODO-PRICE` | 128 MB Lambda version, provisioned concurrency 1, never invoked. Planted last and skipped if AWS refuses the allocation because of the account quota. |
+| `quiet-api-cache` | 1 | ~$0.48/day | Regional REST API with a 0.5 GB cache, method caching enabled and no requests |
+| `fargate-oversized` | 1 | ~$0.65/day plus ~$0.12/day if public IPv4 is needed | One settled 0.5 vCPU/1 GiB task with a small CPU and memory load. Uses a default VPC subnet and assigns a public IPv4 for the public image pull only if the subnet routes out through an internet gateway. |
+| `quiet-load-balancer` | 1 | ~$0.57/day | Internal ALB with a listener and exactly one IP target on an unused private address in its own VPC. The check counts registered targets regardless of health. |
+| `idle-provisioned-concurrency` | 1 | ~$0.05/day | 128 MB Lambda version, provisioned concurrency 1, never invoked. Planted last and skipped if AWS refuses the allocation because of the account quota. |
 | `orphan-alarm` | 30 | $0 within the 10 free alarms | Standard-resolution CloudWatch alarm on a never-launched InstanceId (INSUFFICIENT_DATA) |
 | `dynamodb-stale-ondemand` | 91 | $0 | Empty PAY_PER_REQUEST table with no reads or writes |
 

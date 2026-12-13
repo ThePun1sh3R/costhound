@@ -118,12 +118,15 @@ AGED_CHECKS=(quiet-api-cache fargate-oversized quiet-load-balancer idle-provisio
 declare -A AGED_DAYS=([quiet-api-cache]=1 [fargate-oversized]=1 [quiet-load-balancer]=1
   [idle-provisioned-concurrency]=1 [orphan-alarm]=30 [dynamodb-stale-ondemand]=91)
 AGED_WINDOWS=(1 30 91)
-# TODO-PRICE: estimated USD per day. Verify these regional rates before planting.
+# USD per day, eu-north-1 list prices read from the AWS Price List on 2026-12-13:
+# API Gateway 0.5 GB cache $0.020/h; Fargate $0.0445 per vCPU-h and $0.0049 per GB-h
+# (0.5 vCPU + 1 GiB); public IPv4 $0.005/h; ALB $0.02394/h (an idle ALB uses ~0 LCU);
+# Lambda provisioned concurrency $0.0000044248 per GB-s (128 MB, concurrency 1).
 # See docs/aws-real-coverage.md. The Fargate IPv4 surcharge applies only when needed.
-AGED_API_CACHE_RATE=0.50
-AGED_FARGATE_RATE=0.60
+AGED_API_CACHE_RATE=0.48
+AGED_FARGATE_RATE=0.65
 AGED_FARGATE_IPV4_RATE=0.12
-AGED_ALB_RATE=0.55
+AGED_ALB_RATE=0.57
 AGED_LAMBDA_PC_RATE=0.05
 
 # ---- the cleanup's lists. A normal run fills them as it creates (track,
@@ -499,10 +502,10 @@ print_plan() {
       'BEGIN { daily = cache + fargate + ipv4 + alb + lambda; printf "%.2f %.2f\n", daily, 30 * daily }')"
     log "plan: --aged in $R (leave running until --check-aged)"
     echo "   It will create and LEAVE RUNNING:"
-    echo "   quiet-api-cache              REST API with an enabled 0.5 GB stage cache (due day 1; ~\$$AGED_API_CACHE_RATE/day, TODO-PRICE)"
-    echo "   fargate-oversized            one settled 0.5 vCPU/1 GiB task (~\$$AGED_FARGATE_RATE/day plus ~\$$AGED_FARGATE_IPV4_RATE/day if public IPv4 is needed for image pull; due day 1, TODO-PRICE)"
-    echo "   quiet-load-balancer          internal ALB, one unused private IP target (due day 1; ~\$$AGED_ALB_RATE/day, TODO-PRICE)"
-    echo "   idle-provisioned-concurrency 128 MB Lambda version with concurrency 1, if the quota allows it (due day 1; ~\$$AGED_LAMBDA_PC_RATE/day, TODO-PRICE)"
+    echo "   quiet-api-cache              REST API with an enabled 0.5 GB stage cache (due day 1; ~\$$AGED_API_CACHE_RATE/day)"
+    echo "   fargate-oversized            one settled 0.5 vCPU/1 GiB task (~\$$AGED_FARGATE_RATE/day plus ~\$$AGED_FARGATE_IPV4_RATE/day if public IPv4 is needed for image pull; due day 1)"
+    echo "   quiet-load-balancer          internal ALB, one unused private IP target (due day 1; ~\$$AGED_ALB_RATE/day)"
+    echo "   idle-provisioned-concurrency 128 MB Lambda version with concurrency 1, if the quota allows it (due day 1; ~\$$AGED_LAMBDA_PC_RATE/day)"
     echo "   orphan-alarm                 CloudWatch alarm on a gone InstanceId (due day 30; \$0 within the 10 free alarms)"
     echo "   dynamodb-stale-ondemand      empty on-demand DynamoDB table (due day 91; \$0)"
     echo "   Budget about \$$AGED_DAY_COST for day 1 with all four billable resources and public IPv4."
