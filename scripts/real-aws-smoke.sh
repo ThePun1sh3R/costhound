@@ -812,7 +812,26 @@ undo() {
 after() { # after <delete's index> <wait...>
   case "$FAILED" in *" $1 "*) echo "skipped: its delete failed"; return 0 ;; esac
   shift
-  "$@"
+  if [ "$#" -eq 6 ] && [ "$1 $2 $3 $4 $5" = 'aws ec2 wait instance-terminated --instance-ids' ]; then
+    wait_instance_terminated "$6"
+  else
+    "$@"
+  fi
+}
+wait_instance_terminated() {
+  local out rc=0 probe
+  out=$(aws ec2 wait instance-terminated --instance-ids "$1" 2>&1) || rc=$?
+  [ -z "$out" ] || printf '%s\n' "$out"
+  [ "$rc" -ne 0 ] || return 0
+  # The waiter can time out without saying the instance is gone. Ask by ID
+  # once so cleanup can classify a definite NotFound through already_gone.
+  if [[ $(last_line "$out") == *"Waiter InstanceTerminated failed: Max attempts exceeded"* ]] &&
+    ! expired "$out" && ! probe=$(q ec2 describe-instances --instance-ids "$1" 2>&1); then
+    if expired "$probe" || [[ $(last_line "$probe") == *"(InvalidInstanceID.NotFound)"* ]]; then
+      printf '%s\n' "$probe"
+    fi
+  fi
+  return "$rc"
 }
 track() {
   local ph=$1 cls=$2 label=$3 del=() h e
