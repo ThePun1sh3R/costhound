@@ -16,8 +16,8 @@
 #   --aged     plant the six checks in docs/aws-real-coverage.md (Aged run)
 #              and leave them running. Copies .e2e/real-undo-<run>.txt and
 #              .e2e/real-aged-<run>.txt to SMOKE_RECORD_DIR (default
-#              ~/.local/share/costhound-smoke). About $1.85 for the first day,
-#              then $0 if the four billable resources are removed.
+#              ~/.local/share/costhound-smoke). The plan estimates daily and
+#              monthly charges until the four billable resources are removed.
 #   --check-aged <run>  scan an earlier --aged plant: <run> is its id
 #              (costhound-smoke-N, or just the number) or the plant record's
 #              path. Scans unread due checks with one -usage-days per window.
@@ -48,7 +48,7 @@
 # and the script reads no secrets): log in fresh before a long run. If the
 # session expires anyway, the run stops at the first "session has expired"
 # answer, without retrying: it writes what is left to .e2e/real-left-<run>.txt,
-# prints how to log in and finish with --cleanup, and exits 3.
+# prints how to log in and resume the interrupted read or cleanup, and exits 3.
 # Exit codes: 0 pass and clean, 1 a failed check or not clean, 2 bad arguments,
 # 3 the session expired (the cleanup is unfinished), 129/130/143 stopped by a signal.
 #
@@ -118,13 +118,18 @@ AGED_CHECKS=(quiet-api-cache fargate-oversized quiet-load-balancer idle-provisio
 declare -A AGED_DAYS=([quiet-api-cache]=1 [fargate-oversized]=1 [quiet-load-balancer]=1
   [idle-provisioned-concurrency]=1 [orphan-alarm]=30 [dynamodb-stale-ondemand]=91)
 AGED_WINDOWS=(1 30 91)
-# TODO-PRICE: verify regional rates before planting. See docs/aws-real-coverage.md.
-AGED_DAY_COST=1.85
+# TODO-PRICE: estimated USD per day. Verify these regional rates before planting.
+# See docs/aws-real-coverage.md. The Fargate IPv4 surcharge applies only when needed.
+AGED_API_CACHE_RATE=0.50
+AGED_FARGATE_RATE=0.60
+AGED_FARGATE_IPV4_RATE=0.12
+AGED_ALB_RATE=0.55
+AGED_LAMBDA_PC_RATE=0.05
 
 # ---- the cleanup's lists. A normal run fills them as it creates (track,
 # maybe, undo, below); --cleanup fills them from the run's undo file
 # (replay_load) before anything runs.
-UNDO=() UNDO_LABEL=() PROBES=() NPROBES=() NOTES=() BYNAME=" " ECS_ROLE_MADE="" FILE_ACCOUNT=""
+UNDO=() UNDO_LABEL=() MAYBE=() PROBES=() NPROBES=() NOTES=() BYNAME=" " ECS_ROLE_MADE="" FILE_ACCOUNT=""
 PRUNE=0
 declare -A PRUNE_LABELS=()
 # undo_order: the UNDO indexes in the order the cleanup runs them: phases
@@ -292,14 +297,31 @@ declare -A AGED_NEEDLES=() AGED_SKIP=() AGED_READ=()
 AGED_DUE=()
 # aged_sval <key>: read key=value from the aged plant record (plain text, never eval).
 aged_sval() { awk -v key="$1=" 'index($0, key) == 1 { print substr($0, length(key) + 1); exit }' "$AGEDFILE"; }
-# resolve_record <undo|aged> <id-or-path>: the durable copy takes precedence
-# for a run ID. An explicit path can also point at a record moved elsewhere.
+# The undo file contains delete commands. Only use a record directory the
+# current user owns and other users cannot write.
+check_record_dir() {
+  local mode
+  if [ -d "$RECORD_DIR" ] && [ -O "$RECORD_DIR" ] &&
+    mode=$(stat -Lc '%a' -- "$RECORD_DIR") && (( (8#$mode & 022) == 0 )); then
+    return 0
+  fi
+  echo "Unsafe record directory $RECORD_DIR: it must be owned by the current user and must not be group- or world-writable" >&2
+  exit 2
+}
+is_run_id() { [[ $1 =~ ^(costhound-smoke-)?[0-9]+$ ]]; }
+# resolve_record <undo|aged> <id-or-path>: prefer the durable copy for a run
+# ID after checking both copies agree. An explicit path selects one copy.
 resolve_record() {
-  local kind=$1 arg=$2 path file=real-$1-costhound-smoke-${2#costhound-smoke-}.txt
+  local kind=$1 arg=$2 path local_file durable_file file=real-$1-costhound-smoke-${2#costhound-smoke-}.txt
   case "$arg" in /*) path=$arg ;; *) path=$HERE/$arg ;; esac
-  if [[ $arg =~ ^(costhound-smoke-)?[0-9]+$ ]]; then
-    if [ -f "$RECORD_DIR/$file" ]; then
-      path=$RECORD_DIR/$file
+  if is_run_id "$arg"; then
+    local_file=$PWD/.e2e/$file durable_file=$RECORD_DIR/$file
+    if [ -f "$durable_file" ]; then
+      if [ -f "$local_file" ] && ! cmp -s -- "$local_file" "$durable_file"; then
+        echo "Record copies differ: $local_file and $durable_file" >&2
+        exit 2
+      fi
+      path=$durable_file
     elif [ "$kind" = undo ]; then
       path=.e2e/$file
     else
@@ -329,6 +351,7 @@ load_aged() {
     echo "$AGEDFILE has an invalid run id or plant time (an unfinished plant can be deleted with --cleanup)" >&2
     exit 2
   fi
+  if is_run_id "$CHECK_AGED"; then resolve_record undo "$run" > /dev/null; fi
   UNDOFILE=$(resolve_record undo "$(dirname "$AGEDFILE")/real-undo-$run.txt")
   load_undo
   if [ "$STAGES" != aged ] || [ "$RUN" != "$run" ] || [ "$R" != "$(aged_sval region)" ] ||
@@ -373,6 +396,9 @@ load_aged() {
     if [ "$AGE" -ge "${AGED_DAYS[$check]}" ] && [ -z "${AGED_READ[$check]:-}" ]; then AGED_DUE+=("$check"); fi
   done
 }
+if [ -n "$AGED$CHECK_AGED$CLEANUP_OF" ] && [[ -e $RECORD_DIR || -L $RECORD_DIR ]]; then
+  check_record_dir
+fi
 if [ -n "$CLEANUP_OF" ]; then
   # --cleanup: the run, its region and what it made come from its undo file.
   UNDOFILE=$(resolve_record undo "$CLEANUP_OF")
@@ -466,15 +492,22 @@ stage_list() { # every check a stage plants, comma-separated
 
 print_plan() {
   if [ -n "$AGED" ]; then
+    local month_cost
+    read -r AGED_DAY_COST month_cost <<< "$(LC_ALL=C awk -v cache="$AGED_API_CACHE_RATE" \
+      -v fargate="$AGED_FARGATE_RATE" -v ipv4="$AGED_FARGATE_IPV4_RATE" \
+      -v alb="$AGED_ALB_RATE" -v lambda="$AGED_LAMBDA_PC_RATE" \
+      'BEGIN { daily = cache + fargate + ipv4 + alb + lambda; printf "%.2f %.2f\n", daily, 30 * daily }')"
     log "plan: --aged in $R (leave running until --check-aged)"
     echo "   It will create and LEAVE RUNNING:"
-    echo "   quiet-api-cache              REST API with an enabled 0.5 GB stage cache (due day 1; ~\$0.50/day, TODO-PRICE)"
-    echo "   fargate-oversized            one settled 0.5 vCPU/1 GiB task (~\$0.60/day plus ~\$0.12/day if public IPv4 is needed for image pull; due day 1, TODO-PRICE)"
-    echo "   quiet-load-balancer          internal ALB, one unused private IP target (due day 1; ~\$0.55/day, TODO-PRICE)"
-    echo "   idle-provisioned-concurrency 128 MB Lambda version with concurrency 1, if the quota allows it (due day 1; ~\$0.05/day, TODO-PRICE)"
+    echo "   quiet-api-cache              REST API with an enabled 0.5 GB stage cache (due day 1; ~\$$AGED_API_CACHE_RATE/day, TODO-PRICE)"
+    echo "   fargate-oversized            one settled 0.5 vCPU/1 GiB task (~\$$AGED_FARGATE_RATE/day plus ~\$$AGED_FARGATE_IPV4_RATE/day if public IPv4 is needed for image pull; due day 1, TODO-PRICE)"
+    echo "   quiet-load-balancer          internal ALB, one unused private IP target (due day 1; ~\$$AGED_ALB_RATE/day, TODO-PRICE)"
+    echo "   idle-provisioned-concurrency 128 MB Lambda version with concurrency 1, if the quota allows it (due day 1; ~\$$AGED_LAMBDA_PC_RATE/day, TODO-PRICE)"
     echo "   orphan-alarm                 CloudWatch alarm on a gone InstanceId (due day 30; \$0 within the 10 free alarms)"
     echo "   dynamodb-stale-ondemand      empty on-demand DynamoDB table (due day 91; \$0)"
-    echo "   Budget about \$$AGED_DAY_COST for the first day; read with --keep-later to stop those charges."
+    echo "   Budget about \$$AGED_DAY_COST for day 1 with all four billable resources and public IPv4."
+    echo "   If the day-1 read is missed, they keep costing about \$$AGED_DAY_COST/day (\$$month_cost per 30-day month)."
+    echo "   Read with --keep-later to stop those charges."
     echo "   Plant and undo records will also be saved in $RECORD_DIR."
     return 0
   fi
@@ -650,6 +683,7 @@ else
   }
   if [ -n "$AGED" ]; then
     (umask 077; mkdir -p "$RECORD_DIR")
+    check_record_dir
     if [ -e "$RECORD_DIR/${UNDOFILE##*/}" ]; then
       echo "An undo file already exists in $RECORD_DIR for $RUN. Retry in a second." >&2
       exit 2
@@ -914,7 +948,11 @@ maybe() {
   while [ $# -gt 0 ] && [ "$1" != -- ]; do del+=("$1"); shift; done
   h=$(hint "${del[@]}")
   printf 'may exist: %s\t%s\n' "$label" "$h" >> "$UNDOFILE"
-  [ "${del[0]}" = note ] || printf '#replay\tmaybe\t%s\t%s\t%s\n' "$label" "$h" "$ph $(qcmd "${del[@]}")" >> "$UNDOFILE"
+  if [ "${del[0]}" != note ]; then
+    e="$label"$'\t'"$h"$'\t'"$ph $(qcmd "${del[@]}")"
+    MAYBE+=("$e")
+    printf '#replay\tmaybe\t%s\n' "$e" >> "$UNDOFILE"
+  fi
   [ $# -gt 0 ] || return 0
   shift
   e="$cls"$'\t'"$label"$'\t'"$h"$'\t'"$(qcmd "$@")"
@@ -1108,12 +1146,15 @@ already_gone() {
   case "$l" in *"command not found"*) return 1 ;; *"being deleted"* | *"pending deletion"*) return 0 ;; esac
   return 1
 }
+aged_record_paths() {
+  cl "   plant: $AGEDFILE"
+  cl "   undo: $UNDOFILE"
+}
 aged_paths() {
   local plant undo
   printf -v plant '%q' "$AGEDFILE"
   printf -v undo '%q' "$UNDOFILE"
-  cl "   plant: $AGEDFILE"
-  cl "   undo: $UNDOFILE"
+  aged_record_paths
   cl "   Read due checks: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --check-aged $plant --keep-later --yes"
   cl "   Delete only:     scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $undo --yes"
 }
@@ -1200,15 +1241,24 @@ cleanup() {
   fi
 }
 # session_over: the AWS session expired. Every later call would fail the same
-# way, so nothing retries and no proof runs: the cleanup writes what it has not
-# finished, says how to log in and finish it with --cleanup, and exits 3.
+# way. Save what remains and the command to resume the interrupted operation.
 session_over() {
-  local i e n=0 target=$RUN
-  # A plant record can be in a different directory with its undo file.
-  if [ -n "$AGEDFILE" ]; then printf -v target '%q' "$UNDOFILE"; fi
+  local i e n=0 target=$RUN resume action=cleanup
+  if [ "$LEAVE" = 1 ] || [ "$PRUNE" = 1 ]; then
+    [ "$LEAVE" != 1 ] || action="aged read"
+    target=$AGEDFILE
+    if is_run_id "$CHECK_AGED"; then target=$CHECK_AGED; fi
+    printf -v target '%q' "$target"
+    resume="--check-aged $target${KEEP_LATER:+ --keep-later}"
+  else
+    # A plant record can be in a different directory with its undo file.
+    if [ -n "$AGEDFILE" ]; then printf -v target '%q' "$UNDOFILE"; fi
+    resume="--cleanup $target"
+  fi
+  resume="scripts/real-aws-smoke.sh $PROFILE $ACCOUNT $resume --yes"
   {
-    echo "# run $RUN in $R: what the cleanup had not finished when the AWS session of profile $PROFILE expired ($(date '+%F %T'))."
-    echo "# Log in again, then: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $target --yes (it replays $UNDOFILE; what is already gone counts as done)."
+    echo "# run $RUN in $R: what remained when the $action stopped because the AWS session of profile $PROFILE expired ($(date '+%F %T'))."
+    echo "# Log in again, then: $resume"
     for i in $(undo_order); do
       e=${UNDO[i]}
       case "${e%% *}" in *w) continue ;; esac # a wait is no delete
@@ -1222,15 +1272,22 @@ session_over() {
     done
   } > "$LEFTFILE"
   cl ""
-  cl "== [$((SECONDS / 60))m] the AWS session of profile $PROFILE has expired: the cleanup stopped (every call fails until you log in again)"
-  if [ $n -gt 0 ]; then
+  cl "== [$((SECONDS / 60))m] the AWS session of profile $PROFILE has expired: the $action stopped (every call fails until you log in again)"
+  if [ "$LEAVE" = 1 ]; then
+    cl "   The plant was left running. See $LEFTFILE."
+  elif [ $n -gt 0 ]; then
     cl "   $n delete step(s) not done, or not confirmed: $LEFTFILE"
   else
     cl "   every delete ran, but the proof that nothing is left could not ask AWS"
   fi
-  cl "   Log in again, then finish the cleanup (what is already gone counts as done, then the proof runs):"
+  if [ "$LEAVE" = 1 ] || [ "$PRUNE" = 1 ]; then
+    aged_record_paths
+    cl "   Log in again, then run:"
+  else
+    cl "   Log in again, then finish the cleanup (what is already gone counts as done, then the proof runs):"
+  fi
   cl "$(login_cmd)"
-  cl "scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $target --yes"
+  cl "$resume"
   exit 3
 }
 # tag_index_left <known file>: every ARN the tag index holds for this run, here
@@ -1459,14 +1516,15 @@ EOF
 }
 aged_live_undo_matches() {
   local IFS=$'\n'
-  [ "$(sed -n $'s/^#replay\tundo\t//p' <<< "$1")" = "${UNDO[*]}" ]
+  [ "$(sed -n $'s/^#replay\tundo\t//p' <<< "$1")" = "${UNDO[*]}" ] &&
+    [ "$(sed -n $'s/^#replay\tmaybe\t//p' <<< "$1")" = "${MAYBE[*]}" ]
 }
 on_exit() {
   local st=$? replay
   if [ -n "$AGED" ] && [ "$LEAVE" = 0 ] && [ -n "${NPROBES[0]:-}" ]; then
     # A failed create may have succeeded without returning an answer. Replay
     # includes its by-name delete as well as the resources we tracked live.
-    # Check the journal still has the live deletes, and parse the same
+    # Check both kinds of delete against the live lists. Parse the same
     # snapshot in both shells so the validated input cannot change.
     if replay=$(cat -- "$UNDOFILE") && aged_live_undo_matches "$replay" &&
       (UNDO=() UNDO_LABEL=() PROBES=() NPROBES=() NOTES=() BYNAME=" "; replay_load "$replay"); then
