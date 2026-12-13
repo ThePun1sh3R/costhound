@@ -52,6 +52,105 @@ Lambda on a Free plan account: a function gets at most 512 MB and the account ru
 - **Cleanup**: on success, failure, Ctrl-C, TERM or a closed terminal, everything the run created is deleted, with retries. A create that is running when you press Ctrl-C, send TERM or close the terminal finishes first, so what it made is deleted too; once the cleanup starts, Ctrl-C can't stop it. Its output also goes to `.e2e/real-cleanup.log`, so a closed terminal or pipe loses nothing.
 - **Proof**: AWS is asked three ways whether anything is left: each tracked resource by its ID; by name what the tag index can't show (IAM roles, Lightsail, and Route 53 and S3 before their tags are on); and everything carrying the run's tag (EC2 by state, the rest through the Resource Groups Tagging API, in the region and in us-east-1; when the run stopped less than 2 minutes after a create, an empty answer is asked again, and an ARN is taken as already checked only when it holds the exact ID or name of a tracked resource). Anything left is printed with the command that deletes it, and `.e2e/real-undo-<run>.txt` lists everything the run made or was about to make. Free leftovers are named: the custom metrics (CloudWatch has no delete; they expire), the KMS key (7 days pending deletion, not billed), service-linked roles AWS makes on first use, and the default RDS and ElastiCache subnet groups.
 
+## Aged run
+
+`--aged --yes` plants the three checks below, writes `.e2e/real-undo-<run>.txt` and a plant record beside it (`.e2e/real-aged-<run>.txt`), and leaves the resources running. Before day 91, `--check-aged <run>` reports the days left and keeps the plant running, even with `--yes`. Once all three are due, `--check-aged <run> --yes` scans with `-usage-days` set to the plant's whole age, reports which checks fired, then deletes the resources and runs the cleanup proof. Use `--cleanup <run> --yes` to delete the plant at any time without scanning. Without `--yes`, these commands show their plans.
+
+The picked run uses the script's eu-north-1 list-price estimates from 2026-12-12. Its target is about $5 for the 91-day window.
+
+### Picked (planted by `--aged`)
+
+| Check | Due (days) | Stay-up cost | What is planted |
+|---|---|---|---|
+| `idle-provisioned-concurrency` | 1 | ~$0.05/day (128 MB × 1) | Lambda function, published version, provisioned concurrency 1, never invoked |
+| `orphan-alarm` | 30 | ~$0.10/month | standard-resolution CloudWatch alarm on a never-launched InstanceId (INSUFFICIENT_DATA) |
+| `dynamodb-stale-ondemand` | 91 | ~$0 (empty on-demand table) | PAY_PER_REQUEST table, no reads or writes |
+
+About **$0.05 a day**, about **$4.85** for 91 days (mostly provisioned concurrency; the alarm is ~$0.30 over that window).
+
+### Rejected (still planted-aged in the table below; not in `--aged`)
+
+| Check | Why not in this aged run |
+|---|---|
+| `nat-cross-az` | two NAT gateways plus ~8 GB/day (~$5 in two days alone) |
+| `nlb-cross-zone` | NLB hourly fee plus 12–16 GB/day through it |
+| `nat-share-nonprod` | two NAT gateways for days |
+| `quiet-load-balancer` | ALB ~$0.54/day; too much over a 30–91 day wait |
+| `dynamodb-ondemand-steady` | needs steady traffic priced above provisioned |
+| `idle-dynamodb-index` | GSI at ≥$1/month for ~90 days |
+| `dynamodb-autoscaling-floor` | autoscaling minimum ~$10/month above use for 15 days |
+| `aurora-serverless-pause` | Aurora Serverless v2 ACU hourly for 14 days |
+| `idle-ecs-service` | Fargate plus ALB for 16 days |
+| `ecs-cluster-overprovisioned` | three EC2 container instances for 15 days |
+| `fargate-oversized` | Fargate 512/1024 left up through the long window |
+| `elasticache-oversized` | non-burstable node for 31 days |
+| `rds-oversized` | non-burstable class (e.g. db.m5.xlarge); Free-plan instance caps |
+| `rds-piops-to-gp3` | Free plan refuses io1 |
+| `s3-cold-standard-bucket` | 1 TiB in S3 Standard for 32 days |
+| `s3-standard-no-tiering` | 1 TiB in S3 Standard |
+| `efs-provisioned-throughput` | ≥2 MiB/s provisioned plus a mounted client |
+| `idle-resolver-endpoint` | ~$0.25/hour |
+| `idle-osi-pipeline` | ~$0.24/hour |
+| `idle-mq` | mq.t3.micro broker for 15 days (TODO-PRICE exact broker-hour rate) |
+| `idle-opensearch-serverless` | minimum OCUs above zero |
+| `stale-synthetics-canary` | failing canary runs for 31 days |
+| `idle-sagemaker-notebook` | ml.t3.medium for 30 days; may also be Free-plan blocked |
+| `opensearch-oversized` | ~$0.30/hour |
+| `idle-db-cluster` | Aurora writer hourly through the long window |
+| `aurora-storage-config` | Aurora cluster cost for a $20/month change |
+| `quiet-api-cache` | 0.5 GB stage cache ~$0.02/hour |
+| `ebs-provisioned-performance` | needs ≥$5/month of extra IOPS for 15 days |
+| `eks-overrequested` | EKS control plane ~$0.10/hour |
+| `eks-nodegroup-underused` | EKS plus 2+ Free Tier nodes |
+| `idle-rds-proxy` | RDS Proxy plus a DB instance |
+| `burstable-surplus-credits` | t3.small unlimited burning CPU for 8 days (surplus credit charges) |
+| `off-hours` | Team; 14–28 days of patterned busy/idle load |
+
+### Candidates for review
+
+Each estimate covers a separate plant stopped at the end of its own window. Costs are pre-credit USD and use the rates in this doc, the repository's [AWS pricing tables](../internal/pricing), and its [Fargate fallback rates](../internal/inventory/ecs_idle_pro.go). Where a regional rate is missing, the estimate uses a us-east-1 reference or explicit assumption, marked `TODO-PRICE`. Hourly charges use 24 hours per day and monthly charges use 730 hours per month. Minor API requests, logs and traffic are excluded unless listed. “Yes” in the Free plan column means the doc records no block and the required resource or a small equivalent appears in a normal stage. “Unknown” means the doc gives no answer for the required configuration.
+
+| Check | Days | AWS Free plan | Cost for the window | Suggestion |
+|---|---:|---|---|---|
+| `orphan-alarm` | 30 | Yes, no block listed | ~$0.10 at $0.10/month | Yes, keep the cheap CloudWatch check. |
+| `nat-cross-az` | 2 | Yes, NAT and EC2 are planted | ~$6.22 using two NATs at $0.045/h, two public IPv4s, one t3.micro with a root disk and 16 GB of processing plus one cross-AZ leg. `TODO-PRICE` regional rates. | No, the network traffic and gateways alone consume the budget. |
+| `nlb-cross-zone` | 2 | Unknown for this NLB setup | ~$2.31–$2.35 at $0.0225/h plus $0.006 per GB-equivalent NLCU for 24–32 GB and two t3.micro targets with disks. `TODO-PRICE` NLCU dimensions and regional rates. | No, two healthy targets and steady traffic make it more involved. |
+| `nat-share-nonprod` | 2 | Yes, NAT and EC2 are planted | ~$6.06 using two NATs, two public IPv4s, two t3.micro clients with disks and about 4 GB of processing. `TODO-PRICE` regional rates. | No, two gateways and clients for one check. |
+| `quiet-load-balancer` | 1 | Yes, ALB and EC2 are planted | ~$0.81 for an internal ALB at $0.0225/h plus one private t3.micro at $0.0104/h and an 8 GiB gp3 root disk. `TODO-PRICE` regional compute and LCU usage. | Yes, reuse the ALB setup and attach one quiet target. |
+| `dynamodb-stale-ondemand` | 91 | Yes, DynamoDB is planted | ~$0 for an empty table with no requests, backups or streams. | Yes, keep the check for a long run with almost no marginal cost. |
+| `dynamodb-ondemand-steady` | 91 | Yes, DynamoDB is planted | At least ~$14.96 in excess spend at $5/month. `TODO-PRICE` add the provisioned-equivalent spend and storage for the chosen workload. | No, three months of metered traffic. |
+| `idle-dynamodb-index` | 90 | Unknown for the GSI setup | At least ~$2.96 in index charges at $1/month. `TODO-PRICE` base table and writes. | No, three months and deliberate writes to seed the index. |
+| `dynamodb-autoscaling-floor` | 15 | Unknown for DynamoDB auto scaling | At least ~$4.93 in excess provisioned capacity at $10/month. `TODO-PRICE` add the capacity the workload needs and storage. | No, the excess alone nearly uses the budget. |
+| `idle-provisioned-concurrency` | 1 | Unknown for provisioned concurrency under the account's Lambda quota | ~$0.05 for one 128 MB x86 config at the rate above. | Yes, keep it in the picked run and verify the plan quota before a live plant. |
+| `aurora-serverless-pause` | 14 | Unknown for Serverless v2 | ~$20.16 at 0.5 ACU × 336 h × an assumed $0.12/ACU-h. `TODO-PRICE` regional ACU rate, storage and I/O. | No, two weeks at a chargeable minimum. |
+| `idle-ecs-service` | 16 | Yes, Fargate and ALB are planted | ~$13.38 for one 0.25 vCPU/0.5 GiB Fargate task plus an internal ALB using the fallback rates. `TODO-PRICE` regional rates and any LCU or IPv4 charges. | No, the ALB alone costs ~$8.64 over the window. |
+| `ecs-cluster-overprovisioned` | 15 | Yes, EC2 is planted, subject to capacity quota | ~$12.18 for three t3.micro instances with 8 GiB gp3 roots. `TODO-PRICE` regional rates and any public IPv4s. | No, three hosts for two weeks. |
+| `fargate-oversized` | 1 | Yes, Fargate is planted | ~$0.59 for one private Linux x86 task at 0.5 vCPU × $0.04048 and 1 GiB × $0.004445 per hour. `TODO-PRICE` regional rates and image access if a public IP or endpoint is needed. | Yes, use a settled service with a small steady CPU and memory load. |
+| `elasticache-oversized` | 31 | Unknown for a non-burstable node | `TODO-PRICE` 744 × non-burstable node-hour rate, plus traffic. | No, a month of non-burstable node charges. |
+| `rds-oversized` | 2 | No for the proposed `db.m5.xlarge` under the Free-plan instance limits | At least ~$17.09 at $0.356/h for a single-AZ PostgreSQL db.m5.xlarge. `TODO-PRICE` regional instance and storage rates. | No, the proposed instance is outside the plan limits. |
+| `rds-piops-to-gp3` | 2 | No, the doc records io1 refusal | ~$8.17 using $0.016/h for db.t4g.micro plus 100 GiB at $0.125 and 1,000 IOPS at $0.10 each per month. `TODO-PRICE` exact RDS io1 and regional rates. | No, requires io1. |
+| `s3-cold-standard-bucket` | 32 | Unknown at 1 TiB, smaller S3 buckets are planted | At least ~$24.78 at $0.023/GiB-month. `TODO-PRICE` regional storage, ingest, requests and CloudWatch request metrics. | No, storage plus a month-long wait. |
+| `s3-standard-no-tiering` | 1–2 | Unknown at 1 TiB, smaller S3 buckets are planted | ~$0.77–$1.55 at $0.023/GiB-month. `TODO-PRICE` regional storage, ingest and requests. | No, moving 1 TiB is disproportionate for this smoke run. |
+| `efs-provisioned-throughput` | 2 | Yes, the data stage plants provisioned EFS at 1 MiB/s | ~$1.33 for 2 MiB/s at $6 per MiB/s-month plus a t3.micro client and root disk. `TODO-PRICE` regional rates and any EFS storage. | No for the first batch, it needs a mounted client and daily file activity. |
+| `idle-resolver-endpoint` | 31 | Unknown, no Resolver endpoint result in the doc | ~$186 for 744 h at the doc's $0.25/h for two IPs. | No, the endpoint costs $6 a day with no queries. |
+| `idle-osi-pipeline` | 2 | Unknown for OpenSearch Ingestion | ~$11.52 for 48 h at the doc's $0.24/h for one OCU. | No, twice the target budget for one check. |
+| `idle-mq` | 15 | Unknown for Amazon MQ | `TODO-PRICE` 360 × mq.t3.micro broker-hour rate plus broker storage. | No, verify eligibility and the broker rate first. |
+| `idle-opensearch-serverless` | 1 | Unknown for Serverless collections | ~$11.52 if the collection uses 2 OCUs at an assumed $0.24/OCU-h. `TODO-PRICE` regional rate and actual minimum by collection and redundancy settings. | No, the OCU minimum could exceed the budget in a day. |
+| `stale-synthetics-canary` | 31 | Unknown, no Synthetics result in the doc | ~$0.04 for 31 daily runs in one location at the $0.0013/run rate noted in the [Synthetics loader](../internal/inventory/synthetics_pro.go). `TODO-PRICE` Lambda, logs and artifact storage. | No for the first batch, revisit after verifying eligibility. |
+| `idle-sagemaker-notebook` | 30 | Unknown, the doc flags a possible block | `TODO-PRICE` 720 × ml.t3.medium notebook-hour rate plus attached storage. | No, the notebook stays up for a month. |
+| `opensearch-oversized` | 2 | Unknown for the xlarge node, only t3.small.search is planted | At least ~$14.40 at the doc's $0.30/h, plus any EBS charges. `TODO-PRICE` exact node and storage rates. | No, uses the budget before storage. |
+| `idle-db-cluster` | 1 | Unknown for the Aurora writer class | ~$1.75 if the writer is $0.073/h. `TODO-PRICE` exact Aurora writer rate, storage and background I/O. | No, verify the writer is available on the plan first. |
+| `aurora-storage-config` | 2 | Unknown for the required Aurora setup | `TODO-PRICE` 48 × writer hourly rate plus storage and the I/O needed to reach the $20/month savings threshold. | No, the required I/O or instance cost depends on the workload. |
+| `quiet-api-cache` | 1 | Yes, the data stage plants a 0.5 GB cache | ~$0.48 at $0.02/h for the cache and no client requests. | Yes, enable method caching and leave the stage idle. |
+| `ebs-provisioned-performance` | 15 | Yes with gp3, which the compute stage plants. io1 is blocked. | ~$6.84 for a t3.micro, two 8 GiB gp3 volumes and 1,000 paid IOPS on the data volume at $0.005/IOPS-month. `TODO-PRICE` regional rates. | No, the small host and extra IOPS still exceed $5 over 15 days. |
+| `eks-overrequested` | 1 | Yes, EKS control plane and Free Tier EC2 types are documented | ~$2.67 for EKS at $0.10/h plus a t3.micro and root disk. `TODO-PRICE` node sizing, Container Insights and regional rates. | No for the first batch, add when a node and Container Insights can be shared. |
+| `eks-nodegroup-underused` | 1 | Yes for the listed Free Tier types, subject to quota | ~$7.04 for EKS plus two m7i-flex.large nodes at $0.09576/h with 8 GiB gp3 roots. `TODO-PRICE` regional rates and Container Insights. | No, two nodes push this above the batch budget. |
+| `idle-rds-proxy` | 2 | Unknown for RDS Proxy, db.t4g.micro is planted | ~$2.21 for a two-vCPU proxy at an assumed $0.015/vCPU-h and a db.t4g.micro at $0.016/h. `TODO-PRICE` regional rates, storage and Secrets Manager. | No, confirm proxy availability and the vCPU minimum first. |
+| `burstable-surplus-credits` | 8 | Unknown for t3.small in Unlimited mode, smaller T3 instances are planted | ~$19.52 for t3.small plus 8 GiB gp3 and continuous full CPU, assuming 1.6 surplus vCPU-h/h at $0.05/vCPU-h. `TODO-PRICE` region and actual load. | No, deliberate surplus credit burn makes it expensive. |
+| `off-hours` | 14–28 | Yes for an EC2 fixture, with a CostHound Team scan | ~$3.79–$7.58 for a private t3.micro with an 8 GiB gp3 root running continuously and generating daily patterned load. `TODO-PRICE` regional and telemetry rates. | No, keep the scheduled Team scenario separate. |
+
+First additions to review are `quiet-api-cache`, `fargate-oversized` and `quiet-load-balancer`, about $1.88 combined for their one-day windows at the reference rates above.
+
 ## Every check
 
 | Check | Plan | Status | How it is planted, or why not | moto e2e |

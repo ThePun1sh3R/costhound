@@ -5,23 +5,40 @@
 # AWS to prove nothing billable is left.
 #
 # Usage: scripts/real-aws-smoke.sh <aws-profile> <account-id> [--stage S]... [--yes]
+#        scripts/real-aws-smoke.sh <aws-profile> <account-id> --aged [--yes]
+#        scripts/real-aws-smoke.sh <aws-profile> <account-id> --check-aged <run> [--yes]
 #        scripts/real-aws-smoke.sh <aws-profile> <account-id> --cleanup <run> [--yes]
 #   --stage S  core (the default), network, compute, data, rds, eks, search or
 #              all. Repeat it or use commas: --stage network,data.
 #   --yes      create the resources (or SMOKE_CONFIRM=yes). Without it the
 #              script prints what it would plant and what that costs, and
 #              creates nothing.
-#   --cleanup <run>  finish an earlier run's cleanup. <run> is its id
-#              (costhound-smoke-1797095101, or just the number) or the path of
-#              its .e2e/real-undo-<run>.txt, a file this script wrote: it runs
-#              the deletes that file holds. They run in the normal cleanup's
-#              order (what is already gone counts as done), then the same
-#              proof. The region and the account come from the file. Without
-#              --yes it prints every command it would run, in order, and runs
-#              none. The file is code (the cleanup runs its commands): each
-#              line must be a command this script writes there, or nothing
-#              runs (exit 2, naming the line); a file from another account is
-#              refused, and one that names no account gets a warning.
+#   --aged     plant the cheap Free-plan aged checks (orphan-alarm,
+#              idle-provisioned-concurrency, dynamodb-stale-ondemand) and LEAVE
+#              them running. Writes .e2e/real-undo-<run>.txt and a plant record
+#              next to it (.e2e/real-aged-<run>.txt). Does not scan or clean up.
+#              About $0.05 a day (mostly Lambda provisioned concurrency), about
+#              $4.85 for the 91 days the slowest check needs. See
+#              docs/aws-real-coverage.md (Aged run).
+#   --check-aged <run>  scan an earlier --aged plant: <run> is its id
+#              (costhound-smoke-N, or just the number) or the path of its
+#              .e2e/real-aged-<run>.txt. Uses -usage-days equal to the plant's
+#              whole age once every check is due, reports which checks fired,
+#              then deletes everything with the normal cleanup and proof.
+#              Before then it prints the days left and leaves everything up.
+#              Without --yes it only prints the plan.
+#   --cleanup <run>  finish an earlier run's cleanup (a normal stage run or an
+#              --aged plant). <run> is its id (costhound-smoke-1797095101, or
+#              just the number) or the path of its .e2e/real-undo-<run>.txt, a
+#              file this script wrote: it runs the deletes that file holds.
+#              They run in the normal cleanup's order (what is already gone
+#              counts as done), then the same proof. The region and the account
+#              come from the file. Without --yes it prints every command it
+#              would run, in order, and runs none. The file is code (the
+#              cleanup runs its commands): each line must be a command this
+#              script writes there, or nothing runs (exit 2, naming the line);
+#              a file from another account is refused, and one that names no
+#              account gets a warning.
 # SMOKE_REGION picks the region (default eu-north-1). The account ID guard
 # stops the script before it creates or deletes anything when the profile
 # points at a different account. Every aws call names the profile and the region.
@@ -47,12 +64,17 @@ cd "$(dirname "$0")/.."
 
 usage() { sed -n '/^# Usage:/,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 ALLSTAGES=core,network,compute,data,rds,eks,search
-POS=() STAGES="" YES=${SMOKE_CONFIRM:-} CLEANUP_OF=""
+POS=() STAGES="" STAGE_SET="" YES=${SMOKE_CONFIRM:-} CLEANUP_OF="" AGED="" CHECK_AGED=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --stage) [ $# -ge 2 ] || { echo "--stage needs a value" >&2; exit 2; }; STAGES+=",$2"; shift 2 ;;
-    --stage=*) STAGES+=",${1#*=}"; shift ;;
+    --stage) [ $# -ge 2 ] || { echo "--stage needs a value" >&2; exit 2; }; STAGE_SET=1; STAGES+=",$2"; shift 2 ;;
+    --stage=*) STAGE_SET=1; STAGES+=",${1#*=}"; shift ;;
     --yes) YES=yes; shift ;;
+    --aged) AGED=1; shift ;;
+    --check-aged | --check-aged=*)
+      if [ "$1" = --check-aged ]; then CHECK_AGED=${2:-}; shift; else CHECK_AGED=${1#*=}; fi
+      [ -n "$CHECK_AGED" ] || { echo "--check-aged needs a run id or an aged plant file" >&2; exit 2; }
+      shift ;;
     --cleanup) [ $# -ge 2 ] || { echo "--cleanup needs a run id or an undo file" >&2; exit 2; }; CLEANUP_OF=$2; shift 2 ;;
     --cleanup=*) CLEANUP_OF=${1#*=}; shift ;;
     -h | --help) usage; exit 0 ;;
@@ -62,17 +84,40 @@ while [ $# -gt 0 ]; do
 done
 [ ${#POS[@]} -eq 2 ] || { usage >&2; exit 2; }
 PROFILE=${POS[0]} EXPECT=${POS[1]}
-if [ -n "$CLEANUP_OF" ] && [ -n "$STAGES" ]; then
+nmode=0
+[ -z "$AGED" ] || nmode=$((nmode + 1))
+[ -z "$CHECK_AGED" ] || nmode=$((nmode + 1))
+[ -z "$CLEANUP_OF" ] || nmode=$((nmode + 1))
+if [ "$nmode" -gt 1 ]; then
+  echo "use only one of --aged, --check-aged, --cleanup" >&2
+  exit 2
+fi
+if [ -n "$CLEANUP_OF" ] && [ -n "$STAGE_SET" ]; then
   echo "--cleanup takes no --stage: it deletes what the run's undo file lists" >&2
   exit 2
 fi
+if [ -n "$AGED$CHECK_AGED" ] && [ -n "$STAGE_SET" ]; then
+  echo "--aged / --check-aged take no --stage" >&2
+  exit 2
+fi
 STAGES=${STAGES#,}
-STAGES=${STAGES:-core}
-case ",$STAGES," in *,all,*) STAGES=$ALLSTAGES ;; esac
-for s in ${STAGES//,/ }; do
-  case ",$ALLSTAGES," in *",$s,"*) ;; *) echo "unknown stage $s (stages: $ALLSTAGES, all)" >&2; exit 2 ;; esac
-done
+if [ -n "$AGED$CHECK_AGED" ]; then
+  STAGES=aged
+else
+  STAGES=${STAGES:-core}
+  case ",$STAGES," in *,all,*) STAGES=$ALLSTAGES ;; esac
+  for s in ${STAGES//,/ }; do
+    case ",$ALLSTAGES," in *",$s,"*) ;; *) echo "unknown stage $s (stages: $ALLSTAGES, all)" >&2; exit 2 ;; esac
+  done
+fi
 has() { case ",$STAGES," in *",$1,"*) return 0 ;; esac; return 1; }
+# Aged plant cost (eu-north-1 list notes in docs/aws-real-coverage.md; TODO-PRICE
+# if a rate is only a round estimate). Longest window 91 days ≈ $4.85 total.
+AGED_CHECKS=(idle-provisioned-concurrency orphan-alarm dynamodb-stale-ondemand)
+declare -A AGED_DAYS=([idle-provisioned-concurrency]=1 [orphan-alarm]=30 [dynamodb-stale-ondemand]=91)
+AGED_LONGEST=${AGED_DAYS[dynamodb-stale-ondemand]}
+AGED_DAY_COST=0.05 # mostly PC (~$0.05/day at 128 MB×1); alarm ~$0.10/mo; empty DDB ~$0
+AGED_TOTAL=4.85
 
 # ---- the cleanup's lists. A normal run fills them as it creates (track,
 # maybe, undo, below); --cleanup fills them from the run's undo file
@@ -171,7 +216,7 @@ replay_load() {
     case "$kind" in
       stages)
         for s in ${rest//,/ }; do
-          case ",$ALLSTAGES," in *",$s,"*) ;; *) replay_bad "$ln" "unknown stage $s" ;; esac
+          case ",$ALLSTAGES,aged," in *",$s,"*) ;; *) replay_bad "$ln" "unknown stage $s" ;; esac
         done
         STAGES=$rest
         ;;
@@ -227,12 +272,18 @@ replay_load() {
 R=${SMOKE_REGION:-eu-north-1}
 BIN=bin/costhound
 RUN=costhound-smoke-$(date +%s)
-UNDOFILE=""
-if [ -n "$CLEANUP_OF" ]; then
-  # --cleanup: the run, its region and what it made come from its undo file.
-  case "$CLEANUP_OF" in /*) UNDOFILE=$CLEANUP_OF ;; *) UNDOFILE=$HERE/$CLEANUP_OF ;; esac
-  [ -f "$UNDOFILE" ] || UNDOFILE=.e2e/real-undo-costhound-smoke-${CLEANUP_OF#costhound-smoke-}.txt
-  [ -f "$UNDOFILE" ] || { echo "no undo file for $CLEANUP_OF (give the run's id, as in .e2e/real-undo-<run>.txt, or the file's path)" >&2; exit 2; }
+UNDOFILE="" AGEDFILE="" AGE=0 LEAVE=0
+declare -A AGED_NEEDLES=()
+# aged_sval <key>: read key=value from the aged plant record (plain text, never eval).
+aged_sval() { awk -v key="$1=" 'index($0, key) == 1 { print substr($0, length(key) + 1); exit }' "$AGEDFILE"; }
+# resolve_undo <id-or-path>: set UNDOFILE for a prior run (cleanup or check-aged).
+resolve_undo() {
+  local of=$1
+  case "$of" in /*) UNDOFILE=$of ;; *) UNDOFILE=$HERE/$of ;; esac
+  [ -f "$UNDOFILE" ] || UNDOFILE=.e2e/real-undo-costhound-smoke-${of#costhound-smoke-}.txt
+  [ -f "$UNDOFILE" ] || { echo "no undo file for $of (give the run's id, as in .e2e/real-undo-<run>.txt, or the file's path)" >&2; exit 2; }
+}
+load_undo() {
   read -r _ _ RUN _ R _ < "$UNDOFILE" || true # "# run costhound-smoke-N in eu-north-1: ..."
   R=${R%:}
   if ! [[ $RUN =~ ^costhound-smoke-[0-9]+$ && $R =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
@@ -244,6 +295,54 @@ if [ -n "$CLEANUP_OF" ]; then
     exit 2
   fi
   replay_load
+}
+load_aged() {
+  local run planted now line check days needle
+  run=$(aged_sval run) planted=$(aged_sval planted) now=$(date +%s)
+  if ! [[ $run =~ ^costhound-smoke-[0-9]+$ && $planted =~ ^[1-9][0-9]{0,11}$ ]] || [ "$planted" -gt "$now" ]; then
+    echo "$AGEDFILE has an invalid run id or plant time (an unfinished plant can be deleted with --cleanup)" >&2
+    exit 2
+  fi
+  resolve_undo "$(dirname "$AGEDFILE")/real-undo-$run.txt"
+  load_undo
+  if [ "$STAGES" != aged ] || [ "$RUN" != "$run" ] || [ "$R" != "$(aged_sval region)" ] ||
+    [ "$FILE_ACCOUNT" != "$EXPECT" ] || [ "$(aged_sval account)" != "$EXPECT" ]; then
+    echo "$AGEDFILE and its undo file must describe the same aged run, region and account $EXPECT" >&2
+    exit 2
+  fi
+  while IFS= read -r line; do
+    case "$line" in check=*) ;; *) continue ;; esac
+    IFS='|' read -r check days needle <<< "${line#check=}"
+    if ! [[ $check =~ ^[a-z][a-z-]+$ && $needle =~ ^[A-Za-z0-9_:-]+$ ]] ||
+      [ "${AGED_DAYS[$check]:-}" != "$days" ] || [ -z "$days" ] || [ -n "${AGED_NEEDLES[$check]:-}" ]; then
+      echo "$AGEDFILE has an invalid or duplicate check entry: $check" >&2
+      exit 2
+    fi
+    AGED_NEEDLES[$check]=$needle
+  done < "$AGEDFILE"
+  if [ "${#AGED_NEEDLES[@]}" -ne "${#AGED_CHECKS[@]}" ]; then
+    echo "$AGEDFILE is missing checks (delete the incomplete plant with --cleanup)" >&2
+    exit 2
+  fi
+  AGE=$(((now - planted) / 86400))
+}
+if [ -n "$CLEANUP_OF" ]; then
+  # --cleanup: the run, its region and what it made come from its undo file.
+  resolve_undo "$CLEANUP_OF"
+  load_undo
+  [ "$STAGES" != aged ] || AGEDFILE=$(dirname "$UNDOFILE")/real-aged-$RUN.txt
+elif [ -n "$CHECK_AGED" ]; then
+  # --check-aged: plant record first (days and needles), then the same undo load
+  # --cleanup uses, so its deletes and proof run after the scan.
+  case "$CHECK_AGED" in
+    /*) AGEDFILE=$CHECK_AGED ;;
+    *.txt) AGEDFILE=$HERE/$CHECK_AGED ;;
+    *) AGEDFILE=$PWD/.e2e/real-aged-costhound-smoke-${CHECK_AGED#costhound-smoke-}.txt ;;
+  esac
+  [ -f "$AGEDFILE" ] || { echo "no aged plant record for $CHECK_AGED (give the run's id, as in .e2e/real-aged-<run>.txt, or the file's path)" >&2; exit 2; }
+  load_aged
+elif [ -n "$AGED" ]; then
+  AGEDFILE=.e2e/real-aged-$RUN.txt
 fi
 SID=${RUN##*-}
 # Only the named profile: credentials in the environment would win over it.
@@ -324,6 +423,37 @@ stage_list() { # every check a stage plants, comma-separated
 }
 
 print_plan() {
+  if [ -n "$AGED" ]; then
+    log "plan: --aged in $R (leave running until --check-aged)"
+    echo "   It will create and LEAVE RUNNING:"
+    echo "   orphan-alarm                 CloudWatch alarm on a gone InstanceId (due day 30; ~\$0.10/month)"
+    echo "   idle-provisioned-concurrency 128 MB Lambda version with provisioned concurrency 1, never called (due day 1; ~\$0.05/day)"
+    echo "   dynamodb-stale-ondemand      empty on-demand DynamoDB table, no reads or writes (due day 91; ~\$0 storage)"
+    echo "   Cost at list prices: about \$$AGED_DAY_COST a day, about \$$AGED_TOTAL for the $AGED_LONGEST days the slowest check needs."
+    echo "   Nothing is scanned today. Plant record: $AGEDFILE (next to the undo file)."
+    return 0
+  fi
+  if [ -n "$CHECK_AGED" ]; then
+    local check days left
+    log "plan: --check-aged of run $RUN in $R (${AGE} whole days old)"
+    echo "   List price while running: about \$$AGED_DAY_COST a day."
+    for check in "${AGED_CHECKS[@]}"; do
+      days=${AGED_DAYS[$check]}
+      left=$((days - AGE))
+      if [ "$left" -gt 0 ]; then
+        echo "   NOT DUE YET: $check (day $days, $left day(s) left)"
+      else
+        echo "   DUE: $check (day $days)"
+      fi
+    done
+    if [ "$AGE" -lt "$AGED_LONGEST" ]; then
+      echo "   $((AGED_LONGEST - AGE)) day(s) left until the final check is due. Resources stay running."
+      return 0
+    fi
+    echo "   With --yes it scans with -usage-days $AGE, reports what fired, then deletes the aged plant."
+    cleanup_plan
+    return 0
+  fi
   log "plan: stages $STAGES in $R"
   awk -F'|' -v sel=",$STAGES," '
     BEGIN { printf "   %-8s %7s %8s %5s  %s\n", "stage", "$/hour", "one-off", "min", "what it plants" }
@@ -381,6 +511,10 @@ session_note() {
   local t need until
   if [ -n "$CLEANUP_OF" ]; then
     need=30
+  elif [ -n "$CHECK_AGED" ]; then
+    need=45 # one scan plus the aged plant's cleanup
+  elif [ -n "$AGED" ]; then
+    need=25 # plant only; left running
   else
     t=$(awk -F'|' -v sel=",$STAGES," 'index(sel, "," $1 ",") { if ($4 > m) m = $4; n++ } END { print m + 5 * (n - 1) }' <<< "$STAGE_TABLE")
     need=$(((t * 18 + 9) / 10 + 30)) # every wait long (as the worst-case cost), and 30 minutes of cleanup
@@ -393,7 +527,9 @@ session_note() {
   fi
 }
 
-[ -n "$CLEANUP_OF" ] || [ -x "$BIN" ] || { echo "build first: make build" >&2; exit 1; }
+if [ -z "$CLEANUP_OF$AGED$CHECK_AGED" ] || { [ -n "$CHECK_AGED" ] && [ "$AGE" -ge "$AGED_LONGEST" ] && [ "$YES" = yes ]; }; then
+  [ -x "$BIN" ] || { echo "build first: make build" >&2; exit 1; }
+fi
 GUARD_ERR=$(mktemp)
 if ! ACCOUNT=$(q sts get-caller-identity --query Account 2> "$GUARD_ERR"); then
   cat "$GUARD_ERR" >&2
@@ -415,11 +551,14 @@ if [ -n "$FILE_ACCOUNT" ] && [ "$FILE_ACCOUNT" != "$ACCOUNT" ]; then
   exit 1
 fi
 if [ -n "$CLEANUP_OF" ]; then cleanup_plan; else print_plan; fi
+if [ -n "$CHECK_AGED" ] && [ "$AGE" -lt "$AGED_LONGEST" ]; then exit 0; fi
 session_note
 if [ "$YES" != yes ]; then
   echo
   if [ -n "$CLEANUP_OF" ]; then
     echo "Nothing was deleted. To delete these in account $ACCOUNT, run again with --yes (or SMOKE_CONFIRM=yes)."
+  elif [ -n "$CHECK_AGED" ]; then
+    echo "Nothing was scanned or deleted. To scan and clean up in account $ACCOUNT, run again with --yes (or SMOKE_CONFIRM=yes)."
   else
     echo "Nothing was created. To plant these resources in account $ACCOUNT, run again with --yes (or SMOKE_CONFIRM=yes)."
   fi
@@ -428,12 +567,20 @@ fi
 
 mkdir -p .e2e
 EXPIREDFILE=.e2e/real-expired-$RUN LEFTFILE=.e2e/real-left-$RUN.txt
-rm -f "$EXPIREDFILE"
-if [ -n "$CLEANUP_OF" ]; then
-  # A cleanup of an earlier run: its undo file is read, never rewritten.
+if [ -n "$CLEANUP_OF" ] || [ -n "$CHECK_AGED" ]; then
+  # An earlier run's undo file is read, never rewritten.
   CLEANLOG=.e2e/real-cleanup-$RUN.log MADEFILE=.e2e/real-lastmade-none.txt
   rm -f "$MADEFILE"
-  echo "== $(date '+%F %T') --cleanup of $RUN from $UNDOFILE" >> "$CLEANLOG"
+  if [ -n "$CHECK_AGED" ]; then
+    echo "== $(date '+%F %T') --check-aged of $RUN (plant $AGEDFILE, undo $UNDOFILE)" >> "$CLEANLOG"
+    AGED_SCAN=aged-$RUN
+    EXPECTS=.e2e/real-expect-$AGED_SCAN.txt RESULTS=.e2e/real-results-$AGED_SCAN.txt
+    : > "$EXPECTS"
+    : > "$RESULTS"
+    rm -f ".e2e/real-seen-$AGED_SCAN.txt"
+  else
+    echo "== $(date '+%F %T') --cleanup of $RUN from $UNDOFILE" >> "$CLEANLOG"
+  fi
 else
   EXPECTS=.e2e/real-expect.txt SKIPS=.e2e/real-skips.txt RESULTS=.e2e/real-results.txt FIXRES=.e2e/real-fix.txt CLEANLOG=.e2e/real-cleanup.log
   # The paper trail: every resource this run tracked, and every one it was
@@ -441,21 +588,30 @@ else
   # expires, --cleanup <run> replays it (the #replay lines); a person can
   # delete what it lists by hand.
   UNDOFILE=.e2e/real-undo-$RUN.txt MADEFILE=.e2e/real-lastmade.txt
-  rm -f "$MADEFILE"
-  {
+  if [ -n "$AGED" ]; then
+    SKIPS=.e2e/real-skips-$RUN.txt CLEANLOG=.e2e/real-cleanup-$RUN.log MADEFILE=.e2e/real-lastmade-$RUN.txt
+  fi
+  write_undo_header() {
     echo "# run $RUN in $R: what it created (created:) or was about to create (may exist:), with the delete command."
     echo "# Tagged ones: aws --profile $PROFILE --region $R resourcegroupstaggingapi get-resources --tag-filters Key=costhound-smoke,Values=$RUN"
     echo "# Lines starting with #replay are for: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN"
     printf '#replay\tstages\t%s\n' "$STAGES"
     printf '#replay\taccount\t%s\n' "$ACCOUNT"
-  } > "$UNDOFILE"
-  : > "$EXPECTS"
+  }
+  if [ -n "$AGED" ]; then
+    (set -o noclobber; write_undo_header > "$UNDOFILE") || { echo "An undo file already exists at $UNDOFILE. Retry in a second." >&2; exit 2; }
+  else
+    write_undo_header > "$UNDOFILE"
+    : > "$EXPECTS"
+    : > "$RESULTS"
+    : > "$FIXRES"
+    rm -f .e2e/real-seen-u0.txt .e2e/real-seen-u1.txt .e2e/real-report-u0.json .e2e/real-report-u1.json
+  fi
+  rm -f "$MADEFILE"
   : > "$SKIPS"
-  : > "$RESULTS"
-  : > "$FIXRES"
   : > "$CLEANLOG"
-  rm -f .e2e/real-seen-u0.txt .e2e/real-seen-u1.txt .e2e/real-report-u0.json .e2e/real-report-u1.json
 fi
+rm -f "$EXPIREDFILE"
 # expect <u0|u1> <check[,another]> <needle>: that scan must show it.
 # soft <scan> <check> <needle> <why>: reported as NOT SEEN, not failed, when
 # CloudWatch hasn't published what the check needs yet.
@@ -874,6 +1030,16 @@ already_gone() {
 cleanup() {
   [ -z "$CLEANED" ] || return 0
   CLEANED=1
+  if [ "$LEAVE" = 1 ]; then
+    cl ""
+    cl "== [$((SECONDS / 60))m] LEFT RUNNING on purpose (run $RUN, about \$$AGED_DAY_COST a day at list prices)"
+    cl "   undo: $UNDOFILE"
+    cl "   plant: $AGEDFILE"
+    cl "   Look in (then delete):  scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --check-aged $RUN --yes"
+    cl "   Delete only:            scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN --yes"
+    cl "   Ready from day 1 (idle-provisioned-concurrency), 30 (orphan-alarm), 91 (dynamodb-stale-ondemand)."
+    return 0
+  fi
   # Nothing may stop the deletes half-way: Ctrl-C, TERM and a closed terminal
   # are ignored until the proof is done, and the aws calls inherit that.
   trap '' INT TERM HUP
@@ -907,15 +1073,21 @@ cleanup() {
   done
   rm -f "$out"
   prove_clean
+  # Drop the plant record after a clean proof, including cleanup-only replay.
+  if [ -n "$AGEDFILE" ] && [ -z "$CLEAN_FAIL" ]; then
+    rm -f "$AGEDFILE"
+  fi
 }
 # session_over: the AWS session expired. Every later call would fail the same
 # way, so nothing retries and no proof runs: the cleanup writes what it has not
 # finished, says how to log in and finish it with --cleanup, and exits 3.
 session_over() {
-  local i e n=0
+  local i e n=0 target=$RUN
+  # A plant record can be in a different directory with its undo file.
+  if [ -n "$AGEDFILE" ]; then printf -v target '%q' "$UNDOFILE"; fi
   {
     echo "# run $RUN in $R: what the cleanup had not finished when the AWS session of profile $PROFILE expired ($(date '+%F %T'))."
-    echo "# Log in again, then: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN --yes (it replays $UNDOFILE; what is already gone counts as done)."
+    echo "# Log in again, then: scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $target --yes (it replays $UNDOFILE; what is already gone counts as done)."
     for i in $(undo_order); do
       e=${UNDO[i]}
       case "${e%% *}" in *w) continue ;; esac # a wait is no delete
@@ -937,7 +1109,7 @@ session_over() {
   fi
   cl "   Log in again, then finish the cleanup (what is already gone counts as done, then the proof runs):"
   cl "$(login_cmd)"
-  cl "scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $RUN --yes"
+  cl "scripts/real-aws-smoke.sh $PROFILE $ACCOUNT --cleanup $target --yes"
   exit 3
 }
 # tag_index_left <known file>: every ARN the tag index holds for this run, here
@@ -1157,6 +1329,13 @@ EOF
 }
 on_exit() {
   local st=$?
+  if [ -n "$AGED" ] && [ "$LEAVE" = 0 ] && [ -n "${NPROBES[0]:-}" ]; then
+    # A failed create may have succeeded without returning an answer. Replay
+    # includes its by-name delete as well as the resources we tracked live.
+    UNDO=() UNDO_LABEL=() PROBES=() NPROBES=() NOTES=() BYNAME=" "
+    replay_load
+  fi
+  if [ -n "$AGED$CHECK_AGED" ] && [ -z "$CLEANED" ] && session_gone; then session_over; fi
   cleanup
   if [ -n "$CLEAN_FAIL" ] && [ "$st" -eq 0 ]; then st=1; fi
   exit "$st"
@@ -1174,16 +1353,18 @@ fi
 
 # ---- what every stage shares (read-only)
 TAGS="{Key=costhound-smoke,Value=$RUN}"
-AMI=$(q ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value)
-read -r ZA ZB ZC <<< "$(q ec2 describe-availability-zones --filters Name=zone-type,Values=availability-zone Name=state,Values=available --query 'sort(AvailabilityZones[].ZoneName)[0:3]')"
-VPC=$(q ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId')
-[ "$VPC" != None ] || VPC=""
-SUB1="" SUB2="" AZ1="$ZA" DSG=""
-if [ -n "$VPC" ]; then
-  mapfile -t SUBS < <(q ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" Name=default-for-az,Values=true --query 'sort_by(Subnets,&AvailabilityZone)[].[SubnetId,AvailabilityZone]')
-  read -r SUB1 AZ1 <<< "${SUBS[0]:-}"
-  read -r SUB2 _ <<< "${SUBS[1]:-}"
-  DSG=$(q ec2 describe-security-groups --filters Name=vpc-id,Values="$VPC" Name=group-name,Values=default --query 'SecurityGroups[0].GroupId')
+if [ -z "$AGED$CHECK_AGED" ]; then
+  AMI=$(q ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value)
+  read -r ZA ZB ZC <<< "$(q ec2 describe-availability-zones --filters Name=zone-type,Values=availability-zone Name=state,Values=available --query 'sort(AvailabilityZones[].ZoneName)[0:3]')"
+  VPC=$(q ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId')
+  [ "$VPC" != None ] || VPC=""
+  SUB1="" SUB2="" AZ1="$ZA" DSG=""
+  if [ -n "$VPC" ]; then
+    mapfile -t SUBS < <(q ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" Name=default-for-az,Values=true --query 'sort_by(Subnets,&AvailabilityZone)[].[SubnetId,AvailabilityZone]')
+    read -r SUB1 AZ1 <<< "${SUBS[0]:-}"
+    read -r SUB2 _ <<< "${SUBS[1]:-}"
+    DSG=$(q ec2 describe-security-groups --filters Name=vpc-id,Values="$VPC" Name=group-name,Values=default --query 'SecurityGroups[0].GroupId')
+  fi
 fi
 
 # Paid checks with a Team key for this account, when the seller's signing key
@@ -1191,7 +1372,7 @@ fi
 # build still runs every AWS check.
 SIGNKEY=${COSTHOUND_SIGNING_KEY:-$HOME/.config/costhound-seller/signing.key}
 KEY="" LIC=() PLAN_WANT=""
-if [ -f "$SIGNKEY" ]; then
+if [ -z "$AGED" ] && [ -f "$SIGNKEY" ]; then
   go build -tags pro -o bin/costhound-license ./cmd/costhound-license
   KEY=$(bin/costhound-license issue -key "$SIGNKEY" -plan team -accounts "$ACCOUNT" -id "smoke-$RUN")
   LIC=(-license "$KEY")
@@ -2104,9 +2285,9 @@ finish_search() {
 }
 
 # ---- scans
-scan() { # scan <u0|u1>
-  local out=.e2e/real-report-$1.json
-  "$BIN" -profile "$PROFILE" -regions "$R" -json -no-history -no-cost-explorer -usage-days "${1#u}" \
+scan() { # scan <label> [usage-days, defaults to the number in u0/u1]
+  local out=.e2e/real-report-$1.json days=${2:-${1#u}}
+  "$BIN" -profile "$PROFILE" -regions "$R" -json -no-history -no-cost-explorer -usage-days "$days" \
     -snapshot-age 0 -stopped-days 0 -secret-days 0 -min-log-gib 0 -min-ingest-gib 0 -min-usd 0 \
     ${LIC[@]+"${LIC[@]}"} > "$out" 2> "$out.err" || true
   expired "$(cat "$out.err")" || true
@@ -2313,24 +2494,129 @@ sys.exit(1 if bad else 0)
 PY
 }
 
-# ---- the run: slow resources first, waited for last
-for step in start_rds start_eks start_search start_data stage_core stage_network stage_compute stage_data \
-  finish_data finish_rds finish_eks finish_search finish_compute; do
-  chk
-  if has "${step#*_}"; then "$step"; fi
-done
+# ---- aged: plant cheap Free-plan checks that only fire after N days, leave them
+plant_aged() {
+  local alarm=cs-$SID-orphan gone='i-00000000000000000'
+  local role=cs-$SID-aged-lambda fn=cs-$SID-pc arn version zip=.e2e/smoke-aged-$RUN.zip
+  local table=cs-$SID-stale
+  local alarm_probe=(q cloudwatch describe-alarms --alarm-names "$alarm" --query 'MetricAlarms[].AlarmName')
+  local fn_probe=(q lambda get-function --function-name "$fn" --query Configuration.FunctionName)
+  local table_probe=(q dynamodb describe-table --table-name "$table" --query Table.TableName)
+  {
+    echo "# aged plant for $RUN in $R (account $ACCOUNT)"
+    echo "run=$RUN"
+    echo "account=$ACCOUNT"
+    echo "region=$R"
+  } > "$AGEDFILE"
 
-# Metric-driven checks get more tries while CloudWatch publishes first datapoints.
-SCAN_WAIT=${SMOKE_SCAN_WAIT:-150}
-U0_TRIES=2
-for s in network compute data rds search; do
-  if has "$s"; then U0_TRIES=6; fi
-done
-scan_loop u0 "${SMOKE_SCAN_TRIES:-$U0_TRIES}"
-scan_loop u1 3
-if has core && [ -n "$KEY" ] && [ -n "$CORE_V" ] && [ -n "$CORE_EIP" ] && [ -n "$CORE_LB" ]; then
-  fix_bundle
+  log "aged: orphan-alarm (day ${AGED_DAYS[orphan-alarm]})"
+  # PutMetricAlarm starts in INSUFFICIENT_DATA. This valid-looking ID has no metrics.
+  maybe 1 billable "CloudWatch alarm $alarm" aws cloudwatch delete-alarms --alarm-names "$alarm" -- "${alarm_probe[@]}"
+  try orphan-alarm mk aws cloudwatch put-metric-alarm --alarm-name "$alarm" \
+    --namespace AWS/EC2 --metric-name CPUUtilization --statistic Average \
+    --period 60 --evaluation-periods 1 --threshold 80 \
+    --comparison-operator GreaterThanThreshold \
+    --dimensions "Name=InstanceId,Value=$gone" --treat-missing-data missing \
+    --tags "Key=costhound-smoke,Value=$RUN" > /dev/null
+  track 1 billable "CloudWatch alarm $alarm" aws cloudwatch delete-alarms --alarm-names "$alarm" -- "${alarm_probe[@]}"
+  echo "check=orphan-alarm|${AGED_DAYS[orphan-alarm]}|$alarm" >> "$AGEDFILE"
+
+  log "aged: idle-provisioned-concurrency (day ${AGED_DAYS[idle-provisioned-concurrency]})"
+  maybe 4 free "IAM role $role" del_role "$role" -- q iam get-role --role-name "$role" --query Role.RoleName
+  arn=$(try idle-provisioned-concurrency make_role "$role" lambda.amazonaws.com)
+  own_role "$role"
+  python3 - "$zip" << 'PYZIP'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("smoke.py", "def handler(event, context):\n    return 1\n")
+PYZIP
+  maybe 1 free "Lambda function $fn" aws lambda delete-function --function-name "$fn" -- "${fn_probe[@]}"
+  try idle-provisioned-concurrency retry 6 10 "${fn_probe[@]}" -- \
+    aws lambda create-function --function-name "$fn" --runtime python3.12 --architectures x86_64 \
+    --role "$arn" --handler smoke.handler --timeout 10 --memory-size 128 --zip-file "fileb://$zip" \
+    --tags "costhound-smoke=$RUN" > /dev/null
+  track 1 free "Lambda function $fn" aws lambda delete-function --function-name "$fn" -- "${fn_probe[@]}"
+  try idle-provisioned-concurrency aws lambda wait function-active-v2 --function-name "$fn"
+  version=$(try idle-provisioned-concurrency q lambda publish-version --function-name "$fn" --query Version)
+  [[ $version =~ ^[1-9][0-9]*$ ]] || { say "Lambda returned an invalid published version"; return 1; }
+
+  local pc_probe=(q lambda get-provisioned-concurrency-config --function-name "$fn" --qualifier "$version" --query Status)
+  # Delete PC before the function (phase 1, newer first within the phase).
+  maybe 1 billable "Lambda provisioned concurrency $fn:$version" \
+    aws lambda delete-provisioned-concurrency-config --function-name "$fn" --qualifier "$version" -- "${pc_probe[@]}"
+  try idle-provisioned-concurrency mk aws lambda put-provisioned-concurrency-config \
+    --function-name "$fn" --qualifier "$version" --provisioned-concurrent-executions 1 > /dev/null
+  track 1 billable "Lambda provisioned concurrency $fn:$version" \
+    aws lambda delete-provisioned-concurrency-config --function-name "$fn" --qualifier "$version" -- "${pc_probe[@]}"
+  try idle-provisioned-concurrency waitfor 10 READY "${pc_probe[@]}"
+  echo "check=idle-provisioned-concurrency|${AGED_DAYS[idle-provisioned-concurrency]}|$fn:$version" >> "$AGEDFILE"
+
+  log "aged: dynamodb-stale-ondemand (day ${AGED_DAYS[dynamodb-stale-ondemand]})"
+  maybe 1 billable "DynamoDB table $table" aws dynamodb delete-table --table-name "$table" -- "${table_probe[@]}"
+  try dynamodb-stale-ondemand aws dynamodb create-table --table-name "$table" \
+    --attribute-definitions AttributeName=k,AttributeType=S --key-schema AttributeName=k,KeyType=HASH \
+    --billing-mode PAY_PER_REQUEST --tags "Key=costhound-smoke,Value=$RUN" > /dev/null
+  track 1 billable "DynamoDB table $table" retrydel 20 15 aws dynamodb delete-table --table-name "$table" -- "${table_probe[@]}"
+  undo 1w aws dynamodb wait table-not-exists --table-name "$table"
+  try dynamodb-stale-ondemand aws dynamodb wait table-exists --table-name "$table"
+  echo "check=dynamodb-stale-ondemand|${AGED_DAYS[dynamodb-stale-ondemand]}|$table" >> "$AGEDFILE"
+
+  # Commit the record only after every resource is ready and its undo was written.
+  chk
+  echo "planted=$(date +%s)" >> "$AGEDFILE"
+}
+
+check_aged_run() {
+  local check scan_rc=0
+  for check in "${AGED_CHECKS[@]}"; do
+    expect "$AGED_SCAN" "$check" "${AGED_NEEDLES[$check]}"
+  done
+  log "scan aged (-usage-days $AGE)"
+  scan "$AGED_SCAN" "$AGE"
+  chk
+  evaluate "$AGED_SCAN" 1 || scan_rc=$?
+  log "result (aged)"
+  local found=0 result needle
+  while IFS='|' read -r _ result check needle _; do
+    case "$result" in
+      found) echo "FIRED: $check $needle"; found=$((found + 1)) ;;
+      missing) echo "MISSING (due but not found): $check $needle" ;;
+    esac
+  done < "$RESULTS"
+  if [ "$scan_rc" -ne 0 ] || [ "$found" -ne "${#AGED_CHECKS[@]}" ]; then
+    echo "SMOKE FAIL (aged): $found of ${#AGED_CHECKS[@]} due checks found"
+    return 1
+  fi
+  echo "SMOKE PASS (aged): $found due checks found"
+}
+
+# ---- the run
+if [ -n "$AGED" ]; then
+  plant_aged
+  log "aged plant finished; resources left running"
+  LEAVE=1
+elif [ -n "$CHECK_AGED" ]; then
+  check_aged_run
+else
+  # Slow resources first, waited for last
+  for step in start_rds start_eks start_search start_data stage_core stage_network stage_compute stage_data \
+    finish_data finish_rds finish_eks finish_search finish_compute; do
+    chk
+    if has "${step#*_}"; then "$step"; fi
+  done
+
+  # Metric-driven checks get more tries while CloudWatch publishes first datapoints.
+  SCAN_WAIT=${SMOKE_SCAN_WAIT:-150}
+  U0_TRIES=2
+  for s in network compute data rds search; do
+    if has "$s"; then U0_TRIES=6; fi
+  done
+  scan_loop u0 "${SMOKE_SCAN_TRIES:-$U0_TRIES}"
+  scan_loop u1 3
+  if has core && [ -n "$KEY" ] && [ -n "$CORE_V" ] && [ -n "$CORE_EIP" ] && [ -n "$CORE_LB" ]; then
+    fix_bundle
+  fi
+  echo "reports: .e2e/real-report-u0.json and .e2e/real-report-u1.json"
+  log "result"
+  summary
 fi
-echo "reports: .e2e/real-report-u0.json and .e2e/real-report-u1.json"
-log "result"
-summary
