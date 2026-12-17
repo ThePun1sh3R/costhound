@@ -1,13 +1,13 @@
 # Plans and checks
 
-Every check runs free in the official release, on one AWS account, Azure subscription or Google Cloud project per run, with most findings priced (unpriced ones say why): AWS (150 checks), Azure (112 checks) and Google Cloud (86 checks), the last two in preview. A key adds what you do with the findings.
+Every check runs free in the official release, on one AWS account, Azure subscription or Google Cloud project per run, with most findings priced (unpriced ones say why): AWS (150 checks), Azure (112 checks) and Google Cloud (87 checks), the last two in preview. A key adds what you do with the findings.
 
 | | Checks |
 |---|---|
 | **AWS** | 150: 43 open source, 107 more in the official release |
 | **Azure** (preview) | 112 |
-| **Google Cloud** (preview) | 86 |
-| **Total** | 348 |
+| **Google Cloud** (preview) | 87 |
+| **Total** | 349 |
 
 | | Free | Pro | Team |
 |---|---|---|---|

@@ -1,6 +1,6 @@
 # Google Cloud setup (preview)
 
-Every plan can run 86 Google Cloud preview checks; without a key, on one project per run. Most findings are priced; unpriced ones say why. Each finding is labelled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml). Without a key, a fix command that changes anything (backups included) is printed commented out behind "verify first:" unless the finding has high confidence; read-only commands stay runnable. See [what it scans](#what-it-scans).
+Every plan can run 87 Google Cloud preview checks; without a key, on one project per run. Most findings are priced; unpriced ones say why. Each finding is labelled preview; report a wrong one with its ID through the [wrong-finding form](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml). Without a key, a fix command that changes anything (backups included) is printed commented out behind "verify first:" unless the finding has high confidence; read-only commands stay runnable. See [what it scans](#what-it-scans).
 
 ## 1. What you need
 
@@ -29,6 +29,8 @@ For baseline reviews, include the reservation admin project in the scan and gran
 **Monitoring metric ingest** (`gcp-monitoring-ingest`) reads `monitoring.googleapis.com/billing/bytes_ingested` and `samples_ingested` grouped by `metric.label.metric_type` over the same window, scaled to a 30.4-day month. It prices chargeable Ops Agent, workload, custom, external, logs-based and Managed Prometheus metric types from the catalog tiered MiB and sample SKUs and reports up to five types whose excluding would save at least $25/month at list price. It does not judge whether those metrics are used; the dollars are an upper bound to review, not proven waste.
 
 **Public Cloud NAT data processing** (`gcp-nat-data-processing`) requires daily sent and received bytes for all 14 full UTC days. It projects the combined GiB to a 30.4-day month and shows processing costs of at least $20/month outside the waste total. If the regional price is missing or invalid, the check shows usage with the cost unavailable at a projected volume of at least $20 divided by the $0.045/GiB public list rate (about 444.44 GiB/month). The metrics give no destination breakdown. Router inventory is covered by `roles/compute.viewer` (`compute.routers.list`) and the counters by `roles/monitoring.viewer` (`monitoring.timeSeries.list`).
+
+**Cross-zone VM transfer cost** (`gcp-cross-zone-transfer`) reads each VM's `networking.googleapis.com/vm_flow/egress_bytes_count` and sums same-region cross-zone egress only (flows whose `remote_zone` is in the same region as the VM's own zone, excluding same-zone, empty `remote_zone`, and cross-region traffic). It projects the GiB to a 30.4-day month and estimates monthly cost at the GCP inter-zone egress list rate of $0.01/GiB (SKU `DE9E-AFBC-A15A`; or a regional catalog rate when present), showing estimates of at least $20/month outside the waste total. Confidence is low: the metric gives the peer zone, not the application. Counters are covered by `roles/monitoring.viewer` (`monitoring.timeSeries.list`).
 
 **Cloud TPUs with idle TensorCores** (`gcp-idle-tpu`) lists TPU VM nodes by zone and checks 14 full UTC days of `tpu_worker` idle duration for READY nodes. Reserved nodes are skipped, and nodes without a covered `tpu_worker` idle metric are shown as not read. On-demand v5e, v5p and v6e estimates use the topology's chip count and the regional chip-hour rate.
 
@@ -272,7 +274,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 ## What it scans
 
 <details>
-<summary><b>Show the 86 Google Cloud checks</b></summary>
+<summary><b>Show the 87 Google Cloud checks</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -294,6 +296,7 @@ costhound reads metadata and metrics from a fixed allowlist of Google API routes
 | Idle pd-ssd that fit pd-balanced | pd-ssd disks on running VMs whose covered IOPS/throughput fit pd-balanced limits |
 | Idle Public NAT gateways | Public NATs with no attributable subnets, or with covered zero NAT bytes |
 | Public Cloud NAT data processing cost | Gateways with at least $20/month in data processing, shown outside the waste total. With no valid regional rate, the check applies the equivalent volume threshold at the public list rate. |
+| Cross-zone VM transfer cost | VMs with same-region cross-zone egress estimated at the GCP inter-zone egress list rate ($0.01/GiB), showing at least $20/month outside the waste total (low confidence: the metric gives the peer zone, not the application). |
 | Idle HTTP(S) forwarding rules | Global external HTTP(S) forwarding rules with empty backends or covered zero requests |
 | Idle Classic VPN tunnels | ESTABLISHED Classic VPN tunnels with covered zero traffic |
 | Idle Cloud SQL PostgreSQL | Running Enterprise Cloud SQL PostgreSQL with covered low CPU and near-zero backends |

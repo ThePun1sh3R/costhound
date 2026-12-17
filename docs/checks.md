@@ -278,6 +278,7 @@
 | gcp | `gcp-cold-standard-bucket` | pro (preview) | Standard buckets with no object reads for 30 days | catalog snapshot | no |
 | gcp | `gcp-commitment-expiring` | pro (preview) | Compute Engine resource commitments ending soon or recently ended without renewal | unpriced | no |
 | gcp | `gcp-commitment-underused` | pro (preview) | Compute Engine resource commitments above the vCPU capacity running now | unpriced | no |
+| gcp | `gcp-cross-zone-transfer` | pro (preview) | Cross-zone VM network transfer cost | cost-only | no |
 | gcp | `gcp-cud-to-buy` | pro (preview) | Compute Engine resource commitments sized from the steady floor of running VMs | unpriced | no |
 | gcp | `gcp-empty-gke-regional` | pro (preview) | Empty regional GKE Standard clusters | catalog snapshot | no |
 | gcp | `gcp-empty-sole-tenant-node` | pro (preview) | Empty sole-tenant nodes | catalog snapshot | no |
