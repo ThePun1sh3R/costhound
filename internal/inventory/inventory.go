@@ -35,6 +35,7 @@ type LBHealthyTarget struct {
 type LBTargetGroup struct {
 	ARN        string
 	TargetType string // instance, ip, lambda, alb, ...
+	Protocol   string // HTTP, HTTPS, TCP, GENEVE, ...
 	Healthy    []LBHealthyTarget
 	// OutsideVPC: a healthy IP target outside the VPC (zone "all"). It has no
 	// zone, so per-zone checks can't judge the group.
@@ -467,7 +468,7 @@ func loadBalancers(ctx context.Context, c ELBAPI) ([]LoadBalancer, string, error
 					}
 				}
 				lbs[i].TargetGroupARNs = append(lbs[i].TargetGroupARNs, tgARN)
-				lbs[i].TargetGroupInfo = append(lbs[i].TargetGroupInfo, LBTargetGroup{ARN: tgARN, TargetType: tgType, Healthy: healthy, OutsideVPC: outside})
+				lbs[i].TargetGroupInfo = append(lbs[i].TargetGroupInfo, LBTargetGroup{ARN: tgARN, TargetType: tgType, Protocol: string(tg.Protocol), Healthy: healthy, OutsideVPC: outside})
 				lbs[i].TargetGroups++
 				lbs[i].Targets += len(h.TargetHealthDescriptions)
 			}

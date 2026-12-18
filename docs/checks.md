@@ -141,6 +141,7 @@
 | aws | `s3-cold-standard-bucket` | pro | Large S3 Standard buckets with no object reads for 30 days | live list price | no |
 | aws | `s3-standard-no-tiering` | pro | Large S3 Standard buckets without tiering | cost-only | no |
 | aws | `spot-candidate-nonprod` | pro | Non-production Auto Scaling group, EKS node group, Karpenter NodePool or EMR TASK nodes running only On-Demand | live Spot price history | no |
+| aws | `spot-candidate-prod-lb` | pro | Load-balanced production or untagged Auto Scaling groups running only On-Demand | live Spot price history | no |
 | aws | `stale-synthetics-canary` | pro | Synthetics canaries failing every run | live list price | no |
 | aws | `tgw-vpc-peering` | pro | Transit Gateways that only join two VPCs | live list price | no |
 | aws | `unused-shield-advanced` | pro | Shield Advanced subscriptions with no protected resources | live list price | no |

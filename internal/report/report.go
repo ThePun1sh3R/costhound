@@ -2,6 +2,7 @@
 package report
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -106,8 +107,8 @@ type Report struct {
 	AuroraStorageTypes map[string]map[string]string `json:"aurora_storage_types,omitempty"`
 	// PendingAuroraStorageChanges keeps the estimate until a listing verifies the change or deletion.
 	PendingAuroraStorageChanges []checks.Finding `json:"pending_aurora_storage_changes,omitempty"`
-	// SpotGroupCounts gives running Spot counts for fully converted ASGs and
-	// any running Karpenter NodePools. ASGs use -1 for eligible groups at zero.
+	// SpotGroupCounts records full and mixed ASG conversions separately,
+	// plus Karpenter and EMR counts. A pending conversion can report -1.
 	SpotGroupCounts        map[string]int   `json:"-"`
 	PendingSpotConversions []checks.Finding `json:"pending_spot_conversions,omitempty"`
 	// ECSClusterCounts is the full cluster list per account and region
@@ -719,9 +720,11 @@ func PriceNoteFor(sources map[string]string) string {
 	}
 }
 
+const spotProdLBCheck = "spot-candidate-prod-lb"
+
 // adjustOffHoursOverlap: an EC2 instance a schedule stops may also get a
 // cheaper type or Spot from another finding (ec2-graviton, old-instance-type,
-// ec2-sqlserver-overprovisioned, Compute Optimizer, spot-candidate-nonprod).
+// ec2-sqlserver-overprovisioned, Compute Optimizer, or either Spot candidate check).
 // Both at once save the type change on every hour and the schedule only the
 // cheaper hour on the stopped ones, so the off-hours saving drops by the
 // largest such saving x saved hours / 168 (the stopped share of the month).
@@ -746,7 +749,11 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 				k := instance{f.Account, f.Region, arn}
 				ecsOther[k] = max(ecsOther[k], f.MonthlyUSD)
 			}
-		case f.Check == "ec2-graviton", f.Check == "spot-candidate-nonprod", f.Check == "old-instance-type", f.Check == "ec2-sqlserver-overprovisioned",
+		case f.Check == spotProdLBCheck:
+			// This map covers every possible replacement. Count only the
+			// group estimate below, never the sum of all potential members.
+			continue
+		case f.Check == "ec2-graviton", checks.IsSpotCandidate(f.Check), f.Check == "old-instance-type", f.Check == "ec2-sqlserver-overprovisioned",
 			f.Check == "compute-optimizer" && f.Facts["resource_type"] == "Ec2Instance":
 			for id, monthly := range f.EC2MemberSavings {
 				k := instance{f.Account, f.Region, id}
@@ -770,7 +777,7 @@ func adjustOffHoursOverlap(findings []checks.Finding, minUSD float64) []checks.F
 	type groupKey struct{ account, region, group string }
 	groupOther := map[groupKey]float64{}
 	for _, f := range findings {
-		if !f.Priced || hidden(f) || f.Check != "spot-candidate-nonprod" || f.Facts["kind"] != "asg" {
+		if !f.Priced || hidden(f) || !checks.IsSpotCandidate(f.Check) || f.Facts["kind"] != "asg" {
 			continue
 		}
 		if g := f.Facts["group"]; g != "" {
@@ -861,6 +868,11 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 		if !f.Priced || hidden(f) {
 			continue
 		}
+		if f.Check == "idle-ec2" {
+			if id := f.Facts["instance"]; id != "" {
+				removed[member{f.Account, f.Region, id}] = 1
+			}
+		}
 		if share := f.EC2ScaleInShare; share > 0 {
 			for _, id := range f.Members {
 				m := member{f.Account, f.Region, id}
@@ -927,7 +939,7 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 	}
 	for i := range findings {
 		f := &findings[i]
-		if f.Check != "spot-candidate-nonprod" || !f.Priced {
+		if !checks.IsSpotCandidate(f.Check) || !f.Priced {
 			continue
 		}
 		var scaledIn, typeOverlap float64
@@ -939,19 +951,51 @@ func adjustSpotOverlap(findings []checks.Finding, minUSD float64) []checks.Findi
 				ids = []string{id}
 			}
 		}
+		// Auto Scaling can replace any member. Rank the combined overlap
+		// so an idle instance and a type change compete for the same slots.
+		type overlap struct{ removed, changed float64 }
+		var candidates []overlap
+		eligible := len(ids)
+		if f.Check == spotProdLBCheck {
+			eligible, _ = strconv.Atoi(f.Facts["eligible_count"])
+			if eligible <= 0 {
+				eligible = len(f.EC2MemberSavings)
+			}
+		}
 		for _, id := range ids {
 			m := member{f.Account, f.Region, id}
-			spot := f.EC2MemberSavings[id]
+			spot, known := f.EC2MemberSavings[id]
 			if spot == 0 && len(f.Members) == 0 {
 				spot = f.MonthlyUSD
+			} else if !known && f.Check == spotProdLBCheck && eligible > 0 {
+				// A sparse estimate only recorded the originally selected IDs.
+				spot = f.MonthlyUSD / float64(eligible)
 			}
-			kept := 1 - removed[m]
-			scaledIn += spot * removed[m]
-			typeOverlap += min(spot*kept, typeChange[m])
+			removedUSD := spot * removed[m]
+			changedUSD := min(spot-removedUSD, typeChange[m])
+			if f.Check == spotProdLBCheck {
+				if removedUSD+changedUSD > 0 {
+					candidates = append(candidates, overlap{removedUSD, changedUSD})
+				}
+				continue
+			}
+			scaledIn += removedUSD
+			typeOverlap += changedUSD
+		}
+		if len(candidates) > 0 {
+			slices.SortFunc(candidates, func(a, b overlap) int {
+				return cmp.Compare(b.removed+b.changed, a.removed+a.changed)
+			})
+			for _, c := range candidates[:min(eligible, len(candidates))] {
+				scaledIn += c.removed
+				typeOverlap += c.changed
+			}
+			scaledIn = min(scaledIn, f.MonthlyUSD)
+			typeOverlap = min(typeOverlap, f.MonthlyUSD-scaledIn)
 		}
 		f.MonthlyUSD = max(0, f.MonthlyUSD-scaledIn-typeOverlap)
 		if scaledIn > 0 {
-			f.Evidence = append(f.Evidence, fmt.Sprintf("Cluster scale-in already counts the capacity that would be removed. The Spot estimate excludes %s/mo for that capacity.", Money(scaledIn)))
+			f.Evidence = append(f.Evidence, fmt.Sprintf("An idle instance or cluster scale-in already counts the capacity that would be removed. The Spot estimate excludes %s/mo for that capacity.", Money(scaledIn)))
 		}
 		if typeOverlap > 0 {
 			f.Evidence = append(f.Evidence, fmt.Sprintf("This report counts only %s/mo of Spot savings beyond the %s/mo already counted by a type-change finding on the same instances.", Money(f.MonthlyUSD), Money(typeOverlap)))

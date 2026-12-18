@@ -81,7 +81,7 @@ func (fakeELB) DescribeTargetGroups(context.Context, *elb.DescribeTargetGroupsIn
 	return &elb.DescribeTargetGroupsOutput{TargetGroups: []elbtypes.TargetGroup{
 		{TargetGroupArn: aws.String("tg-a1"), LoadBalancerArns: []string{"arn:a"}},
 		{TargetGroupArn: aws.String("tg-a2"), LoadBalancerArns: []string{"arn:a"}},
-		{TargetGroupArn: aws.String("tg-b"), LoadBalancerArns: []string{"arn:b"}, VpcId: aws.String("vpc-1")},
+		{TargetGroupArn: aws.String("tg-b"), Protocol: elbtypes.ProtocolEnumTcp, LoadBalancerArns: []string{"arn:b"}, VpcId: aws.String("vpc-1")},
 		{TargetGroupArn: aws.String("tg-orphan")},
 	}}, nil
 }
@@ -149,7 +149,7 @@ func TestLoad(t *testing.T) {
 	if a.Name != "a" || a.TargetGroups != 2 || a.Targets != 0 || a.Type != "application" {
 		t.Errorf("lb a = %+v", a)
 	}
-	if b.Name != "b" || b.TargetGroups != 1 || b.Targets != 3 {
+	if b.Name != "b" || b.TargetGroups != 1 || b.Targets != 3 || len(b.TargetGroupInfo) != 1 || b.TargetGroupInfo[0].Protocol != "TCP" {
 		t.Errorf("lb b = %+v", b)
 	}
 }

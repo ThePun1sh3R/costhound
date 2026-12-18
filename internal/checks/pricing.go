@@ -10,6 +10,7 @@ const (
 // pricingMode overrides the default (live list price).
 var pricingMode = map[string]string{
 	spotCandidateNonprod:      "live Spot price history",
+	spotCandidateProdLB:       "live Spot price history",
 	"lambda-errors":           PriceUnpriced,
 	"lambda-x86":              "live list price in Pro",
 	"old-cache-nodes":         "live list price in Pro",

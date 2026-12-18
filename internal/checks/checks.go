@@ -66,7 +66,8 @@ type Finding struct {
 	// report): Cost Optimization Hub may name any of them.
 	Members []string `json:"-"`
 	// EC2MemberSavings holds estimated monthly savings by instance for
-	// overlapping capacity recommendations.
+	// overlapping capacity recommendations. For a partial Spot conversion,
+	// every member is a possible replacement. Only eligible_count can overlap.
 	EC2MemberSavings map[string]float64 `json:"-"`
 	// EC2ScaleInShare is the fraction of Members a priced scale-in would remove.
 	EC2ScaleInShare  float64 `json:"-"`
@@ -138,6 +139,9 @@ const efsProvisionedThroughput = "efs-provisioned-throughput"
 
 const spotCandidateNonprod = "spot-candidate-nonprod"
 const spotCandidateNonprodDescription = "Non-production Auto Scaling group, EKS node group, Karpenter NodePool or EMR TASK nodes running only On-Demand"
+const spotCandidateProdLB = "spot-candidate-prod-lb"
+const spotCandidateProdLBDescription = "Load-balanced production or untagged Auto Scaling groups running only On-Demand"
+
 const eksNodeGroupUnderused = "eks-nodegroup-underused"
 const s3ColdStandardBucket = "s3-cold-standard-bucket"
 
@@ -271,6 +275,7 @@ var All = []Check{
 	{emrNoAutoTerm, "EMR clusters with no auto-termination policy", nil, license.PlanPro},
 	{"emr-prev-gen-instances", "EMR clusters running previous-generation instances", nil, license.PlanPro},
 	{spotCandidateNonprod, spotCandidateNonprodDescription, nil, license.PlanPro},
+	{spotCandidateProdLB, spotCandidateProdLBDescription, nil, license.PlanPro},
 	{"quiet-api-cache", "API Gateway caches nothing uses", nil, license.PlanPro},
 	{"idle-attached-ebs", "Disks attached to running instances with no reads or writes", nil, license.PlanPro},
 	{ebsProvisionedPerformance, "EBS volumes with excess provisioned IOPS or throughput", nil, license.PlanPro},
@@ -319,6 +324,11 @@ func Count(plan string) int {
 	return n
 }
 
+// IsSpotCandidate identifies AWS checks that price a move to Spot by instance.
+func IsSpotCandidate(id string) bool {
+	return id == spotCandidateNonprod || id == spotCandidateProdLB
+}
+
 // Title returns a check's human title.
 func Title(id string) string {
 	for _, c := range All {
@@ -341,7 +351,7 @@ func Run(r *inventory.Region, o Options) []Finding {
 				}
 				if f.Check == eksNodeGroupUnderused && slices.ContainsFunc(out, func(prior Finding) bool {
 					return (prior.Check == "eks-overrequested" && prior.Resource == f.Facts["cluster"]) ||
-						(prior.Check == spotCandidateNonprod && prior.Facts["arn"] == f.Resource)
+						(IsSpotCandidate(prior.Check) && prior.Facts["arn"] == f.Resource)
 				}) {
 					continue
 				}

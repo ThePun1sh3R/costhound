@@ -1,13 +1,13 @@
 # Plans and checks
 
-Every check runs free in the official release, on one AWS account, Azure subscription or Google Cloud project per run, with most findings priced (unpriced ones say why): AWS (150 checks), Azure (112 checks) and Google Cloud (87 checks), the last two in preview. A key adds what you do with the findings.
+Every check runs free in the official release, on one AWS account, Azure subscription or Google Cloud project per run, with most findings priced (unpriced ones say why): AWS (151 checks), Azure (112 checks) and Google Cloud (87 checks), the last two in preview. A key adds what you do with the findings.
 
 | | Checks |
 |---|---|
-| **AWS** | 150: 43 open source, 107 more in the official release |
+| **AWS** | 151: 43 open source, 108 more in the official release |
 | **Azure** (preview) | 112 |
 | **Google Cloud** (preview) | 87 |
-| **Total** | 349 |
+| **Total** | 350 |
 
 | | Free | Pro | Team |
 |---|---|---|---|
@@ -89,7 +89,7 @@ An AWS scan makes CloudWatch reads (GetMetricData, $0.01 per 1,000 metrics in US
 ### Official release
 
 <details>
-<summary><b>Show the 103 more checks in the official release</b></summary>
+<summary><b>Show the 104 more checks in the official release</b></summary>
 
 | Check | What it finds |
 |---|---|
@@ -121,6 +121,7 @@ An AWS scan makes CloudWatch reads (GetMetricData, $0.01 per 1,000 metrics in US
 | Lambda functions frequently reaching their timeout | Functions with at least 100 invocations and a p90 duration of at least 98% of the configured timeout. Estimates the compute cost if 10% of calls timed out. The estimate stays outside the savings total. |
 | Lambda provisioned concurrency nobody uses | Versions and aliases kept warm for calls that don't come over the usage window (none, or fewer than allocated even with a quarter to spare; callers that bypass the alias), priced at the provisioned-concurrency rate; with Application Auto Scaling, its minimum |
 | Non-production Auto Scaling group, EKS node group, Karpenter NodePool or EMR TASK nodes running only On-Demand | Running Linux instances with no configured Spot share or, for Karpenter NodePools, no running Spot or Capacity Reservation nodes; EMR CORE and MASTER nodes are ignored and only TASK nodes count; EMR clusters that end after their last step, or started less than a week ago, are skipped. Karpenter NodePools on EKS Auto Mode are skipped. Leaves findings unpriced when a Reserved Instance or an active Compute or EC2 Instance Savings Plan may cover the group |
+| Load-balanced production or untagged Auto Scaling groups running only On-Demand | For Linux groups behind a Classic Load Balancer or HTTP(S) target groups, keep the minimum size On-Demand and round the Spot half above it down. Skip higher On-Demand floors, weighted capacity, complex overrides and Kubernetes or ECS groups. Verify that the baseline can handle traffic without Spot and connections can drain. Recurring or unreadable schedules and possible commitment coverage leave the estimate unpriced. |
 | Aurora Serverless v2 clusters that could pause when idle | Clusters held at a minimum above 0 ACUs while their instances sit idle for hours: at 0 an instance pauses after 5 idle minutes and isn't billed for capacity, priced per idle stretch at the capacity measured then (the writer pauses only when the whole cluster is idle; binary logging, logical replication, global databases and provisioned instances keep it awake) |
 | ECS services with running tasks and no load balancer traffic | Active services older than 15 days with zero traffic on every ALB or NLB target group on every full UTC day of the usage window (14 by default). Sparse metrics can produce low-confidence, unpriced findings when target group health still reports. Services without a reliable traffic signal stay unjudged. Linux Fargate On-Demand is priced at regional rates for the current task count. EC2, Fargate Spot and Windows findings are unpriced. |
 | Fargate services sized bigger than their busiest task needs | Linux Fargate services whose busiest task's CPU and memory peaks over the window fit a cheaper valid task size (25% CPU and 33% memory to spare), priced for the tasks running now; auto-scaled services and ones deployed inside the window aren't judged; Fargate Spot services are flagged, not priced |

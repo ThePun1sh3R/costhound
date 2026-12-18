@@ -2,6 +2,13 @@ package checks
 
 import "strings"
 
+func spotOwner(f Finding, derived bool) string {
+	if ref := byARN("arn")(f, derived); ref != "" {
+		return ref
+	}
+	return byFact("ec2:instance/", "sample")(f, derived)
+}
+
 // tagRefs says which resource each check's findings are about, so the owner
 // lookup (internal/owner) can read its tags: Finding.TagRef, the resource as
 // its ARN names it after the account. A check whose findings sum up several
@@ -48,12 +55,9 @@ var tagRefs = map[string]func(f Finding, derived bool) string{
 	"old-instance-type":         byKey("ec2:instance/"),
 	ec2SQLServerOverprovisioned: byFact("ec2:instance/", "instance"),
 	"idle-ec2":                  byKey("ec2:instance/"),
-	spotCandidateNonprod: func(f Finding, derived bool) string {
-		if ref := byARN("arn")(f, derived); ref != "" {
-			return ref
-		}
-		return byFact("ec2:instance/", "sample")(f, derived)
-	},
+
+	spotCandidateNonprod:           spotOwner,
+	spotCandidateProdLB:            spotOwner,
 	"ec2-graviton":                 byFirstFact("ec2:instance/", "instance", "sample"), // an Auto Scaling group: one of its instances
 	"idle-ip":                      byFact("ec2:elastic-ip/", "allocation"),
 	"log-retention":                byKey("logs:log-group:"),

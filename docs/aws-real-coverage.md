@@ -1,6 +1,6 @@
 # AWS checks on a real account
 
-Which AWS checks the real-AWS smoke test (`scripts/real-aws-smoke.sh`) plants and proves on a live account, and why the rest can't be proven there. It was built on a Free-plan test account in eu-north-1; prices are AWS Price List prices for eu-north-1, read on 2026-12-12. Every check is also covered by the moto e2e scripts (`make e2e`), named in the last column.
+Which AWS checks the real-AWS smoke test (`scripts/real-aws-smoke.sh`) plants and proves on a live account, and why the rest can't be proven there. It was built on a Free-plan test account in eu-north-1; prices are AWS Price List prices for eu-north-1, read on 2026-12-12. The last column lists the moto e2e scripts (`make e2e`) or unit tests that cover each check.
 
 | Status | Checks |
 |---|---|
@@ -10,8 +10,8 @@ Which AWS checks the real-AWS smoke test (`scripts/real-aws-smoke.sh`) plants an
 | blocked-by-free-plan | 41 |
 | cannot-plant-purchase | 4 |
 | covered-only-by-moto-e2e | 3 |
-| other | 5 |
-| total | 150 |
+| other | 6 |
+| total | 151 |
 
 What the statuses mean:
 
@@ -280,6 +280,7 @@ Each estimate covers a separate plant stopped at the end of its own window. Cost
 | `emr-no-auto-termination` | pro | blocked-by-free-plan | EMR is not in the Free plan | e2e-moto.sh, e2e-pro29o.sh, e2e-pro29t.sh |
 | `emr-prev-gen-instances` | pro | blocked-by-free-plan | EMR is not in the Free plan, and previous-generation types are not Free Tier types | e2e-pro29t.sh |
 | `spot-candidate-nonprod` | pro | planted-now | compute, u1: Auto Scaling group of one t3.micro tagged env=dev | e2e-pro29.sh, e2e-pro29y.sh, e2e-pro30c.sh |
+| `spot-candidate-prod-lb` | pro | other | The smoke test group is tagged dev and has no load balancer. Unit tests cover the On-Demand floor and Spot pricing. | spot_prod_lb_pro_test.go, spot_pro_test.go |
 | `quiet-api-cache` | pro | planted-aged | 1 day after the stage's last update: a 0.5 GB stage cache with caching on and no hits or misses | e2e-pro29s.sh |
 | `idle-attached-ebs` | pro | planted-now | compute, u0: raw 1 GiB gp3 and 4 GiB io1 data disks on the running t3.micro. Soft: needs the volumes' first datapoints | e2e-pro29f.sh, e2e-pro29q.sh, e2e-pro29t.sh |
 | `ebs-provisioned-performance` | pro | planted-aged | 15 days: gp3 or io1/io2 data disk with IOPS above what it uses | e2e-pro29f.sh, e2e-pro29q.sh |
