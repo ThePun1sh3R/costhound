@@ -446,6 +446,24 @@ func TestStoppedUnknownDateCounts(t *testing.T) {
 	}
 }
 
+// A stopped Auto Scaling member (a warm pool's instance, or one in Standby) is
+// stopped on purpose, and the group replaces it when terminated: no finding,
+// and its disks stay with the disk checks.
+func TestStoppedInstanceInAutoScalingGroupIsQuiet(t *testing.T) {
+	r := fixture()
+	for i := range r.Instances {
+		if aws.ToString(r.Instances[i].InstanceId) == "i-stop" {
+			r.Instances[i].Tags = append(r.Instances[i].Tags, ec2types.Tag{Key: aws.String("aws:autoscaling:groupName"), Value: aws.String("web-warm")})
+		}
+	}
+	if got := StoppedInstances(r, opts()); len(got) != 0 {
+		t.Fatalf("a stopped Auto Scaling member must not be reported: %+v", got)
+	}
+	if parked := stoppedInstanceVolumes(r, opts()); len(parked) != 0 {
+		t.Fatalf("its volumes must not be parked for stopped-instance: %v", parked)
+	}
+}
+
 func TestStoppedInstancesDoNotCountSharedVolumes(t *testing.T) {
 	const sharedID = "vol-shared"
 	shared := vol(sharedID, ec2types.VolumeTypeIo1, 1000, ec2types.VolumeStateInUse)

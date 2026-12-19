@@ -619,6 +619,14 @@ func stoppedLongEnough(in ec2types.Instance, o Options) bool {
 	if in.State == nil || in.State.Name != ec2types.InstanceStateNameStopped {
 		return false
 	}
+	// A stopped member of an Auto Scaling group is kept that way on purpose
+	// (a warm pool's Stopped or Hibernated instances, or one in Standby): the
+	// group replaces an unhealthy stopped instance by itself, and it replaces
+	// one that is terminated too, so terminating it saves nothing. What a warm
+	// pool costs is set on the group, not on the instance.
+	if asg, ok := tag(in.Tags, "aws:autoscaling:groupName"); ok && asg != "" {
+		return false
+	}
 	d := days(o.Now, stoppedSince(in))
 	return d < 0 || d >= o.StoppedDays // unknown stop date counts
 }

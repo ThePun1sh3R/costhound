@@ -3571,6 +3571,22 @@ export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=$R A
   AWS_ENDPOINT_URL=http://127.0.0.1:$PORT AWS_ENDPOINT_URL_MWAA=http://localhost:$PORT AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_PAGER=""
 q() { aws "$@" --output text; }
 
+# E2E_ONLY="pro31a ..." runs only those sourced parts (scripts/e2e-<name>.sh)
+# on a fresh moto, skipping the base seed and every other part: minutes
+# instead of the full run. Only for parts that plant everything they assert
+# on; it is a development shortcut, never a replacement for the full run.
+if [ -n "${E2E_ONLY:-}" ]; then
+  SIGNKEY=${COSTHOUND_SIGNING_KEY:-$HOME/.config/costhound-seller/signing.key}
+  [ -f "$SIGNKEY" ] || { echo "E2E_ONLY needs the seller's signing key (the parts are paid scans)" >&2; exit 1; }
+  go build -tags pro -o bin/costhound-license ./cmd/costhound-license
+  KEY=$(bin/costhound-license issue -key "$SIGNKEY" -plan team -accounts 123456789012 -id e2e-team)
+  for part in $E2E_ONLY; do
+    [ -f "scripts/e2e-$part.sh" ] || { echo "E2E_ONLY: no scripts/e2e-$part.sh" >&2; exit 1; }
+    . "scripts/e2e-$part.sh"
+  done
+  exit 0
+fi
+
 echo "seeding moto with known waste..."
 VOL=$(q ec2 create-volume --availability-zone ${R}a --size 100 --volume-type gp2 --tag-specifications 'ResourceType=volume,Tags=[{Key=Team,Value=payments}]' --query VolumeId)
 V=$(q ec2 create-volume --availability-zone ${R}a --size 8 --volume-type gp3 --query VolumeId)
@@ -4349,4 +4365,5 @@ PY
   . scripts/e2e-pro30c.sh
   . scripts/e2e-pro30d.sh
   . scripts/e2e-pro30e.sh
+  . scripts/e2e-pro31a.sh
 fi
