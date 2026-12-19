@@ -1312,3 +1312,81 @@ func TestAPICacheUnused(t *testing.T) {
 		t.Errorf("facts %v", f.Facts)
 	}
 }
+
+// A volume or a load balancer made minutes ago (mid-restore, mid-deploy) is
+// reported at low confidence with its delete as a comment; its price stays.
+// A day old, it is the plain high-confidence finding. A confidence a stronger
+// reason set (a PersistentVolume, a redirect listener) is kept.
+func TestUnattachedVolumesUnderADay(t *testing.T) {
+	hours := func(h int) *time.Time { c := now.Add(-time.Duration(h) * time.Hour); return &c }
+	mk := func(id string, created *time.Time, tags ...string) ec2types.Volume {
+		v := vol(id, ec2types.VolumeTypeGp2, 100, ec2types.VolumeStateAvailable)
+		v.CreateTime = created
+		for i := 0; i+1 < len(tags); i += 2 {
+			v.Tags = append(v.Tags, ec2types.Tag{Key: aws.String(tags[i]), Value: aws.String(tags[i+1])})
+		}
+		return v
+	}
+	r := fixture()
+	r.Volumes = []ec2types.Volume{
+		mk("vol-young", hours(2)), mk("vol-day", hours(24)), mk("vol-old", ago(30)), mk("vol-noage", nil),
+		mk("vol-youngpv", hours(2), "kubernetes.io/created-for/pv/name", "pvc-1"),
+	}
+	got := byResource(UnattachedVolumes(r, opts()))
+	if len(got) != 5 {
+		t.Fatalf("got %v", got)
+	}
+	f := got["vol-young"]
+	if f.Confidence != "low" || !strings.Contains(f.Why, "created less than a day ago") || len(f.Fix) != 2 ||
+		!strings.HasPrefix(f.Fix[1], "# aws ec2 delete-volume ") {
+		t.Errorf("vol-young: %+v", f)
+	}
+	wantUSD(t, f, 10) // the price is the same: only the confidence and the delete change
+	for _, id := range []string{"vol-day", "vol-old", "vol-noage"} {
+		f := got[id]
+		if f.Confidence != "" || f.Why != "" || len(f.Fix) != 2 || !strings.HasPrefix(f.Fix[1], "aws ec2 delete-volume ") {
+			t.Errorf("%s: %+v", id, f)
+		}
+		wantUSD(t, f, 10)
+	}
+	if f := got["vol-youngpv"]; f.Confidence != "medium" || !strings.HasPrefix(f.Why, "a Kubernetes PersistentVolume") || f.Priced {
+		t.Errorf("vol-youngpv: its PersistentVolume reason must stay: %+v", f)
+	}
+}
+
+func TestIdleLoadBalancersUnderADay(t *testing.T) {
+	hours := func(h int) *time.Time { c := now.Add(-time.Duration(h) * time.Hour); return &c }
+	r := fixture()
+	r.LoadBalancers = []inventory.LoadBalancer{
+		{ARN: "arn:lb/young", Name: "alb-young", Type: "application", TargetGroups: 1, Created: hours(2)},
+		{ARN: "arn:lb/day", Name: "alb-day", Type: "application", TargetGroups: 1, Created: hours(24)},
+		{ARN: "arn:lb/old", Name: "alb-old", Type: "application", TargetGroups: 1, Created: ago(30)},
+		{ARN: "arn:lb/youngunread", Name: "alb-youngunread", Type: "application", TargetGroups: 1, Created: hours(2), ListenersUnknown: true},
+		{ARN: "arn:lb/youngredirect", Name: "alb-youngredirect", Type: "application", TargetGroups: 1, Created: hours(2), Responds: 1},
+	}
+	got := byResource(IdleLoadBalancers(r, opts()))
+	if len(got) != 5 {
+		t.Fatalf("got %v", got)
+	}
+	f := got["alb-young"]
+	if f.Confidence != "low" || !strings.Contains(f.Why, "created less than a day ago") || len(f.Fix) != 1 ||
+		!strings.HasPrefix(f.Fix[0], "# aws elbv2 delete-load-balancer ") {
+		t.Errorf("alb-young: %+v", f)
+	}
+	wantUSD(t, f, 16.425)
+	for _, name := range []string{"alb-day", "alb-old"} {
+		f := got[name]
+		if f.Confidence != "" || f.Why != "" || len(f.Fix) != 1 || !strings.HasPrefix(f.Fix[0], "aws elbv2 delete-load-balancer ") {
+			t.Errorf("%s: %+v", name, f)
+		}
+		wantUSD(t, f, 16.425)
+	}
+	if f := got["alb-youngunread"]; f.Confidence != "medium" || !strings.HasPrefix(f.Why, "its listeners couldn't be read") ||
+		strings.Count(f.Fix[len(f.Fix)-1], "# ") != 1 {
+		t.Errorf("alb-youngunread: its listener reason must stay, the delete commented once: %+v", f)
+	}
+	if f := got["alb-youngredirect"]; f.Confidence != "low" || !strings.HasPrefix(f.Why, "it may still be in use") ||
+		strings.Count(f.Fix[len(f.Fix)-1], "# ") != 1 {
+		t.Errorf("alb-youngredirect: its redirect reason must stay, the delete commented once: %+v", f)
+	}
+}

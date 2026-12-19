@@ -549,6 +549,18 @@ func UnattachedVolumes(r *inventory.Region, o Options) []Finding {
 			f.Evidence = append(f.Evidence, "tagged for Kubernetes cluster "+name+"; EKS ListClusters: no cluster of that name in "+r.Name)
 			f.Facts["kubernetes_cluster"] = name
 		}
+		// Minutes after a restore or a provisioning run a volume sits
+		// "available" until something attaches it: under a day old the delete
+		// is a comment (as nat-no-routes'). Its price stays, and a confidence a
+		// stronger reason set above is kept.
+		if d := days(o.Now, v.CreateTime); d >= 0 && d < 1 && f.Confidence == "" {
+			f.Confidence, f.Why = "low", "created less than a day ago: it may still be mid-restore, or about to be attached"
+			for i, l := range f.Fix {
+				if strings.Contains(l, " delete-volume ") && !strings.HasPrefix(l, "#") {
+					f.Fix[i] = "# " + l
+				}
+			}
+		}
 		out = append(out, f)
 	}
 	return out
@@ -1004,6 +1016,13 @@ func IdleLoadBalancers(r *inventory.Region, o Options) []Finding {
 			del = "# " + del // below high, the delete is a comment (as idle-classic-lb's)
 			call = "# a person's call: check its listeners for redirects or fixed responses first"
 			f.Confidence, f.Why = "medium", "its listeners couldn't be read: "+answer
+		}
+		// Mid-deploy a load balancer exists before its targets register: under
+		// a day old the delete is a comment (as idle-classic-lb's). Its price
+		// stays, and a confidence a stronger reason set above is kept.
+		if d := days(o.Now, lb.Created); d >= 0 && d < 1 && f.Confidence == "" {
+			f.Confidence, f.Why = "low", "created less than a day ago: its targets may be about to be registered"
+			del = "# " + del
 		}
 		if gone != "" {
 			f.Evidence = append(f.Evidence, "tagged for Kubernetes cluster "+gone+"; EKS ListClusters: no cluster of that name in "+r.Name)

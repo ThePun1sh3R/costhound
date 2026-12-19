@@ -31,6 +31,9 @@ fi
 # Backdate only the old SageMaker notebook fixture past the review cutoff.
 # Backdate the running Synthetics fixture and return REST JSON epoch timestamps.
 # Moto does not advance the planted InfluxDB instance beyond CREATING.
+# Backdate EBS volumes and ELBv2 load balancers tagged e2e-age=old: under a
+# day old, unattached-ebs and idle-load-balancer report at low confidence and
+# their fixes refuse (a volume mid-restore, a load balancer mid-deploy).
 "$VENV/bin/python" - "$PORT" > .e2e/moto.log 2>&1 <<'PYMOTO' &
 import gzip
 import json
@@ -57,6 +60,8 @@ from moto.ecs.models import ContainerInstance, EC2ContainerServiceBackend, Servi
 from moto.ec2.models.nat_gateways import NatGateway
 from moto.core.responses import ActionResult
 from moto.ec2.models import ec2_backends
+from moto.ec2.models.elastic_block_store import Volume
+from moto.elbv2.models import FakeLoadBalancer, elbv2_backends
 from moto.elasticache.models import CacheCluster, elasticache_backends
 from moto.ec2.responses.instances import InstanceResponse
 from moto.ec2.responses.reserved_instances import ReservedInstances
@@ -124,6 +129,26 @@ def pca_fixture_json(self):
         response["UsageMode"] = "GENERAL_PURPOSE"  # moto hardcodes SHORT_LIVED_CERTIFICATE; AWS defaults to this
     return response
 CertificateAuthority.to_json = pca_fixture_json
+
+# Moto stamps every volume and load balancer "now". One tagged e2e-age=old
+# reads as 30 days old, in every region and for as long as it keeps the tag
+# (a rollback that restores the tags restores the age).
+def volume_created(self):
+    created = self.__dict__["e2e_created"]
+    if self.ec2_backend.tags.get(self.id, {}).get("e2e-age") == "old":
+        created -= timedelta(days=30)
+    return created
+Volume.create_time = property(volume_created, lambda self, value: self.__dict__.__setitem__("e2e_created", value))
+
+def load_balancer_created(self):
+    created = self.__dict__["e2e_created"]
+    region, account = self.arn.split(":")[3:5]
+    tags = elbv2_backends[account][region].tagging_service.get_tag_dict_for_resource(self.arn)
+    if tags.get("e2e-age") == "old":
+        created = (moto_utcnow() - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return created
+FakeLoadBalancer.created_time = property(
+    load_balancer_created, lambda self, value: self.__dict__.__setitem__("e2e_created", value))
 
 # Age the bundle stream so empty metrics cover its full usage window.
 kinesis_summary = Stream.to_json_summary
@@ -3588,7 +3613,7 @@ if [ -n "${E2E_ONLY:-}" ]; then
 fi
 
 echo "seeding moto with known waste..."
-VOL=$(q ec2 create-volume --availability-zone ${R}a --size 100 --volume-type gp2 --tag-specifications 'ResourceType=volume,Tags=[{Key=Team,Value=payments}]' --query VolumeId)
+VOL=$(q ec2 create-volume --availability-zone ${R}a --size 100 --volume-type gp2 --tag-specifications 'ResourceType=volume,Tags=[{Key=Team,Value=payments},{Key=e2e-age,Value=old}]' --query VolumeId) # e2e-age=old: past the one-day guard
 V=$(q ec2 create-volume --availability-zone ${R}a --size 8 --volume-type gp3 --query VolumeId)
 SNAP=$(q ec2 create-snapshot --volume-id "$V" --query SnapshotId)
 aws ec2 delete-volume --volume-id "$V"
@@ -3607,7 +3632,7 @@ aws logs create-log-group --log-group-name /aws/eks/e2e-deleted-eks/cluster
 aws logs create-log-group --log-group-name /aws/eks/e2e-busy-eks/cluster
 VPC=$(q ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId')
 read -r SUB1 SUB2 _ <<< "$(q ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" --query 'Subnets[0:2].SubnetId')"
-LB=$(q elbv2 create-load-balancer --name e2e-idle-alb --subnets "$SUB1" "$SUB2" --query 'LoadBalancers[0].LoadBalancerArn')
+LB=$(q elbv2 create-load-balancer --name e2e-idle-alb --subnets "$SUB1" "$SUB2" --tags Key=e2e-age,Value=old --query 'LoadBalancers[0].LoadBalancerArn')
 TG=$(q elbv2 create-target-group --name e2e-empty --protocol HTTP --port 80 --vpc-id "$VPC" --query 'TargetGroups[0].TargetGroupArn')
 aws elbv2 create-listener --load-balancer-arn "$LB" --protocol HTTP --port 80 --default-actions Type=forward,TargetGroupArn="$TG" > /dev/null
 NAT_EIP=$(q ec2 allocate-address --domain vpc --query AllocationId)

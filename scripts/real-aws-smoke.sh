@@ -2577,11 +2577,13 @@ scan_loop() { # scan_loop <u0|u1> <tries>
 
 # ---- fix bundle on real AWS: costhound plan for this run's unattached disk,
 # idle IP and empty load balancer only (-only), then each fix's own apply.sh.
+# The disk and the load balancer are minutes old, so their fixes stop on the
+# one-day guard (exit 4); the IP's fix applies.
 # A fix may stop and ask for a decision (exit 4): that's a guard working,
 # reported, not a failure. The cleanup deletes whatever is left, the disk's
 # backup snapshot included.
 fix_bundle() {
-  local IDS RESULTS_FIX=() BAD=() d code s
+  local IDS RESULTS_FIX=() BAD=() d code s disk_code="" disk_note="the disk and the IP are gone on re-check"
   log "fix bundle: plan and apply the fixes for this run's disk, IP and load balancer"
   [ -s .e2e/real-report-u0.json ] || scan u0
   IDS=$(python3 - "$CORE_V" "$CORE_EIP" "$CORE_LB" << 'PY'
@@ -2610,6 +2612,7 @@ PY
     code=0
     (cd "$d" && COSTHOUND_CONFIRM=yes ./apply.sh) > "$d/apply.log" 2>&1 || code=$?
     RESULTS_FIX+=("$(basename "$d")=$code")
+    case "$(basename "$d")" in *-unattached-ebs) disk_code=$code ;; esac
     tail -2 "$d/apply.log" | sed 's/^/    /'
   done
   # Backups the disk fix made before deleting: the cleanup deletes them too.
@@ -2617,12 +2620,18 @@ PY
     own_snapshot "$s"
   done
   # Gone only when AWS says NotFound: a failed or throttled check isn't proof.
-  [ "$(still_there q ec2 describe-volumes --volume-ids "$CORE_V" --query 'Volumes[].VolumeId' > /dev/null; echo $?)" = 1 ] || BAD+=("disk $CORE_V still there")
+  # A disk made in this run is under a day old: its fix asks for a decision
+  # (exit 4) and leaves it for the cleanup. Anything else must have deleted it.
+  if [ "$disk_code" = 4 ]; then
+    disk_note="the disk is under a day old, so its fix waited (the cleanup deletes it); the IP is gone on re-check"
+  else
+    [ "$(still_there q ec2 describe-volumes --volume-ids "$CORE_V" --query 'Volumes[].VolumeId' > /dev/null; echo $?)" = 1 ] || BAD+=("disk $CORE_V still there")
+  fi
   [ "$(still_there q ec2 describe-addresses --allocation-ids "$CORE_EIP" --query 'Addresses[].AllocationId' > /dev/null; echo $?)" = 1 ] || BAD+=("IP $CORE_EIP still allocated")
   if [ ${#BAD[@]} -gt 0 ] || [ ${#RESULTS_FIX[@]} -eq 0 ]; then
     echo "FAIL (fix bundle): ${RESULTS_FIX[*]:-no fixes written}; ${BAD[*]:-}" >> "$FIXRES"
   else
-    echo "PASS (fix bundle): ${RESULTS_FIX[*]} (0 = applied, 4 = asked for a decision); the disk and the IP are gone on re-check" >> "$FIXRES"
+    echo "PASS (fix bundle): ${RESULTS_FIX[*]} (0 = applied, 4 = asked for a decision); $disk_note" >> "$FIXRES"
   fi
 }
 

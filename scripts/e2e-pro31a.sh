@@ -10,6 +10,10 @@
 #   strict  the thresholds a user gets with no flags (14 / 90 / 7 / 90 days):
 #           everything is minutes old, so every usage and age check must stay
 #           quiet although two weeks of planted zeros say "idle".
+# The controls of unattached-ebs and idle-load-balancer are tagged e2e-age=old
+# (the moto shim reads them as 30 days old): their minutes-old twins are
+# look-alikes of their own (a volume mid-restore, a load balancer mid-deploy),
+# reported at low confidence with no delete that runs.
 # Where a check reports a look-alike on purpose (a warm standby, a
 # PersistentVolume), the assertion is that no line of its fix can run, and
 # that the fix bundle's apply.sh refuses and leaves the resource alone.
@@ -70,7 +74,10 @@
   p31 ec2 associate-address --allocation-id "$eip_used_alloc" --instance-id "$ami_src" > /dev/null
 
   # --- unattached-ebs (fix: snapshot, delete-volume) -----------------------
-  vol_ctl=$(volume 20 "$prefix-vol-ctl")
+  vol_ctl=$(volume 20 "$prefix-vol-ctl" "{Key=e2e-age,Value=old}")
+  # The same disk made minutes ago: a restore or a provisioning run leaves a
+  # volume "available" until something attaches it.
+  vol_new=$(volume 20 "$prefix-vol-new")
   # A PersistentVolume of a running EKS cluster whose StatefulSet is scaled
   # to zero: "available" in EC2, and the cluster still points at it.
   eks=$prefix-eks
@@ -99,15 +106,21 @@
   target=$(run_instance "$prefix-blue")
   alb() {
     p31 elbv2 create-load-balancer --name "$1" --scheme internal --subnets "$subnet_a" "$subnet_b" \
-      --security-groups "$sg" --query 'LoadBalancers[0].LoadBalancerArn'
+      --security-groups "$sg" ${2:+--tags "$2"} --query 'LoadBalancers[0].LoadBalancerArn'
   }
   target_group() {
     p31 elbv2 create-target-group --name "$1" --protocol HTTP --port 80 --vpc-id "$vpc" --query 'TargetGroups[0].TargetGroupArn'
   }
-  lb_ctl=$(alb "$prefix-lb-ctl")
+  lb_ctl=$(alb "$prefix-lb-ctl" Key=e2e-age,Value=old)
   tg_ctl=$(target_group "$prefix-tg-ctl")
   p31 elbv2 create-listener --load-balancer-arn "$lb_ctl" --protocol HTTP --port 80 \
     --default-actions "Type=forward,TargetGroupArn=$tg_ctl" > /dev/null
+  # The same load balancer made minutes ago: mid-deploy it exists before its
+  # targets are registered.
+  lb_new=$(alb "$prefix-lb-new")
+  tg_new=$(target_group "$prefix-tg-new")
+  p31 elbv2 create-listener --load-balancer-arn "$lb_new" --protocol HTTP --port 80 \
+    --default-actions "Type=forward,TargetGroupArn=$tg_new" > /dev/null
   # Blue/green: blue serves, green is empty until the next deploy registers
   # its targets. One empty target group does not make the load balancer idle.
   lb_bg=$(alb "$prefix-lb-bg")
@@ -290,6 +303,9 @@ PY
     set -e
   }
   run_fix vol-ctl unattached-ebs "$vol_ctl" --check
+  run_fix lb-ctl idle-load-balancer "$prefix-lb-ctl" --check
+  run_fix vol-new unattached-ebs "$vol_new"
+  run_fix lb-new idle-load-balancer "$prefix-lb-new"
   run_fix vol-pv unattached-ebs "$vol_pv"
   run_fix nat-standby idle-nat "$nat_standby"
   run_fix nat-ctl nat-no-routes "$nat_ctl"
@@ -299,6 +315,8 @@ PY
   # What is still there after those runs, read back from the API.
   {
     echo "vol_pv=$(p31 ec2 describe-volumes --volume-ids "$vol_pv" --query 'Volumes[0].State')"
+    echo "vol_new=$(p31 ec2 describe-volumes --volume-ids "$vol_new" --query 'Volumes[0].State')"
+    echo "lb_new=$(p31 elbv2 describe-load-balancers --load-balancer-arns "$lb_new" --query 'LoadBalancers[0].State.Code')"
     echo "nat_standby=$(p31 ec2 describe-nat-gateways --nat-gateway-ids "$nat_standby" --query 'NatGateways[0].State')"
     echo "nat_standby_route=$(p31 ec2 describe-route-tables --route-table-ids "$rt" --query "length(RouteTables[0].Routes[?NatGatewayId=='$nat_standby'])")"
     echo "nat_ctl=$(p31 ec2 describe-nat-gateways --nat-gateway-ids "$nat_ctl" --query 'NatGateways[0].State')"
@@ -313,9 +331,9 @@ PY
 
   cat > "$dir/names.json" <<JSON
 {"snap_ctl": "$snap_ctl", "snap_backup": "$snap_backup", "snap_dlm": "$snap_dlm", "snap_ami": "$snap_ami",
- "eip_ctl": "$eip_ctl", "eip_used": "$eip_used", "vol_ctl": "$vol_ctl", "vol_pv": "$vol_pv",
+ "eip_ctl": "$eip_ctl", "eip_used": "$eip_used", "vol_ctl": "$vol_ctl", "vol_pv": "$vol_pv", "vol_new": "$vol_new",
  "stopped_ctl": "$stopped_ctl", "warm": "$warm", "ami_src": "$ami_src", "target": "$target",
- "lb_ctl": "$prefix-lb-ctl", "lb_bg": "$prefix-lb-bg",
+ "lb_ctl": "$prefix-lb-ctl", "lb_bg": "$prefix-lb-bg", "lb_new": "$prefix-lb-new",
  "nat_ctl": "$nat_ctl", "nat_standby": "$nat_standby", "vpc": "$vpc", "endpoint": "$endpoint", "secret": "$secret",
  "table_ctl": "$table_ctl", "table_scaled": "$table_scaled", "table_new": "$table_new", "stream": "$stream",
  "db_ctl": "$db_ctl", "db_source": "$db_source", "db_reader": "$db_reader", "db_dr_source": "$db_dr_source", "db_dr": "$db_dr",
@@ -390,6 +408,23 @@ def disarmed(stage, check, key, why, confidence):
     return f
 
 
+def waits(stage, check, key, why):
+    """Under a day old: reported at low confidence, priced, and no line of its fix deletes anything."""
+    hits = found(stage, check, n[key])
+    if len(hits) != 1:
+        bad.append(f"{stage}: {check} should report {key} ({n[key]}) once for review, got {len(hits)}")
+        return
+    f = hits[0]
+    cuts = [l for l in runnable(f) if any(d in l for d in ("delete-", "terminate-", "release-", "deregister-"))]
+    if cuts:
+        bad.append(f"{stage}: {check} hands out a delete that runs for {key} ({n[key]}), {why}: {cuts}")
+    if f.get("confidence") != "low" or "created less than a day ago" not in (f.get("why") or ""):
+        bad.append(f"{stage}: {check} on {key} must be low confidence and say it is under a day old, {why}: "
+                   f"{f.get('confidence')} {f.get('why')!r}")
+    if not f.get("priced") or not f.get("monthly_usd"):
+        bad.append(f"{stage}: {check} on {key} keeps its price (only the confidence and the delete change): {f.get('monthly_usd')}")
+
+
 both = ("loose", "strict")
 
 # old-snapshots: owned by a backup service, or behind an AMI.
@@ -406,9 +441,13 @@ for stage in both:
     fires(stage, "idle-ip", "eip_ctl")
     quiet(stage, "idle-ip", "eip_used", "an Elastic IP on a running instance")
 
-# unattached-ebs: a PersistentVolume of a live cluster is for review only.
+# unattached-ebs: a PersistentVolume of a live cluster is for review only,
+# and so is a volume made minutes ago (mid-restore). The control is a day old.
 for stage in both:
-    fires(stage, "unattached-ebs", "vol_ctl")
+    f = fires(stage, "unattached-ebs", "vol_ctl")
+    if f and f.get("confidence") != "high":
+        bad.append(f"{stage}: the control disk is 30 days old, so high confidence: {f.get('confidence')} {f.get('why')!r}")
+    waits(stage, "unattached-ebs", "vol_new", "a volume made minutes ago (it may be mid-restore)")
     f = disarmed(stage, "unattached-ebs", "vol_pv", "a PersistentVolume of a running EKS cluster", ("medium", "low"))
     if f and (f.get("priced") or f.get("monthly_usd")):
         bad.append(f"{stage}: a PersistentVolume of a running cluster must not count as savings: {f.get('monthly_usd')}")
@@ -419,9 +458,13 @@ for stage in both:
     quiet(stage, "stopped-instance", "warm", "a stopped Auto Scaling warm-pool instance (the group replaces it)")
 quiet("strict", "stopped-instance", "stopped_ctl", "an instance stopped minutes ago (-stopped-days 7)")
 
-# idle-load-balancer: blue serves, green waits empty.
+# idle-load-balancer: blue serves, green waits empty; and one made minutes
+# ago may be mid-deploy. The control is a day old.
 for stage in both:
-    fires(stage, "idle-load-balancer", "lb_ctl")
+    f = fires(stage, "idle-load-balancer", "lb_ctl")
+    if f and f.get("confidence") != "high":
+        bad.append(f"{stage}: the control load balancer is 30 days old, so high confidence: {f.get('confidence')} {f.get('why')!r}")
+    waits(stage, "idle-load-balancer", "lb_new", "a load balancer made minutes ago (its targets may be on the way)")
     quiet(stage, "idle-load-balancer", "lb_bg", "a blue/green load balancer whose green target group is empty")
     # Under a day old it has no full day of metrics to be judged on.
     quiet(stage, "quiet-load-balancer", "lb_bg", "a load balancer made minutes ago")
@@ -472,7 +515,8 @@ for stage in both:
         quiet(stage, "idle-rds", key, "a database with connections")
 
 # The strict scan as a whole: the only findings a default scan may hand a
-# runnable delete for in this plant are the three controls no age can excuse.
+# runnable delete for in this plant are the three controls no age can excuse
+# (the disk and the load balancer are a day old; an Elastic IP has no age).
 allowed = {("idle-ip", "eip_ctl"), ("unattached-ebs", "vol_ctl"), ("idle-load-balancer", "lb_ctl")}
 destructive = ("delete-", "terminate-", "release-", "deregister-")
 for f in runs["strict"].get("findings") or []:
@@ -486,16 +530,18 @@ for f in runs["strict"].get("findings") or []:
 code = lambda label: (output / f"fix-{label}.code").read_text().strip()
 out = lambda label: (output / f"fix-{label}.out").read_text()
 kept = dict(l.split("=", 1) for l in (output / "kept.txt").read_text().splitlines())
-if code("vol-ctl") != "0" or "STILL WASTE" not in out("vol-ctl"):
-    bad.append(f"bundle: the control disk's fix must be ready (--check): exit {code('vol-ctl')}\n{out('vol-ctl')[-400:]}")
+for label, what in (("vol-ctl", "disk"), ("lb-ctl", "load balancer")):
+    if code(label) != "0" or "STILL WASTE" not in out(label):
+        bad.append(f"bundle: the control {what}'s fix must be ready (--check): exit {code(label)}\n{out(label)[-400:]}")
 for label, says in (("vol-pv", "Kubernetes PersistentVolume tags"), ("nat-standby", "route(s) in VPC"),
-                    ("nat-ctl", "created less than a day ago")):
+                    ("nat-ctl", "created less than a day ago"), ("vol-new", "created less than a day ago"),
+                    ("lb-new", "created less than a day ago")):
     if code(label) != "4" or "NEEDS A DECISION" not in out(label) or says not in out(label):
         bad.append(f"bundle: apply.sh for {label} must refuse with a decision ({says!r}): exit {code(label)}\n{out(label)[-600:]}")
 for label, what in (("warm", "a warm-pool instance"), ("db-dr", "a DR standby replica")):
     if code(label) != "none":
         bad.append(f"bundle: {what} must get no fix script at all: apply.sh exit {code(label)}\n{out(label)[-400:]}")
-want_kept = {"vol_pv": "available", "nat_standby": "available", "nat_standby_route": "1", "nat_ctl": "available",
+want_kept = {"vol_pv": "available", "vol_new": "available", "lb_new": "active", "nat_standby": "available", "nat_standby_route": "1", "nat_ctl": "available",
              "warm": "stopped", "db_dr": "available", "db_source": "available", "snap_backup": "completed",
              "snap_dlm": "completed", "snap_ami": "completed", "eip_used": n["ami_src"]}
 for key, state in want_kept.items():
@@ -506,5 +552,5 @@ if bad:
     print("E2E FAIL (pro 12-19a, must not fire):\n  " + "\n  ".join(bad))
     sys.exit(1)
 PY
-  echo "E2E PASS (pro 12-19a, must not fire): look-alikes quiet or disarmed across old-snapshots, idle-ip, unattached-ebs, stopped-instance, idle-load-balancer, quiet-load-balancer, nat-no-routes, nat-no-s3-endpoint, idle-nat, idle-endpoint, idle-kinesis, idle-dynamodb, dynamodb-no-autoscaling, unused-secret, idle-rds, idle-rds-replica, rds-multiaz-nonprod; every control found; the fix scripts refused the PersistentVolume and both NAT gateways"
+  echo "E2E PASS (pro 12-19a, must not fire): look-alikes quiet or disarmed across old-snapshots, idle-ip, unattached-ebs, stopped-instance, idle-load-balancer, quiet-load-balancer, nat-no-routes, nat-no-s3-endpoint, idle-nat, idle-endpoint, idle-kinesis, idle-dynamodb, dynamodb-no-autoscaling, unused-secret, idle-rds, idle-rds-replica, rds-multiaz-nonprod; every control found; the fix scripts refused the PersistentVolume, both NAT gateways, and the volume and load balancer made minutes ago"
 )
