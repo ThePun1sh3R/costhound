@@ -9,6 +9,8 @@ body:
         Thanks for reporting it. Before you paste anything, redact account, subscription,
         tenant and project IDs, resource names and IP addresses: the ID costhound prints
         (ch_...) and the check name are enough for us to trace it.
+        Easier: `costhound triage -from report.json -wrong <id>="why"` writes one redacted
+        file (costhound-triage.json) and prints the fields below; attach it in "Why it's wrong".
   - type: input
     id: finding_id
     attributes:

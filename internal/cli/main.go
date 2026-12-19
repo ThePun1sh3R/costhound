@@ -136,6 +136,9 @@ func runDefault(args []string) int {
 	if len(args) > 0 && args[0] == "verify" {
 		return verify(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "triage" {
+		return triage(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "savings" {
 		return runSavings(args[1:])
 	}
@@ -153,6 +156,7 @@ func runDefault(args []string) int {
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "costhound %s: find AWS resources that cost money for nothing (read-only)\n%s\nUsage: costhound [flags]\n"+
 			"       costhound explain <finding id>    everything costhound knows about one finding\n"+
+			"       costhound triage                  mark a report's findings right or wrong; writes one redacted file for a wrong-finding issue (sends nothing)\n"+
 			"       costhound buy                     a purchase link with this account's ID already filled in\n"+
 			"       costhound checks                  every check, per cloud and plan (no license needed)\n"+
 			"       costhound plan -out <new folder>  Pro: fix scripts to review and run, with a backup where AWS allows one, and a rollback\n"+

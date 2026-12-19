@@ -15,6 +15,7 @@ costhound -json > waste.json       # for scripts and spreadsheets
 costhound -no-fix                  # hide the fix commands
 costhound buy                      # purchase link with this account's ID already filled in
 costhound checks                   # every check, per cloud and plan (no license needed)
+costhound triage -from waste.json  # mark findings right or wrong; writes one redacted file (sends nothing)
 ```
 
 A scan takes flags only, and a command (`checks`, `buy`, `azure`, ...) goes first. Any other word stops costhound with exit 2 before it reads AWS, so `costhound scan -profile prod` never falls back to your default login. `costhound help` and `costhound version` work like `-help` and `-version`. On/off flags take no value: `-no-fix`, not `-no-fix true`.
@@ -121,6 +122,35 @@ acknowledgement.
 costhound -json > report.json
 costhound explain ch_8f3a1c90d2 -from report.json
 ```
+
+## Telling us a finding is wrong (`costhound triage`)
+
+`costhound triage` records what you think of a scan's findings and writes one
+redacted file, `costhound-triage.json`, to attach to a
+[wrong-finding issue](https://github.com/ThePun1sh3R/costhound/issues/new?template=wrong-finding.yml).
+It reads the JSON report and writes that file: it loads no cloud login and
+sends nothing. It is in the official release on every plan, no license needed.
+
+```
+costhound -json > report.json
+costhound triage -from report.json -template > verdicts.txt   # every finding, to fill in (names your resources: keep it local)
+costhound triage -from report.json -verdicts verdicts.txt     # or: -wrong ch_8f3a1c90d2="it is the restore target" -right ch_... -notsure ch_...
+costhound triage -from report.json -ask                       # or answer finding by finding
+```
+
+A verdict is `right`, `wrong` or `notsure`, with a reason (needed for `wrong`). A
+verdict file has one per line, `<finding id> <verdict> <reason>`. A verdict for an
+ID the report doesn't hold stops the command and nothing is written.
+
+The file keeps each judged finding's ID, check, region, price and confidence, and
+counts per check how many findings were right, wrong, not sure and not judged.
+Everything else goes through the `-redact` redactor with your own key
+(`-redact-key`, the same default): account, subscription, tenant and project IDs,
+resource IDs and names, ARNs, ARM IDs, GCP paths, addresses and owners become
+keyed tokens, in costhound's text and in your reasons; fix commands and facts are
+left out. A name that only your reason mentions, and that is in no finding, is
+unknown to the redactor, so read the file once before you attach it. Azure and
+GCP reports (`costhound azure -json`, `costhound gcp -json`) work the same way.
 
 ## Owners
 
