@@ -1,0 +1,35 @@
+# Seconds each e2e part took in one full serial `make e2e` (2026-12, laptop).
+# scripts/e2e-shard.sh uses them only to balance its groups; a part missing
+# here weighs its line count. Your own sharded runs override this table
+# (.e2e/e2e-shard-times.txt). Format: <part> <seconds>.
+bundle 866
+pro29 238
+pro29b 243
+pro29c 221
+pro29d 236
+pro29e 223
+pro29f 213
+pro29g 203
+pro29h 214
+pro29i 205
+pro29j 207
+pro29k 198
+pro29l 226
+pro29m 217
+pro29n 202
+pro29o 192
+pro29p 185
+pro29q 188
+pro29r 854
+pro29s 872
+pro29t 190
+pro29u 889
+pro29v 891
+pro29w 877
+pro29x 1700
+pro29y 834
+pro29z 830
+pro30a 841
+pro30b 205
+pro30c 210
+pro30d 217

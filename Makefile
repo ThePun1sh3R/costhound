@@ -5,7 +5,7 @@ PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
 # open-source tree builds without them.
 TAGS ?= pro
 
-.PHONY: build build-free license-tool test e2e price-audit gcp-schemas release public
+.PHONY: build build-free license-tool test e2e e2e-fast e2e-shard price-audit gcp-schemas release public
 
 build:
 	go build -tags "$(TAGS)" -ldflags "$(LDFLAGS)" -o bin/costhound .
@@ -29,6 +29,13 @@ test:
 # Never touches real AWS.
 e2e: build
 	scripts/e2e-moto.sh
+
+# The sourced e2e parts in parallel groups, each on its own moto, or only the
+# parts for a change: make e2e-fast SHARDS=4, make e2e-fast E2E_CHECKS=idle-efs,
+# make e2e-fast E2E_SINCE=main. Skips the base parts, so `make e2e` stays the
+# gate before a release. Memory: up to SHARDS x 6G (docs/dev/e2e-fast.md).
+e2e-fast e2e-shard: build
+	scripts/e2e-shard.sh $(E2E_ARGS)
 
 # Opt-in live price audits: Azure Retail Prices, GCP Cloud Billing Catalog, AWS Price List (network). Not part of test/e2e.
 # GCP needs COSTHOUND_GCP_CATALOG_KEY, AWS needs COSTHOUND_AUDIT_AWS_PROFILE; each skips without it.

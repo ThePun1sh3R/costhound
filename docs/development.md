@@ -3,6 +3,7 @@
 ```
 make test     # unit tests of the free and the official build
 make e2e      # runs the real binary against moto (a local AWS emulator), seeded with known waste; never touches real AWS
+make e2e-fast # the same parts in parallel groups, or only those for a change (dev/e2e-fast.md); not a replacement for make e2e
 make release  # official binaries for linux/darwin/windows, a .gz of each + SHA256SUMS in dist/
 ```
 
