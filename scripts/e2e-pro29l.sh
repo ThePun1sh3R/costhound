@@ -51,6 +51,26 @@
     --network-configuration "awsvpcConfiguration={subnets=[$fg_sub],securityGroups=[$fg_sg]}" \
     --tags "$ecs_tag" > /dev/null
 
+  # fargate-oversized, no signal vs a low signal (ARM64, 1 vCPU / 2 GB each):
+  # "nomem" has a CPU peak and no MemoryUtilization series at all -> never
+  # sized, listed in "skipped"; "tiny" peaks at 0.4% / 0.3% -> a real reading,
+  # sized down to the Fargate floor like any other.
+  sig_cluster=e2e-pro29l-sig
+  nomem_svc=e2e-pro29l-nomem-svc
+  tiny_svc=e2e-pro29l-tiny-svc
+  sig_fam=e2e-pro29l-sig-td
+  p29 ecs create-cluster --cluster-name "$sig_cluster" --tags "$ecs_tag" > /dev/null
+  p29 ecs register-task-definition --family "$sig_fam" --requires-compatibilities FARGATE \
+    --network-mode awsvpc --cpu 1024 --memory 2048 \
+    --runtime-platform cpuArchitecture=ARM64,operatingSystemFamily=LINUX \
+    --container-definitions '[{"name":"app","image":"nginx","essential":true}]' > /dev/null
+  for sig_svc in "$nomem_svc" "$tiny_svc"; do
+    p29 ecs create-service --cluster "$sig_cluster" --service-name "$sig_svc" \
+      --task-definition "$sig_fam" --desired-count 2 --launch-type FARGATE \
+      --network-configuration "awsvpcConfiguration={subnets=[$fg_sub],securityGroups=[$fg_sg]}" \
+      --tags "$ecs_tag" > /dev/null
+  done
+
   # ecs-cluster-overprovisioned: 6 identical Linux m5.xlarge nodes, low reservation peaks.
   ec_vpc=$(p29 ec2 create-vpc --cidr-block 10.52.0.0/16 \
     --tag-specifications "ResourceType=vpc,Tags=[{Key=Name,Value=e2e-pro29l-ec-vpc},{Key=e2e-fixture,Value=pro29l}]" \
@@ -94,7 +114,8 @@
     --global-secondary-indexes "IndexName=$ddb_ix,KeySchema=[{AttributeName=gsi1,KeyType=HASH}],Projection={ProjectionType=ALL}" \
     --tags "$tag" > /dev/null
 
-  python3 - "$dir" "$region" "$over_cluster" "$over_svc" "$x86_cluster" "$x86_svc" "$ec_cluster" "$ddb_tb" "$ddb_ix" <<'PY'
+  python3 - "$dir" "$region" "$over_cluster" "$over_svc" "$x86_cluster" "$x86_svc" "$ec_cluster" "$ddb_tb" "$ddb_ix" \
+    "$sig_cluster" "$nomem_svc" "$tiny_svc" <<'PY'
 # Metric windows:
 # fargate-oversized / fargate-x86 CPU+Memory: ecsQueries → statMetrics
 #   (usage.go) [now-max(days,1)*24h, now), Period 86400, Maximum.
@@ -113,7 +134,8 @@ from pathlib import Path
 import json
 import sys
 
-(output, region, over_cluster, over_svc, x86_cluster, x86_svc, ec_cluster, ddb_tb, ddb_ix) = sys.argv[1:]
+(output, region, over_cluster, over_svc, x86_cluster, x86_svc, ec_cluster, ddb_tb, ddb_ix,
+ sig_cluster, nomem_svc, tiny_svc) = sys.argv[1:]
 now = datetime.now(timezone.utc)
 in_win = now - timedelta(hours=14)
 midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -153,6 +175,16 @@ write_batches(
         point("MemoryUtilization", 90.0, in_win, [("ClusterName", x86_cluster), ("ServiceName", x86_svc)]),
     ],
 )
+# No signal: a CPU peak only, MemoryUtilization never published. Low signal:
+# both published, 0.4% and 0.3% (need 5 CPU units and 8 MiB -> 256/512).
+write_batches(
+    "fg-sig",
+    [
+        point("CPUUtilization", 10.0, in_win, [("ClusterName", sig_cluster), ("ServiceName", nomem_svc)]),
+        point("CPUUtilization", 0.4, in_win, [("ClusterName", sig_cluster), ("ServiceName", tiny_svc)]),
+        point("MemoryUtilization", 0.3, in_win, [("ClusterName", sig_cluster), ("ServiceName", tiny_svc)]),
+    ],
+)
 
 # Peak 25% → with 6 nodes floor=2 AZs: target max(2, ceil(25*6/80))=2, removable=4.
 res_pts = []
@@ -187,6 +219,9 @@ PY
     p29 cloudwatch put-metric-data --namespace AWS/ECS --metric-data "file://$batch"
   done
   for batch in "$dir"/fg-x86-*.json; do
+    p29 cloudwatch put-metric-data --namespace AWS/ECS --metric-data "file://$batch"
+  done
+  for batch in "$dir"/fg-sig-*.json; do
     p29 cloudwatch put-metric-data --namespace AWS/ECS --metric-data "file://$batch"
   done
   for batch in "$dir"/ecs-res-*.json; do
@@ -246,13 +281,15 @@ PY
 
   scan_pro29l fixed
 
-  python3 - "$dir" "$region" "$over_cluster" "$over_svc" "$x86_cluster" "$x86_svc" "$ec_cluster" "$ddb_tb" "$ddb_ix" <<'PY'
+  python3 - "$dir" "$region" "$over_cluster" "$over_svc" "$x86_cluster" "$x86_svc" "$ec_cluster" "$ddb_tb" "$ddb_ix" \
+    "$sig_cluster" "$nomem_svc" "$tiny_svc" <<'PY'
 import json
 import math
 from pathlib import Path
 import sys
 
-(output, region, over_cluster, over_svc, x86_cluster, x86_svc, ec_cluster, ddb_tb, ddb_ix) = sys.argv[1:]
+(output, region, over_cluster, over_svc, x86_cluster, x86_svc, ec_cluster, ddb_tb, ddb_ix,
+ sig_cluster, nomem_svc, tiny_svc) = sys.argv[1:]
 output = Path(output)
 before = json.loads((output / "before.json").read_text())
 partial = json.loads((output / "partial.json").read_text())
@@ -340,6 +377,31 @@ for k, v in {
     if orig_over.get("facts", {}).get(k) != v:
         fail(f"fargate-oversized fact {k} want {v!r} got {orig_over.get('facts', {}).get(k)!r}", before)
 
+# No signal is said, never sized and never dropped: the service with no
+# MemoryUtilization series is in "skipped" in every run, with no finding. A
+# real peak, however low (0.4% / 0.3%), is a reading: sized to the floor.
+nomem_key = f"ecs-service/{sig_cluster}/{nomem_svc}"
+tiny_key = f"ecs-service/{sig_cluster}/{tiny_svc}"
+for name, run in (("before", before), ("partial", partial), ("fixed", fixed)):
+    if matches(run, "fargate-oversized", nomem_key):
+        fail(f"{name}: fargate-oversized sized a service with no memory series", run)
+    notes = [s for s in run.get("skipped") or [] if s.get("what") == "cloudwatch:ECSUtilization"]
+    want = {
+        "region": region,
+        "what": "cloudwatch:ECSUtilization",
+        "resource": nomem_key,
+        "error": "no MemoryUtilization data for the whole 1-day window: can't tell if it's oversized",
+    }
+    if notes != [want]:
+        fail(f"{name}: want one no-signal note {want}, got {notes}", run)
+    tiny = one(run, "fargate-oversized", tiny_key)
+    tiny_amt = (hour(1024, 2048, ARM_VCPU, ARM_GB) - hour(256, 512, ARM_VCPU, ARM_GB)) * 2 * HOURS
+    if not tiny.get("priced") or not math.isclose(tiny.get("monthly_usd", 0), tiny_amt, abs_tol=0.08):
+        fail(f"{name}: tiny fargate-oversized amount want {tiny_amt:.4f} got {tiny.get('monthly_usd')}", run)
+    for k, v in {"cpu": "1024", "memory": "2048", "to_cpu": "256", "to_memory": "512", "cpu_peak": "0", "mem_peak": "0"}.items():
+        if tiny.get("facts", {}).get(k) != v:
+            fail(f"{name}: tiny fargate-oversized fact {k} want {v!r} got {tiny.get('facts', {}).get(k)!r}", run)
+
 orig_x86 = one(before, "fargate-x86", x86_key)
 checks["fargate-x86"] = (x86_key, orig_x86)
 if not orig_x86.get("priced") or not math.isclose(orig_x86.get("monthly_usd", 0), x86_amt, abs_tol=0.08):
@@ -418,7 +480,7 @@ if fixed.get("ledger", {}).get("this_run_fixes", 0) != len(priced):
     fail(f"fixed: ledger must book {len(priced)} priced fixes", fixed)
 
 print(
-    "E2E PASS (pro 11-29l): fargate-oversized, fargate-x86, ecs-cluster-overprovisioned, idle-dynamodb-index"
+    "E2E PASS (pro 11-29l): fargate-oversized (a service with no memory series listed as not checked, a low peak sized), fargate-x86, ecs-cluster-overprovisioned, idle-dynamodb-index"
 )
 PY
 )

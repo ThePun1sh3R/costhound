@@ -1064,3 +1064,28 @@ func recordScanCall(t *testing.T, log *runlog.Log, ctx context.Context, region, 
 		t.Fatalf("%s %s: got %v, want %v", service, op, err, callErr)
 	}
 }
+
+// fargate-oversized's "no usable CPU or memory peak" notes: one service is
+// named, several of one reason are one counted row (the same name in another
+// region is another service), and they sort after a permission failure.
+func TestPresentSkipsFargateNoSignal(t *testing.T) {
+	const why = "no MemoryUtilization data for the whole 14-day window: can't tell if it's oversized"
+	one := inventory.Skip{Region: "eu-west-1", What: "cloudwatch:ECSUtilization", Resource: "ecs-service/prod/web", Error: why}
+	rows := PresentableSkips([]string{"eu-west-1"}, []inventory.Skip{one}, nil)
+	if len(rows) != 1 || rows[0].What != "Fargate service" || rows[0].Resource != "prod/web" || rows[0].Reason != why || rows[0].Where != "eu-west-1" {
+		t.Fatalf("one service is named: %+v", rows)
+	}
+	var out bytes.Buffer
+	writeSkips(&out, []string{"eu-west-1"}, []inventory.Skip{one}, nil)
+	if !strings.Contains(out.String(), "Fargate service (prod/web)") || !strings.Contains(out.String(), why) {
+		t.Fatalf("text report:\n%s", out.String())
+	}
+	other, api := one, one
+	other.Region = "eu-north-1"
+	api.Resource = "ecs-service/prod/api"
+	denied := inventory.Skip{Region: "eu-west-1", What: "logs:DescribeLogGroups", Error: "AccessDeniedException"}
+	rows = PresentableSkips([]string{"eu-west-1", "eu-north-1"}, []inventory.Skip{one, other, api, one, denied}, nil)
+	if len(rows) != 2 || rows[0].What != "logs:DescribeLogGroups" || rows[1].What != "3 Fargate services" || rows[1].Resource != "" || !isResourceNoteRow(rows[1]) {
+		t.Fatalf("grouped after the permission row: %+v", rows)
+	}
+}

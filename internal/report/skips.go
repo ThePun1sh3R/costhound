@@ -535,7 +535,7 @@ func PresentableSkips(regions []string, skipped []inventory.Skip, blocked []Bloc
 		}
 		if s.Resource != "" {
 			resource := s.Resource
-			if s.What == "cloudwatch:ContainerInsights" {
+			if s.What == "cloudwatch:ContainerInsights" || s.What == "cloudwatch:ECSUtilization" {
 				resource = s.Region + "/" + s.Resource
 			}
 			resources[k] = append(resources[k], resource)
@@ -596,6 +596,13 @@ func resourceSkipLabel(what string, resources []string) (label, resource string)
 			return "1 EKS cluster", ""
 		}
 		return fmt.Sprintf("%d EKS clusters", n), ""
+	case "cloudwatch:ECSUtilization": // fargate-oversized: no usable CPU or memory peak
+		if n == 1 {
+			for r := range uniq {
+				return "Fargate service", r[strings.LastIndex(r, "ecs-service/")+len("ecs-service/"):]
+			}
+		}
+		return fmt.Sprintf("%d Fargate services", n), ""
 	default:
 		if n == 1 {
 			for r := range uniq {
@@ -677,7 +684,7 @@ func isResourceNoteRow(row SkipRow) bool {
 	if row.Resource != "" {
 		return true
 	}
-	return row.What == "1 EKS cluster" || strings.HasSuffix(row.What, " EKS clusters")
+	return row.What == "1 EKS cluster" || strings.HasSuffix(row.What, " EKS clusters") || strings.HasSuffix(row.What, " Fargate services")
 }
 
 // wrapCSV writes items as a comma-separated list indented, wrapped to width.
